@@ -41,12 +41,15 @@ def main():
     lock = json.loads((ROOT / lockfile).read_text())
     paths = {k: download(k, v, abi) for k, v in lock.items()}
     assets = ROOT / 'app/src/main/assets/runtime'; assets.mkdir(parents=True, exist_ok=True)
+    # AAPT treats .gz assets specially. Opaque names preserve the exact pinned bytes.
+    for old in ('rootfs.tar.gz', 'codex.tar.gz'):
+        (assets / old).unlink(missing_ok=True)
     native = ROOT / 'app/src/main/jniLibs' / abi; native.mkdir(parents=True, exist_ok=True)
     notices = assets / 'notices'; notices.mkdir(exist_ok=True)
     arch = 'aarch64' if abi == 'arm64-v8a' else 'x86_64'
     outputs = {'_abi': abi, '_codexBinary': f'codex-{arch}-unknown-linux-musl'}
     for name in ('rootfs', 'codex'):
-        target = assets / (name + '.tar.gz'); shutil.copyfile(paths[name], target)
+        target = assets / (name + '.bin'); shutil.copyfile(paths[name], target)
         outputs[target.name] = digest(target)
     wanted = {'bin/proot':'libproot.so', 'libexec/proot/loader':'libproot-loader.so', 'lib/libtalloc.so.2.5.0':'libtalloc.so', 'lib/libandroid-shmem.so':'libandroid-shmem.so'}
     for name in ('proot', 'talloc', 'shmem'):

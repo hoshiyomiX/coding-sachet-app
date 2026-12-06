@@ -24,12 +24,12 @@ def verify(path, abi, build_number):
             assert hashlib.sha256(data).hexdigest() == checksum, 'Checksum mismatch: ' + name
             if name.endswith('.so'):
                 assert data[:4] == b'\x7fELF' and struct.unpack_from('<H', data, 18)[0] == machine, 'Wrong ELF ABI: ' + name
-        with tarfile.open(fileobj=io.BytesIO(apk.read('assets/runtime/codex.tar.gz')), mode='r:gz') as archive:
+        with tarfile.open(fileobj=io.BytesIO(apk.read('assets/runtime/codex.bin')), mode='r:gz') as archive:
             binary = next(m for m in archive if m.isfile() and m.name.split('/')[-1] == manifest['_codexBinary'])
             with archive.extractfile(binary) as f:
                 header = f.read(20)
             assert header[:4] == b'\x7fELF' and struct.unpack_from('<H', header, 18)[0] == machine, 'Wrong Codex ABI'
-        with tarfile.open(fileobj=io.BytesIO(apk.read('assets/runtime/rootfs.tar.gz')), mode='r:gz') as archive:
+        with tarfile.open(fileobj=io.BytesIO(apk.read('assets/runtime/rootfs.bin')), mode='r:gz') as archive:
             shell = next(m for m in archive if m.isfile() and m.name.removeprefix('./') == 'usr/bin/dash')
             with archive.extractfile(shell) as f:
                 header = f.read(20)

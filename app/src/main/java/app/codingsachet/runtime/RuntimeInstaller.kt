@@ -28,7 +28,7 @@ class RuntimeInstaller(private val context: Context) {
         try {
             val manifest = Json.parseToJsonElement(context.assets.open("runtime/manifest.json").bufferedReader().use { it.readText() }).jsonObject
             check(manifest["_abi"]?.jsonPrimitive?.content == BuildConfig.RUNTIME_ABI) { "ABI runtime assets tidak sesuai APK" }
-            for (name in listOf("rootfs.tar.gz", "codex.tar.gz")) {
+            for (name in listOf("rootfs.bin", "codex.bin")) {
                 progress("Memverifikasi $name…")
                 val archive = File(staging, name)
                 val digest = MessageDigest.getInstance("SHA-256")
@@ -41,10 +41,10 @@ class RuntimeInstaller(private val context: Context) {
             }
             val guest = File(staging, "rootfs").apply { mkdirs() }
             progress("Mengekstrak Linux…")
-            extract(File(staging, "rootfs.tar.gz"), guest)
+            extract(File(staging, "rootfs.bin"), guest)
             progress("Memasang Codex…")
             val codexDir = File(staging, "codex").apply { mkdirs() }
-            extract(File(staging, "codex.tar.gz"), codexDir)
+            extract(File(staging, "codex.bin"), codexDir)
             val binaryName = manifest["_codexBinary"]!!.jsonPrimitive.content
             val binary = codexDir.walkTopDown().firstOrNull { it.isFile && it.name == binaryName }
                 ?: error("Binary Codex tidak ditemukan")
