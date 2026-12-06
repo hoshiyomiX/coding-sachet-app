@@ -1,0 +1,128 @@
+package app.codingsachet.core
+
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.zip.ZipInputStream
+
+class Workspace(private val root: File, private val snapshots: File) {
+    init { root.mkdirs(); snapshots.mkdirs() }
+    fun projects(): List<String> = root.listFiles()?.filter { it.isDirectory && !it.name.startsWith('.') }?.map { it.name }?.sorted().orEmpty()
+    fun project(name: String): File {
+        require(name.matches(Regex("[a-zA-Z0-9_-]{1,64}"))) { "Nama proyek: huruf, angka, - atau _" }
+        return File(root, name).also { require(it.canonicalFile == it.absoluteFile) { "Symlink proyek tidak diizinkan" }; it.mkdirs() }
+    }
+    fun resolve(project: String, path: String): File {
+        val base = project(project).canonicalFile
+        val f = File(base, path).canonicalFile
+        require(f == base || f.path.startsWith(base.path + File.separator)) { "Path keluar dari workspace" }
+        return f
+    }
+    fun files(project: String): List<String> = inventory(project).keys.sorted()
+    fun read(project: String, path: String): String {
+        val f = resolve(project, path); require(f.length() <= 1_048_576) { "Viewer dibatasi 1 MiB" }
+        return f.readText()
+    }
+    private fun inventory(project: String): Map<String, File> {
+        val base = project(project).canonicalFile
+        val result = linkedMapOf<String, File>()
+        fun walk(dir: File) {
+            dir.listFiles()?.sortedBy { it.name }?.forEach { file ->
+                if (file.name == ".git") return@forEach
+                // Do not follow symlinks, including links back into this tree.
+                if (file.canonicalFile != file.absoluteFile) return@forEach
+                if (file.isDirectory) walk(file) else if (file.isFile) result[file.relativeTo(base).invariantSeparatorsPath] = file
+            }
+        }
+        walk(base); require(result.size <= 20_000) { "Terlalu banyak file" }; return result
+    }
+    fun importZip(project: String, input: java.io.InputStream) {
+        require(files(project).isEmpty()) { "Impor hanya ke proyek kosong" }
+        val created = mutableListOf<File>()
+        try {
+            ZipInputStream(input).use { zip ->
+                var count = 0; var bytes = 0L
+                while (true) {
+                    val e = zip.nextEntry ?: break
+                    require(++count <= 20_000) { "ZIP terlalu banyak entry" }
+                    require(!e.name.startsWith('/') && !e.name.contains('\\')) { "Path ZIP tidak valid" }
+                    val out = resolve(project, e.name)
+                    require(out != this.project(project)) { "Entry ZIP tidak valid" }
+                    if (e.isDirectory) out.mkdirs() else {
+                        out.parentFile!!.mkdirs(); created += out
+                        out.outputStream().use { stream ->
+                            val buffer = ByteArray(8192)
+                            while (true) { val n = zip.read(buffer); if (n < 0) break
+                                bytes += n; require(bytes <= 100L * 1024 * 1024) { "ZIP melebihi 100 MiB" }; stream.write(buffer, 0, n)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) { created.forEach { it.delete() }; throw e }
+    }
+    fun snapshot(project: String): String {
+        val files = inventory(project)
+        require(files.values.sumOf { it.length() } <= 100L * 1024 * 1024) { "Snapshot dibatasi 100 MiB" }
+        val bytes = files.values.sumOf { it.length() }
+        require(snapshots.walkTopDown().filter { it.isFile }.sumOf { it.length() } + bytes <= 512L * 1024 * 1024) { "Batas total snapshot 512 MiB tercapai. Ekspor data atau hapus snapshot lama secara manual sebelum melanjutkan." }
+        require(root.usableSpace >= bytes + 100L * 1024 * 1024) { "Storage tidak cukup untuk snapshot" }
+        val id = UUID.randomUUID().toString(); val dir = File(snapshots, id).apply { mkdirs() }
+        try {
+            files.forEach { (path, source) -> File(dir, "files/$path").also { it.parentFile!!.mkdirs(); source.copyTo(it); it.setExecutable(source.canExecute(), false) } }
+            File(dir, "modes.json").writeText(Json.encodeToString(files.mapValues { it.value.canExecute() }))
+            File(dir, "project").writeText(project)
+            File(dir, "manifest.json").writeText(Json.encodeToString(files.keys.toList()))
+            return id
+        } catch (e: Exception) { dir.deleteRecursively(); throw e }
+    }
+    private fun snapshotDir(id: String, project: String): File {
+        require(id.matches(Regex("[a-fA-F0-9-]{36}")))
+        return File(snapshots, id).also { require(File(it, "project").readText() == project) }
+    }
+    fun hashes(project: String): Map<String, String?> = inventory(project).mapValues { hash(it.value) }
+    private fun hash(file: File): String = MessageDigest.getInstance("SHA-256").let { d ->
+        file.inputStream().use { input -> val b = ByteArray(8192); while (true) { val n = input.read(b); if (n < 0) break; d.update(b, 0, n) } }
+        d.digest().joinToString("") { "%02x".format(it) } + if (file.canExecute()) ":x" else ":-"
+    }
+    fun changes(project: String, id: String): List<FileDelta> {
+        val dir = snapshotDir(id, project)
+        val original = Json.decodeFromString<List<String>>(File(dir, "manifest.json").readText())
+        val current = inventory(project)
+        var remaining = 1_048_576L
+        fun preview(file: File): String {
+            if (file.length() > 65_536 || file.length() > remaining) return "[preview dibatasi; ${file.length()} bytes; SHA256 ${hash(file)}]"
+            remaining -= file.length()
+            val bytes = file.readBytes()
+            return if (bytes.any { it == 0.toByte() }) "[binary; ${bytes.size} bytes; SHA256 ${hash(file)}]" else bytes.toString(Charsets.UTF_8)
+        }
+        return (original + current.keys).distinct().sorted().mapNotNull { path ->
+            val before = File(dir, "files/$path").takeIf { it.isFile }
+            val after = current[path]
+            if (before != null && after != null && hash(before) == hash(after)) null
+            else FileDelta(path, before?.let { preview(it) }, after?.let { preview(it) })
+        }
+    }
+    fun restore(project: String, id: String, after: Map<String, String?>) {
+        val dir = snapshotDir(id, project)
+        val current = hashes(project)
+        require(current == after) { "Konflik: proyek berubah setelah task. Restore dibatalkan." }
+        val original = Json.decodeFromString<List<String>>(File(dir, "manifest.json").readText())
+        val modes = Json.decodeFromString<Map<String, Boolean>>(File(dir, "modes.json").readText())
+        // Validate every destination before any mutation.
+        (original + current.keys).forEach { path ->
+            val destination = resolve(project, path)
+            require(File(this.project(project), path).absoluteFile == destination) { "Konflik symlink: $path" }
+            require(!destination.isDirectory) { "Konflik direktori: $path" }
+            var parent = destination.parentFile
+            while (parent != null && parent != this.project(project)) {
+                require(!parent.isFile) { "Konflik parent: $path" }; parent = parent.parentFile
+            }
+        }
+        original.forEach { path -> val f = resolve(project, path); f.parentFile!!.mkdirs(); File(dir, "files/$path").copyTo(f, overwrite = true); f.setExecutable(modes[path] == true, false) }
+        (current.keys - original.toSet()).forEach { resolve(project, it).delete() }
+    }
+}

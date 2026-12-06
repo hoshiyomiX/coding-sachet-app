@@ -1,0 +1,51 @@
+# Coding Sachet
+
+Standalone coding assistant Android: Kotlin + Compose Foundation, PRoot Ubuntu ARM64, dan Codex CLI app-server melalui JSON RPC stdio. Provider bawaan di formulir adalah `https://api.xingchiapi.com`; engine adalah Codex, bukan OpenCode. Repositori ini terpisah dari proyek lama `coding-sachet`.
+
+**Status: source MVP A–E telah diimplementasikan, acceptance end-to-end terblokir pada sandbox command di perangkat uji.** Bubblewrap gagal membaca `/proc/sys/kernel/overflowuid` (Permission denied). Chat streaming berhasil; task coding yang mengeksekusi command belum terbukti bekerja. Rincian dan bukti ada di `docs/VALIDATION.md`.
+
+## Fitur A–E
+
+- Runtime terpin dan diverifikasi SHA256; pemasangan staging, pemeriksaan ARM64 dan ruang kosong.
+- UI gelap terinspirasi palet z.ai, composer membulat, drawer proyek/riwayat, Files, Changes, dan aktivitas agent yang dapat dilipat. Tidak memakai Material3.
+- Startup Base URL + API key tersembunyi; Android Keystore AES-GCM, DataStore, model katalog atau manual, pengaturan dapat diubah. URL tidak otomatis ditambah `/v1`.
+- Handshake, thread baru/resume, streaming delta, approval accept sekali/decline, Stop, reconnect manual. Hanya satu task aktif; tidak mengulang request otomatis.
+- Proyek privat, impor ZIP ke proyek kosong, viewer, perbandingan isi file, snapshot sebelum task, restore yang menolak konflik setelah task. Stop tidak melakukan undo.
+- Foreground service, wake lock terbatas, riwayat atomik, teks parsial dipertahankan, penanda task terputus, batas storage/output/riwayat, dan deteksi offline.
+
+Dot hijau membutuhkan bridge siap dan bukti streaming Responses; berkedip selama streaming. Merah menandakan koneksi gagal, abu-abu belum diketahui/connecting. Katalog model HTTP 200 tidak memverifikasi kompatibilitas Responses.
+
+## Prasyarat dan batas MVP
+
+ARM64 Android 10+, sideload, tanpa root. Runtime berisi Ubuntu base dan Codex 0.174.0. Tombol Setup coding tools mengunduh git, curl, CA certificates, Python, ripgrep, patch dan bubblewrap; membutuhkan internet. Sediakan setidaknya 1 GiB kosong untuk pemasangan; kebutuhan total meningkat mengikuti proyek dan paket.
+
+`targetSdk=28` disengaja untuk eksperimen sideload yang mengeksekusi guest binary di direktori privat; `minSdk=29` dan compile SDK 36. Ini menghasilkan peringatan Gradle dan bukan konfigurasi distribusi Play Store. Jangan menaikkan target tanpa mengganti serta menguji strategi eksekusi runtime. Kompatibilitas instalasi dan kebijakan OEM tetap harus diuji lewat APK tahap F.
+
+PRoot bukan batas keamanan. Codex memakai sandbox `workspace-write` / approval `on-request`, dan `read-only` untuk test provider; sandbox tidak dinonaktifkan otomatis. Dukungan sandbox/kernel Android harus lulus probe dan uji APK sebelum aplikasi dipakai untuk proyek bernilai. Jangan memasukkan rahasia ke workspace atau prompt; aplikasi tidak dapat menjamin provider tidak menerima file yang dibaca agent.
+
+Snapshot mencakup file reguler dan executable bit, tidak mencakup `.git`, symlink, atau direktori kosong. Diff MVP menampilkan isi sebelum/sesudah, bukan hunk Git. Restore preflight menolak perubahan isi/mode dan konflik path; kegagalan I/O saat penulisan tetap dapat menghasilkan restore parsial. Task yang mati tanpa baseline akhir tidak dapat direstore otomatis. Tidak ada terminal interaktif, editor penuh, preview web, login GitHub, atau build Android di dalam aplikasi.
+
+Metadata sesi menggunakan JSON privat dengan `AtomicFile` (maksimum 100 sesi, 8 MiB/sesi), bukan Room: format kecil ini menjaga penulisan atomik tanpa migrasi basis data pada MVP. Snapshot maksimum 100 MiB/task dan 512 MiB total; ZIP maksimum 100 MiB/20.000 entry, viewer 1 MiB, task 15 menit. Tidak ada penghapusan snapshot otomatis; batas penuh memerlukan pengelolaan data manual.
+
+## Persiapan dan pemeriksaan
+
+Gunakan JDK 21, Android SDK platform 36, dan Gradle wrapper 8.13. Python 3.11+ dan curl diperlukan untuk persiapan runtime. Unduhan runtime/cache/binary tidak dimasukkan ke git.
+
+```sh
+python tools/prepare_runtime.py
+./gradlew -PcoreOnly :core:test
+./gradlew :app:compileDebugKotlin
+```
+
+Pada host Android/Termux dengan proot tersedia, probe berikut memakai runtime nyata dan provider fixture lokal tanpa kredensial pengguna:
+
+```sh
+python tools/runtime_probe.py
+python tools/stream_probe.py
+python tools/stream_probe.py --interrupt
+python tools/stream_probe.py --tool
+```
+
+Lihat `docs/VALIDATION.md` untuk bukti dan keterbatasan pengujian. Workflow `.github/workflows/android-build.yml` menjalankan tes core dan build debug APK ARM64 pada push ke main atau melalui workflow_dispatch. Unduh artifact `coding-sachet-arm64-debug` dari run yang sukses. APK debug ini untuk pengujian; blocker sandbox yang tercatat belum terselesaikan. Tidak ada release produksi atau signing key pribadi yang disertakan.
+
+Untuk menguji Xingchi, masukkan key dan model yang memang tersedia di akun melalui Settings, sesuaikan path Base URL jika diwajibkan provider, kemudian Test connection. Jangan commit key atau mengirimkannya melalui chat. Model pada fixture hanyalah nama untuk pengujian protokol, bukan rekomendasi model Xingchi.

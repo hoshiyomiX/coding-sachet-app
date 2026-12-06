@@ -1,0 +1,48 @@
+package app.codingsachet.core
+
+import kotlinx.serialization.Serializable
+import java.net.URI
+
+@Serializable data class Provider(val baseUrl: String = "https://api.xingchiapi.com", val model: String = "") {
+    fun validated(): Provider {
+        val uri = URI(baseUrl.trim())
+        require(uri.scheme == "https" && !uri.host.isNullOrBlank()) { "Base URL harus HTTPS yang valid" }
+        require(uri.userInfo == null && uri.query == null && uri.fragment == null) { "URL tidak boleh mengandung kredensial, query, atau fragment" }
+        return copy(baseUrl = baseUrl.trim().trimEnd('/'))
+    }
+    val modelsUrl get() = validated().baseUrl + "/models"
+    fun config(): String {
+        val p = validated()
+        require(model.matches(Regex("[a-zA-Z0-9_./:+-]{1,200}"))) { "Pilih atau isi model yang valid" }
+        return """
+            model = "$model"
+            model_provider = "sachet"
+            approval_policy = "on-request"
+            sandbox_mode = "read-only"
+            [model_providers.sachet]
+            name = "Custom provider"
+            base_url = "${p.baseUrl.replace("\\", "\\\\").replace("\"", "\\\"")}"
+            env_key = "SACHET_API_KEY"
+            wire_api = "responses"
+            requires_openai_auth = false
+        """.trimIndent()
+    }
+}
+enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
+@Serializable data class Message(val role: String, val text: String, val partial: Boolean = false)
+@Serializable data class ChatSession(
+    val id: String, val project: String, val threadId: String? = null,
+    val messages: List<Message> = emptyList(), val interrupted: Boolean = false,
+    val snapshot: String? = null, val afterHashes: Map<String, String?>? = null,
+)
+data class Activity(val kind: String, val detail: String)
+data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String)
+data class FileDelta(val path: String, val before: String?, val after: String?) {
+    fun display(): String = buildString {
+        appendLine("--- a/$path"); appendLine("+++ b/$path")
+        // Full-file diff, deliberately preserving every changed line.
+        if (before == after) return@buildString
+        before?.lines()?.forEach { appendLine("-$it") }
+        after?.lines()?.forEach { appendLine("+$it") }
+    }
+}

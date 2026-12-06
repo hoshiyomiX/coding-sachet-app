@@ -1,0 +1,11 @@
+.gradle/
+.kotlin/
+**/__pycache__/
+**/build/
+local.properties
+.runtime/
+*.key
+*.jks
+app/src/main/assets/runtime/
+app/src/main/jniLibs/
+.idea/
