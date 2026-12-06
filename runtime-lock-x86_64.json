@@ -1,0 +1,7 @@
+{
+  "codex": {"url":"https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-x86_64-unknown-linux-musl.tar.gz","sha256":"f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1"},
+  "rootfs": {"url":"https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz","sha256":"e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86"},
+  "proot": {"url":"https://packages.termux.dev/apt/termux-main/pool/main/p/proot/proot_5.1.107.104_x86_64.deb","sha256":"4d921259207f8eb12e454771de21591427233a8a06cdd1352a33673d658d0eef"},
+  "talloc": {"url":"https://packages.termux.dev/apt/termux-main/pool/main/libt/libtalloc/libtalloc_2.5.0_x86_64.deb","sha256":"b8c6d95f20075dc1f9ec6573575b2444e8d526e48e0d8d6d5cf4e071e6e06530"},
+  "shmem": {"url":"https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-shmem/libandroid-shmem_0.7_x86_64.deb","sha256":"ffa9e4c87467b158b148d0ff92dda796aa038276c2075af3269cdcdb06f25797"}
+}

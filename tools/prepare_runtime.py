@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Prepare pinned ARM64 runtime assets; does not build an APK or use credentials."""
-import hashlib, io, json, os, pathlib, shutil, subprocess, tarfile, urllib.request
+"""Prepare one pinned ABI runtime; does not build an APK or use credentials."""
+import argparse, hashlib, io, json, os, pathlib, shutil, subprocess, tarfile, urllib.request
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CACHE = ROOT / '.runtime'
 
@@ -8,8 +8,10 @@ def digest(path):
     with open(path, 'rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
-def download(name, entry):
-    path = CACHE / (name + ('.deb' if entry['url'].endswith('.deb') else '.tar.gz'))
+def download(name, entry, abi):
+    cache = CACHE if abi == 'arm64-v8a' else CACHE / abi
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (name + ('.deb' if entry['url'].endswith('.deb') else '.tar.gz'))
     if not path.exists() or digest(path) != entry['sha256']:
         partial = path.with_suffix('.partial')
         subprocess.run(['curl', '-fL', '--retry', '2', '--connect-timeout', '20', '--max-time', '600', entry['url'], '-o', str(partial)], check=True)
@@ -31,13 +33,18 @@ def deb_data(path):
     raise RuntimeError('No data archive')
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--abi', choices=('arm64-v8a', 'x86_64'), default='arm64-v8a')
+    abi = parser.parse_args().abi
     CACHE.mkdir(exist_ok=True)
-    lock = json.loads((ROOT / 'runtime-lock.json').read_text())
-    paths = {k: download(k, v) for k, v in lock.items()}
+    lockfile = 'runtime-lock.json' if abi == 'arm64-v8a' else 'runtime-lock-x86_64.json'
+    lock = json.loads((ROOT / lockfile).read_text())
+    paths = {k: download(k, v, abi) for k, v in lock.items()}
     assets = ROOT / 'app/src/main/assets/runtime'; assets.mkdir(parents=True, exist_ok=True)
-    native = ROOT / 'app/src/main/jniLibs/arm64-v8a'; native.mkdir(parents=True, exist_ok=True)
+    native = ROOT / 'app/src/main/jniLibs' / abi; native.mkdir(parents=True, exist_ok=True)
     notices = assets / 'notices'; notices.mkdir(exist_ok=True)
-    outputs = {}
+    arch = 'aarch64' if abi == 'arm64-v8a' else 'x86_64'
+    outputs = {'_abi': abi, '_codexBinary': f'codex-{arch}-unknown-linux-musl'}
     for name in ('rootfs', 'codex'):
         target = assets / (name + '.tar.gz'); shutil.copyfile(paths[name], target)
         outputs[target.name] = digest(target)
@@ -56,6 +63,6 @@ def main():
     for output in wanted.values():
         if not (native / output).is_file(): raise RuntimeError('Missing native library: ' + output)
     (assets / 'manifest.json').write_text(json.dumps(outputs, indent=2))
-    print('READY: assets/runtime and jniLibs/arm64-v8a')
+    print('READY: assets/runtime and jniLibs/' + abi)
 
 if __name__ == '__main__': main()

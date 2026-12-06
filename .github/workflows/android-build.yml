@@ -16,6 +16,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,22 +36,67 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - name: Install Android SDK components
         run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
-      - name: Prepare verified ARM64 runtime
-        run: python3 tools/prepare_runtime.py
+      - name: Prepare verified ABI runtime
+        run: python3 tools/prepare_runtime.py --abi '${{ matrix.abi }}'
       - name: Test core and build debug APK
-        run: ./gradlew :core:test :app:assembleDebug --no-daemon --stacktrace
+        run: ./gradlew :core:test :app:assembleDebug -PruntimeAbi=${{ matrix.abi }} -PbuildNumber=${{ github.run_number }} --no-daemon --stacktrace
+      - name: Verify and name APK
+        run: |
+          python3 tools/verify_apk.py app/build/outputs/apk/debug/app-${{ matrix.abi }}-debug.apk --abi '${{ matrix.abi }}' --build-number '${{ github.run_number }}'
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-${{ matrix.abi }}-debug.apk dist/coding-sachet-0.1.0-dev.${{ github.run_number }}-${{ matrix.abi }}.apk
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: coding-sachet-arm64-debug-${{ github.run_number }}
-          path: app/build/outputs/apk/debug/*.apk
+          name: coding-sachet-${{ matrix.abi }}-debug-${{ github.run_number }}
+          path: dist/*.apk
           if-no-files-found: error
           retention-days: 7
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: core-test-reports-${{ github.run_number }}
+          name: core-test-reports-${{ matrix.abi }}-${{ github.run_number }}
           path: core/build/reports/tests/test/
           if-no-files-found: ignore
           retention-days: 7
+
+  prerelease:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coding-sachet-*-debug-${{ github.run_number }}
+          path: dist
+          merge-multiple: true
+      - name: Publish numbered prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd dist
+          test "$(find . -maxdepth 1 -name '*.apk' | wc -l)" -eq 2
+          sha256sum *.apk > SHA256SUMS.txt
+          tag="v0.1.0-dev.${BUILD_NUMBER}"
+          cat > ../notes.md <<EOF
+          Coding Sachet prerelease build #${BUILD_NUMBER}
+
+          Commit: ${COMMIT}
+
+          Download arm64-v8a for ARM64 Android devices, or x86_64 for compatible Intel/AMD Android devices/emulators. Each APK includes its own matching Linux and Codex runtime. Android 10+; sideload only. No 32-bit runtime is provided.
+
+          Experimental debug APKs: signing keys may differ between CI builds; upgrades can require backup and uninstall. Command sandbox compatibility remains blocked on the tested Android device. A successful build does not certify device runtime support. Live provider access requires your own API key and compatible model.
+
+          Verify the APK against SHA256SUMS.txt before installing.
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" ./*.apk SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" ./*.apk SHA256SUMS.txt --target "$COMMIT" --prerelease --title "Coding Sachet #${BUILD_NUMBER}" --notes-file ../notes.md
+          fi

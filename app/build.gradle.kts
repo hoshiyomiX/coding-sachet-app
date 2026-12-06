@@ -4,6 +4,10 @@ plugins {
     kotlin("plugin.compose") version "2.2.10"
     kotlin("plugin.serialization") version "2.2.10"
 }
+val runtimeAbi = providers.gradleProperty("runtimeAbi").getOrElse("arm64-v8a")
+require(runtimeAbi in setOf("arm64-v8a", "x86_64")) { "Unsupported runtime ABI: $runtimeAbi" }
+val buildNumber = providers.gradleProperty("buildNumber").getOrElse("1").toInt()
+require(buildNumber in 1..2_000_000_000)
 android {
     namespace = "app.codingsachet"
     compileSdk = 36
@@ -13,11 +17,12 @@ android {
         // Sideload-only compatibility target. PRoot executes guest binaries from
         // private storage. Raising this needs a new runtime execution strategy.
         targetSdk = 28
-        versionCode = 1
-        versionName = "0.1.0"
-        ndk { abiFilters += "arm64-v8a" }
+        versionCode = buildNumber
+        versionName = "0.1.0-dev.$buildNumber"
+        buildConfigField("String", "RUNTIME_ABI", "\"$runtimeAbi\"")
     }
-    buildFeatures { compose = true }
+    splits { abi { isEnable = true; reset(); include(runtimeAbi); isUniversalApk = false } }
+    buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     packaging { jniLibs.useLegacyPackaging = true; resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     lint { disable += "ExpiredTargetSdkVersion" }

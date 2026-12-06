@@ -2,6 +2,7 @@ package app.codingsachet.runtime
 
 import android.content.Context
 import android.system.Os
+import app.codingsachet.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -14,10 +15,11 @@ class RuntimeInstaller(private val context: Context) {
     val home = File(context.filesDir, "runtime")
     val rootfs = File(home, "rootfs")
     val codexHome = File(context.filesDir, "codex-home").apply { mkdirs() }
-    val ready get() = File(home, "READY").readTextOrNull() == "rust-v0.174.0" && File(rootfs, "usr/local/bin/codex").canExecute()
+    private val runtimeStamp = "rust-v0.174.0:${BuildConfig.RUNTIME_ABI}"
+    val ready get() = File(home, "READY").readTextOrNull() == runtimeStamp && File(rootfs, "usr/local/bin/codex").canExecute()
     private fun File.readTextOrNull() = runCatching { readText() }.getOrNull()
     suspend fun install(progress: (String) -> Unit) = withContext(Dispatchers.IO) {
-        check(android.os.Build.SUPPORTED_ABIS.contains("arm64-v8a")) { "Runtime membutuhkan ARM64" }
+        check(android.os.Build.SUPPORTED_ABIS.contains(BuildConfig.RUNTIME_ABI)) { "Runtime membutuhkan ${BuildConfig.RUNTIME_ABI}" }
         if (ready) return@withContext
         home.mkdirs()
         check(context.filesDir.usableSpace >= 1024L * 1024 * 1024) { "Pemasangan runtime memerlukan setidaknya 1 GiB storage kosong" }
@@ -25,6 +27,7 @@ class RuntimeInstaller(private val context: Context) {
         val staging = File(home, "staging").apply { deleteRecursively(); mkdirs() }
         try {
             val manifest = Json.parseToJsonElement(context.assets.open("runtime/manifest.json").bufferedReader().use { it.readText() }).jsonObject
+            check(manifest["_abi"]?.jsonPrimitive?.content == BuildConfig.RUNTIME_ABI) { "ABI runtime assets tidak sesuai APK" }
             for (name in listOf("rootfs.tar.gz", "codex.tar.gz")) {
                 progress("Memverifikasi $name…")
                 val archive = File(staging, name)
@@ -42,7 +45,8 @@ class RuntimeInstaller(private val context: Context) {
             progress("Memasang Codex…")
             val codexDir = File(staging, "codex").apply { mkdirs() }
             extract(File(staging, "codex.tar.gz"), codexDir)
-            val binary = codexDir.walkTopDown().firstOrNull { it.isFile && it.name == "codex-aarch64-unknown-linux-musl" }
+            val binaryName = manifest["_codexBinary"]!!.jsonPrimitive.content
+            val binary = codexDir.walkTopDown().firstOrNull { it.isFile && it.name == binaryName }
                 ?: error("Binary Codex tidak ditemukan")
             File(guest, "usr/local/bin").mkdirs()
             binary.copyTo(File(guest, "usr/local/bin/codex"), overwrite = true).setExecutable(true, true)
@@ -50,7 +54,7 @@ class RuntimeInstaller(private val context: Context) {
             File(guest, "etc/resolv.conf").apply { delete(); writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n") }
             check(context.filesDir.usableSpace > 100L * 1024 * 1024) { "Sisa storage kurang dari 100 MiB" }
             rootfs.deleteRecursively(); check(guest.renameTo(rootfs)) { "Gagal mengaktifkan runtime" }
-            File(home, "READY").writeText("rust-v0.174.0")
+            File(home, "READY").writeText(runtimeStamp)
             progress("Runtime siap. Tool tambahan dapat dipasang melalui Setup tools.")
         } finally { staging.deleteRecursively() }
     }

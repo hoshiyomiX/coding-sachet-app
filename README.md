@@ -1,12 +1,12 @@
 # Coding Sachet
 
-Standalone coding assistant Android: Kotlin + Compose Foundation, PRoot Ubuntu ARM64, dan Codex CLI app-server melalui JSON RPC stdio. Provider bawaan di formulir adalah `https://api.xingchiapi.com`; engine adalah Codex, bukan OpenCode. Repositori ini terpisah dari proyek lama `coding-sachet`.
+Standalone coding assistant Android: Kotlin + Compose Foundation, PRoot Ubuntu per ABI, dan Codex CLI app-server melalui JSON RPC stdio. Provider bawaan di formulir adalah `https://api.xingchiapi.com`; engine adalah Codex, bukan OpenCode. Repositori ini terpisah dari proyek lama `coding-sachet`.
 
 **Status: source MVP A–E telah diimplementasikan, acceptance end-to-end terblokir pada sandbox command di perangkat uji.** Bubblewrap gagal membaca `/proc/sys/kernel/overflowuid` (Permission denied). Chat streaming berhasil; task coding yang mengeksekusi command belum terbukti bekerja. Rincian dan bukti ada di `docs/VALIDATION.md`.
 
 ## Fitur A–E
 
-- Runtime terpin dan diverifikasi SHA256; pemasangan staging, pemeriksaan ARM64 dan ruang kosong.
+- Runtime terpin dan diverifikasi SHA256; pemasangan staging, pemeriksaan ABI dan ruang kosong.
 - UI gelap terinspirasi palet z.ai, composer membulat, drawer proyek/riwayat, Files, Changes, dan aktivitas agent yang dapat dilipat. Tidak memakai Material3.
 - Startup Base URL + API key tersembunyi; Android Keystore AES-GCM, DataStore, model katalog atau manual, pengaturan dapat diubah. URL tidak otomatis ditambah `/v1`.
 - Handshake, thread baru/resume, streaming delta, approval accept sekali/decline, Stop, reconnect manual. Hanya satu task aktif; tidak mengulang request otomatis.
@@ -17,7 +17,7 @@ Dot hijau membutuhkan bridge siap dan bukti streaming Responses; berkedip selama
 
 ## Prasyarat dan batas MVP
 
-ARM64 Android 10+, sideload, tanpa root. Runtime berisi Ubuntu base dan Codex 0.174.0. Tombol Setup coding tools mengunduh git, curl, CA certificates, Python, ripgrep, patch dan bubblewrap; membutuhkan internet. Sediakan setidaknya 1 GiB kosong untuk pemasangan; kebutuhan total meningkat mengikuti proyek dan paket.
+Android 10+ ARM64 (`arm64-v8a`) atau Intel/AMD 64-bit (`x86_64`), sideload, tanpa root. Runtime berisi Ubuntu base dan Codex 0.174.0 sesuai ABI APK. Tidak tersedia ABI 32-bit karena binary Codex terpin hanya mendukung dua arsitektur tersebut. x86_64 belum diuji pada perangkat Android nyata. Tombol Setup coding tools mengunduh git, curl, CA certificates, Python, ripgrep, patch dan bubblewrap; membutuhkan internet. Sediakan setidaknya 1 GiB kosong untuk pemasangan; kebutuhan total meningkat mengikuti proyek dan paket.
 
 `targetSdk=28` disengaja untuk eksperimen sideload yang mengeksekusi guest binary di direktori privat; `minSdk=29` dan compile SDK 36. Ini menghasilkan peringatan Gradle dan bukan konfigurasi distribusi Play Store. Jangan menaikkan target tanpa mengganti serta menguji strategi eksekusi runtime. Kompatibilitas instalasi dan kebijakan OEM tetap harus diuji lewat APK tahap F.
 
@@ -46,6 +46,16 @@ python tools/stream_probe.py --interrupt
 python tools/stream_probe.py --tool
 ```
 
-Lihat `docs/VALIDATION.md` untuk bukti dan keterbatasan pengujian. Workflow `.github/workflows/android-build.yml` menjalankan tes core dan build debug APK ARM64 pada push ke main atau melalui workflow_dispatch. Unduh artifact `coding-sachet-arm64-debug` dari run yang sukses. APK debug ini untuk pengujian; blocker sandbox yang tercatat belum terselesaikan. Tidak ada release produksi atau signing key pribadi yang disertakan.
+Lihat `docs/VALIDATION.md` untuk bukti dan keterbatasan pengujian. Workflow `.github/workflows/android-build.yml` menjalankan matrix `arm64-v8a` dan `x86_64` pada push ke main atau workflow_dispatch. Setiap job menyiapkan runtime khusus ABI, menjalankan tes core, membangun APK split tanpa universal APK, lalu memeriksa ABI ELF, checksum runtime, dan versi APK. Prerelease diterbitkan hanya setelah kedua job berhasil, dengan tag `v0.1.0-dev.N`, judul `Coding Sachet #N`, dan `versionCode=N` (nomor run workflow). Asset: `coding-sachet-0.1.0-dev.N-arm64-v8a.apk`, `coding-sachet-0.1.0-dev.N-x86_64.apk`, serta `SHA256SUMS.txt`. Unduh dari Releases pada repo privat menggunakan akun yang memiliki akses.
+
+Untuk build satu ABI secara lokal, pasangkan parameter persiapan dan Gradle:
+
+```sh
+python tools/prepare_runtime.py --abi x86_64
+./gradlew :core:test :app:assembleDebug -PruntimeAbi=x86_64 -PbuildNumber=4
+python tools/verify_apk.py app/build/outputs/apk/debug/app-x86_64-debug.apk --abi x86_64 --build-number 4
+```
+
+Default lokal adalah ARM64. Jangan memakai assets hasil persiapan ABI lain; installer dan verifikasi CI menolak ketidakcocokan. APK debug ini untuk pengujian; blocker sandbox yang tercatat belum terselesaikan. Signing debug dapat berubah antar-run CI, sehingga upgrade bisa memerlukan backup dan uninstall. Tidak ada release produksi atau signing key pribadi yang disertakan.
 
 Untuk menguji Xingchi, masukkan key dan model yang memang tersedia di akun melalui Settings, sesuaikan path Base URL jika diwajibkan provider, kemudian Test connection. Jangan commit key atau mengirimkannya melalui chat. Model pada fixture hanyalah nama untuk pengujian protokol, bukan rekomendasi model Xingchi.
