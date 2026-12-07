@@ -7,7 +7,7 @@ Standalone coding assistant Android: Kotlin + Compose Foundation, PRoot Ubuntu p
 ## Fitur A–E
 
 - Runtime terpin dan diverifikasi SHA256; pemasangan staging, pemeriksaan ABI dan ruang kosong.
-- UI gelap terinspirasi palet z.ai, composer membulat, drawer proyek/riwayat, Files, Changes, dan aktivitas agent yang dapat dilipat. Tidak memakai Material3.
+- UI Compose dengan token visual Z.ai gelap/terang, header ringkas, composer 24 dp, drawer proyek/riwayat, Files/Changes melalui menu, serta tool inline yang dapat dilipat. Pesan pengguna berupa bubble, jawaban assistant memakai prose dan blok kode yang dapat disalin. Tidak memakai Material3 atau WebView. Kemiripan piksel belum diverifikasi melalui screenshot perangkat.
 - Startup Base URL + API key tersembunyi; Android Keystore AES-GCM, DataStore, model katalog atau manual, pengaturan dapat diubah. URL tidak otomatis ditambah `/v1`.
 - Handshake, thread baru/resume, streaming delta, approval accept sekali/decline, Stop, reconnect manual. Hanya satu task aktif; tidak mengulang request otomatis.
 - Proyek privat, impor ZIP ke proyek kosong, viewer, perbandingan isi file, snapshot sebelum task, restore yang menolak konflik setelah task. Stop tidak melakukan undo.

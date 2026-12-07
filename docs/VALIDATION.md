@@ -1,5 +1,13 @@
 # Validation record
 
+## Option A — antarmuka bergaya Z.ai
+
+- Acuan berasal dari CSS/JS publik frontend `prod-fe-1.2.82`, bukan screenshot browser: palet gelap/terang, composer bersudut 24 dp, batas konten 712 dp, serta gutter 12–16 dp diterapkan ke Compose native.
+- Parser Markdown streaming dan kebijakan follow diuji bersama lima regresi review tambahan; **75 tes core lulus**, tanpa failure/error/skip. Kompilasi debug offline berhasil. Tidak ada dependency baru, WebView, atau unduhan font.
+- Review independen menemukan lima masalah penting: anggaran tinggi composer saat IME aktif, jawaban klarifikasi yang hilang saat item keluar dari komposisi, kehilangan teks pada fence Markdown, opsi pertanyaan terpotong, dan urutan tool terhadap jawaban assistant. Perbaikan memakai kebijakan layout/state/order yang diuji di JVM serta pilihan native yang dapat membungkus penuh; hasil pengukuran Compose tetap memerlukan pengujian perangkat.
+- Tiga kekurangan minor masih ditunda: composer empty-state tetap di bawah, emphasis Markdown belum diformat, dan label history belum selalu menampilkan konteks proyek.
+- Shell, drawer, composer, menu native dan percakapan memakai komponen Compose; kontrak RPC Codex dipertahankan. Font menggunakan sans sistem Android. Kesetaraan piksel, IME, pembaca layar dan viewport 360/390/412 dp belum diverifikasi pada perangkat.
+
 ## Native coding chat — verifikasi lokal
 
 - Suite terbaru: **66 tes core lulus**, tanpa failure/error/skip; **14 tes Python lulus** dengan SDK/AAPT2 lokal. Kompilasi Android debug berhasil. Seluruh Gradle berjalan `--offline`; tidak ada unduhan dependency/runtime.

@@ -21,14 +21,14 @@ No downloads above 10 MB without approval. No new dependency or WebView. Native 
 ### Task 1: Presentation policy
 Files: core/.../ChatPresentation.kt and test/.../ChatPresentationTest.kt.
 Interfaces: MarkdownBlock(kind,text,language), markdownBlocks(text), shouldFollowLatest(atBottom,scrolling).
-- [ ] Write tests for mixed prose/fences, streaming fence, list/heading and scroll-away behavior; run core tests RED.
-- [ ] Implement parser/policy and run core suite GREEN.
+- [x] Write tests for mixed prose/fences, streaming fence, list/heading and scroll-away behavior; run core tests RED.
+- [x] Implement parser/policy and run core suite GREEN.
 
 ### Task 2: Native visual shell and conversation
 Files: app/.../ChatVisuals.kt, ChatScreen.kt, MainActivity.kt.
 Consumes Task 1 presentation helpers; produces Chat(engine,state,modifier), semantic theme tokens, accessible vector controls.
-- [ ] Apply theme, header/drawer, composer menus, conversation/code/tool rendering and follow policy.
-- [ ] Compile debug offline and run core/Python suites; inspect structure against source reference. Record unavailable device/screenshot checks.
+- [x] Apply theme, header/drawer, composer menus, conversation/code/tool rendering and follow policy.
+- [x] Compile debug offline and run core/Python suites; inspect structure against source reference. Record unavailable device/screenshot checks.
 
 ### Task 3: Review and delivery
 Files: docs/VALIDATION.md and this plan.
