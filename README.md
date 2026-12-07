@@ -79,3 +79,15 @@ python tools/verify_apk.py app/build/outputs/apk/debug/app-x86_64-debug.apk --ab
 Default lokal adalah ARM64. Jangan memakai assets hasil persiapan ABI lain; installer dan verifikasi CI menolak ketidakcocokan. Blocker sandbox yang tercatat belum terselesaikan. Signing debug dapat berubah antar-run CI. Debug dan release menggunakan application ID yang sama tetapi key berbeda: perpindahan dari debug ke release memerlukan backup lalu uninstall aplikasi debug; upgrade antar-release membutuhkan key yang sama. Tidak ada release produksi atau signing key pribadi yang disertakan.
 
 Untuk menguji Xingchi, masukkan key dan model yang memang tersedia di akun melalui Settings, sesuaikan path Base URL jika diwajibkan provider, kemudian Test connection. Jangan commit key atau mengirimkannya melalui chat. Model pada fixture hanyalah nama untuk pengujian protokol, bukan rekomendasi model Xingchi.
+
+## Native coding chat
+
+Composer menyediakan pilihan model dan effort berdasarkan `model/list` Codex 0.174.0. Gunakan **Muat kemampuan native** untuk membaca metadata; daftar ini bukan bukti bahwa provider kustom mendukung setiap model. Effort tidak ditebak jika metadata tidak tersedia. Pilihan disimpan per chat dan dikirim pada turn berikutnya. Konfigurasi model provider di Settings tetap tersedia sebagai fallback.
+
+Toggle **Plan / Build** memakai collaboration mode native `plan` / `default`, dengan instruksi bawaan Codex. Kontrol hanya aktif jika runtime melaporkan kedua mode dan model native telah dipilih. Ini fitur experimental app-server; kegagalan discovery menonaktifkan kontrol, tanpa emulasi prompt. Mode tidak mengganti sandbox/approval policy dan berpindah mode tidak otomatis mengirim prompt. Pertanyaan native `item/tool/requestUserInput` dapat dijawab di chat.
+
+Tool card menampilkan item dan delta native, dapat diperluas untuk output/diff, exit code atau durasi jika tersedia. Output dibatasi 16.000 karakter per item dan 100 item saat ini; API key aktif disensor. Kartu bersifat sementara, bukan riwayat tool persisten.
+
+Mengetik `/` menampilkan aksi compact thread yang mengirim `thread/compact/start`; ini bukan dispatcher seluruh slash command TUI. Slash command lain ditolak, dan dukungan mention file `@` belum diaktifkan karena kontrak native belum terverifikasi. Teks `@` biasa tetap teks biasa; tidak ada isi file yang disisipkan otomatis. Dukungan tambahan yang memerlukan workaround bridge harus disetujui dahulu.
+
+Kembali dari pilihan native ke konfigurasi provider memakai aksi **Chat baru · konfigurasi provider**, karena override model/mode native dapat bertahan pada thread lama. Riwayat chat lama tetap tersedia. Jika metadata pilihan tersimpan tidak tersedia, pengiriman dihentikan sebelum snapshot/prompt disimpan; muat ulang kemampuan atau gunakan aksi chat provider baru. Mengganti model mempertahankan mode yang dipilih; pilihan effort Default memakai default dari metadata jika tersedia.

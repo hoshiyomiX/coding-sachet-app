@@ -35,6 +35,7 @@ enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
     val messages: List<Message> = emptyList(), val interrupted: Boolean = false,
     val snapshot: String? = null, val afterHashes: Map<String, String?>? = null,
     val baselineStored: Boolean = false,
+    val selectedModel: String? = null, val effort: String? = null, val mode: String? = null,
 )
 data class Activity(val kind: String, val detail: String)
 data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String)

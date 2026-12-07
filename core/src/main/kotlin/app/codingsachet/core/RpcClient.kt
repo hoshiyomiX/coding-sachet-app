@@ -53,7 +53,7 @@ class RpcClient(private val transport: LineTransport, private val timeoutMs: Lon
     suspend fun initialize() {
         request("initialize", buildJsonObject {
             putJsonObject("clientInfo") { put("name", "coding_sachet"); put("title", "Coding Sachet"); put("version", "0.1.0") }
-            putJsonObject("capabilities") { put("experimentalApi", false) }
+            putJsonObject("capabilities") { put("experimentalApi", true) }
         })
         notify("initialized")
     }

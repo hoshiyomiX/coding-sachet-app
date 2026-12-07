@@ -287,6 +287,32 @@ class MainActivity : ComponentActivity() {
             Action("${if(showActivity) "▾" else "▸"} Agent activity (${state.activity.size})") { showActivity = !showActivity }
             if (showActivity) Column(Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState())) { state.activity.forEach { Label("${it.kind} · ${it.detail}", mono = true, size = 11) } }
         }
+        if (state.tools.isNotEmpty()) Column(Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState())) {
+            state.tools.forEach { tool -> key(tool.id) {
+                var expanded by remember { mutableStateOf(false) }
+                Card {
+                    Action("${if (expanded) "▾" else "▸"} ${tool.title.take(60)} · ${tool.status}") { expanded = !expanded }
+                    if (expanded) {
+                        tool.durationMs?.let { Label("${it} ms", size = 11) }
+                        tool.exitCode?.let { Label("Exit $it", size = 11) }
+                        SelectionContainer { Label(tool.output.ifEmpty { "Belum ada output native." }, mono = true, size = 11) }
+                    }
+                }
+            } }
+        }
+        state.userInput?.let { input -> key(input.id.toString()) {
+            var answers by remember { mutableStateOf(mapOf<String, String>()) }
+            Card {
+                input.questions.forEach { question ->
+                    Label(question.header, color = Accent); Label(question.question)
+                    question.options.forEach { option -> Action(option) { answers = answers + (question.id to option) } }
+                    BasicTextField(value = answers[question.id].orEmpty(), onValueChange = { answers = answers + (question.id to it) },
+                        modifier = Modifier.fillMaxWidth().background(Panel).padding(12.dp), textStyle = TextStyle(color = Ink, fontSize = 14.sp),
+                        visualTransformation = if (question.secret) androidx.compose.ui.text.input.PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None)
+                }
+                Action("Kirim jawaban", input.questions.all { !answers[it.id].isNullOrBlank() }) { engine.run { answerNative(answers) } }
+            }
+        } }
         state.approvals.firstOrNull()?.let { approval -> Card {
             Label("Persetujuan diperlukan", color = Accent)
             Label(approval.details, mono = true, size = 12)
@@ -296,6 +322,12 @@ class MainActivity : ComponentActivity() {
             }
         } }
         Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(20.dp)).border(1.dp, Border, RoundedCornerShape(20.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            NativeControls(engine, state)
+            if (prompt.startsWith("/")) {
+                Label("Perintah native tersedia melalui aksi berikut; slash CLI lain tidak dieksekusi.", size = 11)
+                Action("Compact thread", !state.busy && state.session?.threadId != null) { engine.run { compactNative() }; prompt = "" }
+            }
+            if (prompt.contains("@")) Label("Mention file/@ belum diaktifkan: dukungan native belum terverifikasi. Tidak ada isi file yang disisipkan otomatis.", size = 11)
             BasicTextField(prompt, { prompt = it }, enabled = !state.busy, textStyle = TextStyle(color = Ink, fontSize = 15.sp), cursorBrush = SolidColor(Accent),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp, max = 140.dp), decorationBox = { inner -> if(prompt.isEmpty()) Label("Jelaskan tugas coding…", color = Muted); inner() })
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -306,5 +338,34 @@ class MainActivity : ComponentActivity() {
             }
         }
         Spacer(Modifier.height(4.dp))
+    }
+}
+
+@Composable private fun NativeControls(engine: Engine, state: AppState) {
+    var modelsOpen by remember { mutableStateOf(false) }
+    var effortOpen by remember { mutableStateOf(false) }
+    val session = state.session
+    val model = state.nativeModels.find { it.model == session?.selectedModel }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Action(model?.label?.take(24) ?: "Model provider", !state.busy) { modelsOpen = !modelsOpen }
+        Action(session?.effort ?: "Effort default", !state.busy && model?.efforts?.isNotEmpty() == true) { effortOpen = !effortOpen }
+        Action(if (session?.mode == "plan") "Plan" else if (session?.mode == "default") "Build" else "Mode default",
+            !state.busy && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) {
+            engine.run { selectNative(model!!.model, session?.effort, if (session?.mode == "plan") "default" else "plan") }
+        }
+    }
+    if (modelsOpen) Column(Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState())) {
+        Action("Muat kemampuan native", !state.busy) { engine.run { discoverNative() } }
+        Label(state.nativeInfo, size = 11)
+        Action("Chat baru · konfigurasi provider", !state.busy) { engine.run { selectNative(null, null, null) }; modelsOpen = false }
+        state.nativeModels.forEach { candidate -> Action(candidate.label, !state.busy) {
+            engine.run { selectNative(candidate.model, candidate.defaultEffort?.takeIf { it in candidate.efforts }, session?.mode) }; modelsOpen = false
+        } }
+    }
+    if (effortOpen && model != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Action("Default", !state.busy) { engine.run { selectNative(model.model, model.defaultEffort?.takeIf { it in model.efforts }, session?.mode) }; effortOpen = false }
+        model.efforts.forEach { effort -> Action(effort, !state.busy) {
+            engine.run { selectNative(model.model, effort, session?.mode) }; effortOpen = false
+        } }
     }
 }

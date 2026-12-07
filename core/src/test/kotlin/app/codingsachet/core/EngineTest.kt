@@ -13,7 +13,8 @@ import kotlin.test.*
 class ScriptedProcess : Process() {
     private val stdout = PipedInputStream(4 * 1024 * 1024)
     private val server = PipedOutputStream(stdout)
-    val requests = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+    val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+    var nativeMetadata = false
     @Volatile var destroyed = false
     var holdTurn = false
     var resumeError = false
@@ -29,6 +30,8 @@ class ScriptedProcess : Process() {
             val method = obj["method"]?.jsonPrimitive?.content ?: return
             if (obj["id"] == null || method == holdMethod || (method == "turn/start" && holdTurn)) return
             val result = when (method) {
+                "model/list" -> if (nativeMetadata) """{"data":[{"model":"native","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}""" else "{}"
+                "collaborationMode/list" -> if (nativeMetadata) """{"data":[{"mode":"plan"},{"mode":"default"}]}""" else "{}"
                 "thread/start" -> """{"thread":{"id":"thread-1"}}"""
                 "turn/start" -> """{"turn":{"id":"turn-1"}}"""
                 else -> "{}"
@@ -51,6 +54,7 @@ class ScriptedProcess : Process() {
 }
 
 class TestHost : EngineHost {
+    var nativeMetadata = false
     override val ready = true
     override val availableBytes = Long.MAX_VALUE
     val saved = linkedMapOf<String, ChatSession>()
@@ -85,13 +89,77 @@ class TestHost : EngineHost {
     override fun stopService() { foreground = false; workEvents += false }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
         launchEntered?.countDown(); check(launchRelease?.await(5, TimeUnit.SECONDS) != false)
-        return ScriptedProcess().also { it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
+        return ScriptedProcess().also { it.nativeMetadata = nativeMetadata; it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
     }
 }
 
 suspend fun waitForCondition(timeoutMs: Long = 5_000, test: () -> Boolean) = withTimeout(timeoutMs) { while (!test()) delay(5) }
 
 class EngineTest {
+    @Test fun nativeSelectionSurvivesReconnectAndReachesTurnPayload() = fixture { engine, host, _ ->
+        host.nativeMetadata = true
+        engine.discoverNative()
+        assertEquals(listOf("high"), engine.state.value.nativeModels.single().efforts)
+        engine.selectNative("native", "high", "plan")
+        engine.disconnect()
+        engine.send("Plan this change")
+        val request = host.processes.last().requests.single { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("native", request["model"]!!.jsonPrimitive.content)
+        assertEquals("high", request["effort"]!!.jsonPrimitive.content)
+        assertEquals("plan", request["collaborationMode"]!!.jsonObject["mode"]!!.jsonPrimitive.content)
+        assertEquals(JsonNull, request["collaborationMode"]!!.jsonObject["settings"]!!.jsonObject["developer_instructions"])
+    }
+    @Test fun nativeQuestionsAndToolEventsUseActualRpcEnvelopes() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        process.emit("""{"method":"item/started","params":{"item":{"id":"cmd","type":"commandExecution","command":"ls","status":"inProgress"}}}""")
+        process.emit("""{"method":"item/commandExecution/outputDelta","params":{"itemId":"cmd","delta":"files"}}""")
+        process.emit("""{"id":"question","method":"item/tool/requestUserInput","params":{"questions":[{"id":"q","header":"Scope","question":"Which?","options":[{"label":"Small","description":"One file"}]}]}}""")
+        waitForCondition { engine.state.value.userInput != null }
+        assertEquals("files", engine.state.value.tools.single().output)
+        engine.answerNative(mapOf("q" to "Small"))
+        val answer = process.requests.single { it["id"]?.jsonPrimitive?.content == "question" }
+        assertEquals(NativeChat.answers(mapOf("q" to "Small")), answer["result"])
+        assertNull(engine.state.value.userInput)
+    }
+    @Test fun compactLoadsThreadOnNewProcess() = fixture { engine, host, _ ->
+        engine.send("hello")
+        host.processes.last().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        engine.compactNative()
+        val methods = host.processes.last().requests.mapNotNull { it["method"]?.jsonPrimitive?.content }
+        assertTrue(methods.indexOf("thread/resume") in 0 until methods.indexOf("thread/compact/start"))
+    }
+    @Test fun splitSecretsAndSessionTransitionsDoNotLeakTools() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.last()
+        process.emit("""{"method":"item/started","params":{"item":{"id":"c","type":"commandExecution","command":"ls"}}}""")
+        process.emit("""{"method":"item/commandExecution/outputDelta","params":{"itemId":"c","delta":"test-"}}""")
+        process.emit("""{"method":"item/commandExecution/outputDelta","params":{"itemId":"c","delta":"key"}}""")
+        waitForCondition { engine.state.value.tools.firstOrNull()?.output?.isNotEmpty() == true }
+        delay(50)
+        assertFalse(engine.state.value.tools.single().output.contains("test-key"))
+        engine.disconnect(); engine.newChat("other")
+        assertTrue(engine.state.value.tools.isEmpty())
+    }
+    @Test fun unavailableSavedMetadataDoesNotAppendFailedPrompts() = fixture { engine, host, _ ->
+        host.nativeMetadata = true; engine.discoverNative(); engine.selectNative("native", "high", "plan")
+        engine.disconnect(); host.nativeMetadata = false
+        val messages = engine.state.value.session!!.messages
+        engine.send("not dispatched")
+        assertEquals(messages, engine.state.value.session!!.messages)
+        assertTrue(host.processes.last().requests.none { it["method"]?.jsonPrimitive?.content == "turn/start" })
+    }
+    @Test fun providerResetCreatesHonestFreshNativeContext() = fixture { engine, host, _ ->
+        host.nativeMetadata = true; engine.discoverNative(); engine.selectNative("native", "high", "plan")
+        engine.send("hello")
+        host.processes.last().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        val previous = engine.state.value.session!!.id
+        engine.selectNative(null, null, null)
+        assertNotEquals(previous, engine.state.value.session!!.id)
+        assertNull(engine.state.value.session!!.threadId)
+    }
     private fun fixture(dispatcher: CoroutineDispatcher? = null,
         workspace: (File) -> Workspace = { Workspace(File(it, "projects"), File(it, "snapshots")) },
         test: suspend CoroutineScope.(EngineController, TestHost, File) -> Unit) = runBlocking {

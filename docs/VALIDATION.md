@@ -1,5 +1,11 @@
 # Validation record
 
+## Native coding chat — verifikasi lokal
+
+- Suite terbaru: **66 tes core lulus**, tanpa failure/error/skip; **14 tes Python lulus** dengan SDK/AAPT2 lokal. Kompilasi Android debug berhasil. Seluruh Gradle berjalan `--offline`; tidak ada unduhan dependency/runtime.
+- Satu review independen menemukan enam masalah penting. Regresi RED→GREEN mencakup `options: null` pada pertanyaan native, resume thread sebelum compact, reset konfigurasi ke chat provider baru, validasi metadata sebelum mutasi transcript, redaksi key yang terbelah antar-delta, dan pembersihan tool saat perpindahan chat.
+- Kontrak mode experimental diperiksa terhadap source Codex `rust-v0.174.0`; payload dan alur engine diuji dengan proses protokol terkontrol. Ini belum merupakan acceptance native runtime, provider langsung, atau interaksi UI pada perangkat.
+
 Lingkungan audit/perbaikan: Android ARM64 / Termux, JDK 21, 7 Desember 2026. Tidak ada API key pengguna yang dibaca atau dipakai.
 
 ## Verifikasi perbaikan audit
@@ -87,3 +93,9 @@ Ini membuktikan kendala akses kernel/proc pada lingkungan ini; penyebab pencaria
 6. Uji sandbox dengan command sederhana sebelum proyek nyata. Jika kernel menolak, tampilkan kegagalan; jangan menambahkan fallback tanpa sandbox secara diam-diam.
 7. Uji Stop saat pemasangan/launch/import/snapshot/turn-start, lalu ganti chat; tidak ada proses atau turn lama yang melanjutkan task baru. Ulangi task setelah bridge lama idle dan periksa wake lock aktif/idle pada perangkat.
 8. Isi batas riwayat/snapshot, hapus chat melalui konfirmasi, lalu bersihkan snapshot tak terpakai. Chat lain, snapshot yang masih dirujuk, `.git`, symlink target, dan file proyek harus tetap utuh. Sesi rusak harus membatalkan cleanup, bukan menghilangkan referensinya.
+
+## Native coding chat
+
+Implementasi mengikuti kontrak app-server Codex `rust-v0.174.0`: `model/list`, `collaborationMode/list`, `turn/start`, `item/tool/requestUserInput`, serta notifikasi item/tool. Capability discovery membatasi pilihan model/effort/mode; metadata Codex bukan bukti kompatibilitas live provider kustom. Plan memakai `plan`, label Build memakai `default`, dan instruksi mode builtin dipilih melalui `developer_instructions: null`.
+
+Generic `@file` dan dispatcher slash CLI tidak diemulasi. Aksi Compact memanggil RPC native; slash lain ditolak. Tool cards dibatasi 100 item, output 16.000 karakter per item dan tidak disimpan ke transcript. Pengujian perangkat, UI interaktif, dan provider live belum dilakukan; unduhan runtime/dependency di atas 10 MB tidak dilakukan.
