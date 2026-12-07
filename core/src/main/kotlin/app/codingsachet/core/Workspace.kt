@@ -114,7 +114,7 @@ open class Workspace(private val root: File, private val snapshots: File) {
             val before = File(dir, "files/$path").takeIf { it.isFile }
             val after = current[path]
             if (before != null && after != null && hash(before) == hash(after)) null
-            else FileDelta(path, before?.let { preview(it) }, after?.let { preview(it) })
+            else FileDelta(path, before?.let { preview(it) }, after?.let { preview(it) }, before?.canExecute(), after?.canExecute())
         }
     }
     fun restore(project: String, id: String, after: Map<String, String?>) {
@@ -123,17 +123,31 @@ open class Workspace(private val root: File, private val snapshots: File) {
         require(current == after) { "Konflik: proyek berubah setelah task. Restore dibatalkan." }
         val original = Json.decodeFromString<List<String>>(File(dir, "manifest.json").readText())
         val modes = Json.decodeFromString<Map<String, Boolean>>(File(dir, "modes.json").readText())
+        val base = this.project(project)
+        val removals = current.keys - original.toSet()
+        val directories = mutableSetOf<File>()
+        fun validateDirectory(directory: File) {
+            val children = directory.listFiles() ?: error("Direktori tidak dapat dibaca")
+            require(children.isNotEmpty()) { "Konflik direktori kosong: ${directory.relativeTo(base)}" }
+            children.forEach { child ->
+                require(child.name != ".git" && !java.nio.file.Files.isSymbolicLink(child.toPath())) { "Konflik path tersembunyi/symlink" }
+                if (child.isDirectory) validateDirectory(child)
+                else require(child.relativeTo(base).invariantSeparatorsPath in removals) { "Konflik file: ${child.name}" }
+            }
+            directories += directory
+        }
         // Validate every destination before any mutation.
         (original + current.keys).forEach { path ->
             val destination = resolve(project, path)
-            require(File(this.project(project), path).absoluteFile == destination) { "Konflik symlink: $path" }
-            require(!destination.isDirectory) { "Konflik direktori: $path" }
+            require(File(base, path).absoluteFile == destination && !java.nio.file.Files.isSymbolicLink(destination.toPath())) { "Konflik symlink: $path" }
+            if (destination.isDirectory && path in original) validateDirectory(destination)
             var parent = destination.parentFile
-            while (parent != null && parent != this.project(project)) {
-                require(!parent.isFile) { "Konflik parent: $path" }; parent = parent.parentFile
+            while (parent != null && parent != base) {
+                require(!parent.isFile || parent.relativeTo(base).invariantSeparatorsPath in removals) { "Konflik parent: $path" }; parent = parent.parentFile
             }
         }
+        removals.sortedByDescending { it.length }.forEach { check(resolve(project, it).delete()) { "Gagal menghapus file task: $it" } }
+        directories.sortedByDescending { it.path.length }.forEach { check(it.delete()) { "Gagal menghapus direktori task: ${it.name}" } }
         original.forEach { path -> val f = resolve(project, path); f.parentFile!!.mkdirs(); File(dir, "files/$path").copyTo(f, overwrite = true); f.setExecutable(modes[path] == true, false) }
-        (current.keys - original.toSet()).forEach { resolve(project, it).delete() }
     }
 }

@@ -58,6 +58,37 @@ class CoreTest {
         assertFails { w.restore("demo", snap, w.hashes("demo")) }
         assertEquals("agent", File(dir, "a").readText())
     }
+    @Test fun restoreReplacesAgentDirectoryWithOriginalFile() = workspace { w, _ ->
+        val path = File(w.project("demo"), "entry").apply { writeText("original") }
+        val snap = w.snapshot("demo")
+        path.delete(); File(path, "nested/child").apply { parentFile!!.mkdirs(); writeText("agent") }
+        w.restore("demo", snap, w.hashes("demo"))
+        assertTrue(path.isFile); assertEquals("original", path.readText())
+    }
+    @Test fun restoreReplacesAgentFileWithOriginalDirectory() = workspace { w, _ ->
+        val path = File(w.project("demo"), "entry")
+        File(path, "child").apply { parentFile!!.mkdirs(); writeText("original") }
+        val snap = w.snapshot("demo")
+        path.deleteRecursively(); path.writeText("agent")
+        w.restore("demo", snap, w.hashes("demo"))
+        assertTrue(path.isDirectory); assertEquals("original", File(path, "child").readText())
+    }
+    @Test fun restoreCannotDeleteIgnoredGitOrSymlinkInsideAReplacementDirectory() = workspace { w, tmp ->
+        val path = File(w.project("demo"), "entry").apply { writeText("original") }
+        val snap = w.snapshot("demo")
+        path.delete(); path.mkdir(); File(path, "agent").writeText("agent")
+        val outside = File(tmp, "outside").apply { writeText("private") }
+        Files.createSymbolicLink(File(path, "link").toPath(), outside.toPath())
+        File(path, ".git/config").apply { parentFile!!.mkdirs(); writeText("manual") }
+        assertFails { w.restore("demo", snap, w.hashes("demo")) }
+        assertEquals("manual", File(path, ".git/config").readText()); assertEquals("private", outside.readText())
+    }
+    @Test fun modeOnlyDiffExplainsExecutableChange() = workspace { w, _ ->
+        val path = File(w.project("demo"), "run.sh").apply { writeText("echo hi"); setExecutable(false, false) }
+        val snap = w.snapshot("demo"); path.setExecutable(true, false)
+        val diff = w.changes("demo", snap).single().display()
+        assertTrue(diff.contains("old mode 100644")); assertTrue(diff.contains("new mode 100755"))
+    }
     @Test fun endpointPreservesExplicitPath() {
         assertEquals("https://api.xingchiapi.com", Provider().validated().baseUrl)
         assertEquals("https://example.com/custom/v1/models", Provider(" https://example.com/custom/v1/ ").modelsUrl)

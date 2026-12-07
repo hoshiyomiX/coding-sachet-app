@@ -51,6 +51,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var shuttingDown = false
     private var checkpoint: Job? = null
     private var persistenceFailed = false
+    private var turnStartPending = false
+    private var turnCompleted = false
     init {
         scope.launch {
             try {
@@ -249,6 +251,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         check(host.availableBytes > 150L * 1024 * 1024) { "Storage tidak cukup untuk memulai task" }
         operation = currentCoroutineContext()[Job]
         persistenceFailed = false
+        turnStartPending = true; turnCompleted = false
         mutable.update { it.copy(busy = true, error = null, activity = emptyList(), providerLink = LinkState.CHECKING) }
         try {
             ensureConnected(); val client = rpc ?: error("Bridge belum siap")
@@ -264,18 +267,28 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     put("approvalPolicy", "on-request"); put("sandbox", if (verification) "read-only" else "workspace-write")
                 }).jsonObject["thread"]!!.jsonObject["id"]!!.jsonPrimitive.content
             } else {
-                client.request("thread/resume", buildJsonObject {
-                    put("threadId", session.threadId!!); put("cwd", "/workspace")
-                    put("sandbox", if (verification) "read-only" else "workspace-write")
-                    put("approvalPolicy", "on-request")
-                })
+                try {
+                    client.request("thread/resume", buildJsonObject {
+                        put("threadId", session.threadId!!); put("cwd", "/workspace")
+                        put("sandbox", if (verification) "read-only" else "workspace-write")
+                        put("approvalPolicy", "on-request")
+                    })
+                } catch (e: RpcFailure) {
+                    if (e.message.orEmpty().let { it.contains("no rollout found", ignoreCase = true) || it.contains("thread not found", ignoreCase = true) }) {
+                        mutable.update { it.copy(session = it.session?.copy(threadId = null)) }; persist()
+                    }
+                    throw e
+                }
                 session.threadId!!
             }
-            mutable.update { it.copy(session = it.session?.copy(threadId = thread)) }; persist()
             val result = client.request("turn/start", buildJsonObject {
                 put("threadId", thread)
                 putJsonArray("input") { addJsonObject { put("type", "text"); put("text", text); putJsonArray("text_elements") {} } }
             })
+            if (rpc !== client || state.value.session?.id != session.id) return@coroutineScope
+            mutable.update { it.copy(session = it.session?.copy(threadId = thread)) }; persist()
+            turnStartPending = false
+            if (turnCompleted) { operation = null; mutable.update { it.copy(busy = false) }; return@coroutineScope }
             if (!state.value.busy) return@coroutineScope
             turnId = result.jsonObject["turn"]!!.jsonObject["id"]!!.jsonPrimitive.content
             watchdog?.cancel(); watchdog = scope.launch {
@@ -362,7 +375,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     session = s.session?.copy(interrupted = status != "completed", messages = s.session.messages.map { it.copy(partial = false) }),
                     error = if (failed) "Task gagal. ${turn?.get("error")?.toString()?.let { raw -> if(apiKey.isEmpty()) raw else raw.replace(apiKey, "[redacted]") }?.take(600).orEmpty()}" else s.error,
                     info = "Task $status. Stop tidak membatalkan perubahan file.") }; persist()
-                operation = null; mutable.update { it.copy(busy = false) }
+                turnCompleted = true
+                if (!turnStartPending) { operation = null; mutable.update { it.copy(busy = false) } }
             }
             "error" -> mutable.update { it.copy(info = "Engine melaporkan error; menunggu status akhir task") }
         }

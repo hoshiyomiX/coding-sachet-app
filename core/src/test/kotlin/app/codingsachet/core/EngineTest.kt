@@ -53,6 +53,7 @@ class TestHost : EngineHost {
     var launchRelease: CountDownLatch? = null
     var holdTurn = false
     var failSave = false
+    var resumeError = false
     var saves = 0
     var foreground = false
     override suspend fun provider() = Provider(model = "test") to "test-key"
@@ -69,7 +70,7 @@ class TestHost : EngineHost {
     override fun stopService() { foreground = false }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
         launchEntered?.countDown(); check(launchRelease?.await(5, TimeUnit.SECONDS) != false)
-        return ScriptedProcess().also { it.holdTurn = holdTurn; processes += it }
+        return ScriptedProcess().also { it.holdTurn = holdTurn; it.resumeError = resumeError; processes += it }
     }
 }
 
@@ -99,6 +100,35 @@ class EngineTest {
         assertEquals(LinkState.DISCONNECTED, engine.state.value.bridge)
         assertTrue(host.processes.flatMap { it.requests }.none { it["method"]?.jsonPrimitive?.content == "turn/start" })
         engine.newChat("other"); assertEquals("other", engine.state.value.session?.project)
+    }
+    @Test fun temporaryThreadIsNotStoredBeforeTurnAcceptance() = fixture { engine, host, _ ->
+        host.holdTurn = true
+        val sending = launch { engine.send("hello") }
+        waitForCondition { host.processes.firstOrNull()?.requests?.any { it["method"]?.jsonPrimitive?.content == "turn/start" } == true }
+        assertNull(engine.state.value.session!!.threadId)
+        assertNull(host.saved[engine.state.value.session!!.id]!!.threadId)
+        engine.stop(); sending.join()
+        assertNull(host.saved[engine.state.value.session!!.id]!!.threadId)
+    }
+    @Test fun unusableResumeClearsThreadWithoutReplayingPrompt() = fixture { engine, host, _ ->
+        engine.select(ChatSession("old-session", "demo", threadId = "unusable")); host.resumeError = true
+        engine.send("one prompt")
+        assertNull(engine.state.value.session!!.threadId)
+        assertNull(host.saved["old-session"]!!.threadId)
+        assertEquals(1, engine.state.value.session!!.messages.count { it.role == "user" })
+        assertFalse(host.processes.single().requests.any { it["method"]?.jsonPrimitive?.content in listOf("thread/start", "turn/start") })
+    }
+    @Test fun earlyCompletionHoldsOwnershipUntilTurnAcceptanceIsStored() = fixture { engine, host, _ ->
+        host.holdTurn = true; val sending = launch { engine.send("hello") }
+        waitForCondition { host.processes.firstOrNull()?.requests?.any { it["method"]?.jsonPrimitive?.content == "turn/start" } == true }
+        val process = host.processes.single()
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { engine.state.value.session!!.messages.lastOrNull()?.partial == false }
+        assertTrue(engine.state.value.busy)
+        val request = process.requests.last { it["method"]?.jsonPrimitive?.content == "turn/start" }
+        process.emit("""{"id":${request["id"]},"result":{"turn":{"id":"turn-1"}}}""")
+        sending.join()
+        assertFalse(engine.state.value.busy); assertEquals("thread-1", host.saved[engine.state.value.session!!.id]!!.threadId)
     }
     @Test fun stopDuringTurnStartWaitsForShutdownBeforeReleasingBusy() = fixture { engine, host, _ ->
         host.holdTurn = true

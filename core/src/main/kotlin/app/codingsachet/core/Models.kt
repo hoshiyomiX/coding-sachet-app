@@ -37,9 +37,13 @@ enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
 )
 data class Activity(val kind: String, val detail: String)
 data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String)
-data class FileDelta(val path: String, val before: String?, val after: String?) {
+data class FileDelta(val path: String, val before: String?, val after: String?, val beforeExecutable: Boolean? = null, val afterExecutable: Boolean? = null) {
     fun display(): String = buildString {
         appendLine("--- a/$path"); appendLine("+++ b/$path")
+        if (beforeExecutable != afterExecutable && beforeExecutable != null && afterExecutable != null) {
+            appendLine("old mode ${if (beforeExecutable) "100755" else "100644"}")
+            appendLine("new mode ${if (afterExecutable) "100755" else "100644"}")
+        }
         // Full-file diff, deliberately preserving every changed line.
         if (before == after) return@buildString
         before?.lines()?.forEach { appendLine("-$it") }
