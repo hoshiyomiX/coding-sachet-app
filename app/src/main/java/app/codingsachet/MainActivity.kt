@@ -41,14 +41,6 @@ import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
 
-private val Page = Color(0xFF161616)
-private val Panel = Color(0xFF202020)
-private val Elevated = Color(0xFF2B2B2B)
-private val Ink = Color(0xFFF8F8F8)
-private val Muted = Color(0xFFADADAD)
-private val Accent = Color(0xFF4099FF)
-private val Border = Color.White.copy(alpha = .1f)
-
 class SachetViewModel(app: Application) : AndroidViewModel(app) { val engine = Engine.get(app) }
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,18 +51,18 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable private fun Label(text: String, modifier: Modifier = Modifier, color: Color = Ink, mono: Boolean = false, size: Int = 14) {
+@Composable internal fun Label(text: String, modifier: Modifier = Modifier, color: Color = Ink, mono: Boolean = false, size: Int = 14) {
     BasicText(text, modifier, style = TextStyle(color = color, fontSize = size.sp, lineHeight = (size * 1.5).sp,
         fontFamily = if (mono) FontFamily.Monospace else FontFamily.SansSerif))
 }
-@Composable private fun Action(text: String, enabled: Boolean = true, accent: Boolean = false, onClick: () -> Unit) {
+@Composable internal fun Action(text: String, enabled: Boolean = true, accent: Boolean = false, onClick: () -> Unit) {
     Box(Modifier.defaultMinSize(minHeight = 48.dp).alpha(if(enabled) 1f else .4f)
         .background(if(accent) Accent else Elevated, RoundedCornerShape(12.dp))
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(horizontal = 14.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
         Label(text)
     }
 }
-@Composable private fun Field(label: String, value: String, onValueChange: (String) -> Unit, secret: Boolean = false, enabled: Boolean = true, multiline: Boolean = false) {
+@Composable internal fun Field(label: String, value: String, onValueChange: (String) -> Unit, secret: Boolean = false, enabled: Boolean = true, multiline: Boolean = false) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Label(label, color = Muted, size = 12)
         BasicTextField(value, onValueChange, enabled = enabled, singleLine = !multiline,
@@ -80,12 +72,21 @@ class MainActivity : ComponentActivity() {
                 .heightIn(min = 24.dp, max = if(multiline) 180.dp else 52.dp))
     }
 }
-@Composable private fun Card(content: @Composable ColumnScope.() -> Unit) {
+@Composable internal fun Card(content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp)).border(1.dp, Border, RoundedCornerShape(14.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
 }
 
 @Composable fun SachetApp(engine: Engine) {
+    var dark by remember { mutableStateOf(true) }
+    CompositionLocalProvider(LocalChatColors provides if (dark) DarkChatColors else LightChatColors) {
+        SachetShell(engine, dark) { dark = !dark }
+    }
+}
+
+@Composable private fun SachetShell(engine: Engine, dark: Boolean, toggleTheme: () -> Unit) {
     val state by engine.state.collectAsStateWithLifecycle()
+    var overflow by remember { mutableStateOf(false) }
+    var historyMenu by remember { mutableStateOf<ChatSession?>(null) }
     var settings by remember { mutableStateOf(false) }
     var drawer by remember { mutableStateOf(false) }
     var screen by remember { mutableStateOf("Chat") }
@@ -118,15 +119,15 @@ class MainActivity : ComponentActivity() {
         when {
             state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Label("Memuat Coding Sachet…") }
             !state.configured || settings -> Setup(engine, state, onDone = { settings = false })
-            else -> Column(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Action("☰") { drawer = true }
-                    Column(Modifier.weight(1f)) { Label("Coding Sachet", size = 18); Label(state.session?.project ?: "Buat proyek untuk mulai", color = Muted, size = 12) }
+            else -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconControl("menu", "Buka navigasi") { drawer = true }
+                    Column(Modifier.weight(1f)) { Label("Coding Sachet", size = 16); Label(state.session?.project ?: "Pilih proyek", color = Muted, size = 11) }
                     StatusDot(state) { detail = true }
+                    IconControl("plus", "Chat baru", !state.busy && state.session != null) { engine.run { newChat(state.session!!.project) } }
+                    IconControl("more", "Menu percakapan") { overflow = true }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("Chat", "Files", "Changes").forEach { tab -> Action(tab, !state.busy || tab == "Chat", accent = tab == screen) { screen = tab } }
-                }
+                if (screen != "Chat") QuietControl("Kembali ke chat") { screen = "Chat" }
                 if (!state.runtimeReady) Card {
                     Label("Runtime Linux + Codex belum dipasang")
                     Label("${BuildConfig.RUNTIME_ABI} · tanpa root · sediakan ≥1 GB. PRoot bukan batas keamanan. Sandbox Codex tetap aktif; ketidakcocokan tidak dilewati otomatis.", color = Muted, size = 12)
@@ -155,7 +156,7 @@ class MainActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .6f)).clickable { drawer = false })
             Column(Modifier.fillMaxHeight().widthIn(max = 320.dp).background(Panel).padding(18.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Label("Coding Sachet", size = 20)
-                Action("Settings", !state.busy) { settings = true; drawer = false }
+                QuietControl("Settings", !state.busy) { settings = true; drawer = false }
                 Field("Proyek baru / nama tujuan impor ZIP", projectName, { projectName = it }, enabled = !state.busy)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Action("Buat", !state.busy) { engine.run { newProject(projectName); drawer = false } }
@@ -167,14 +168,26 @@ class MainActivity : ComponentActivity() {
                 state.projects.forEach { project -> Action(project, !state.busy) { engine.run { newChat(project); drawer = false } } }
                 Label("Riwayat percakapan", color = Muted)
                 state.history.forEach { session ->
-                    Action("${session.project} · ${session.messages.firstOrNull()?.text?.take(32) ?: "Chat baru"}", !state.busy) { engine.run { select(session); drawer = false } }
-                    Action("Hapus chat…", !state.busy) { deleteConfirm = session }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        QuietControl(session.messages.firstOrNull()?.text?.take(60) ?: "${session.project} · Chat baru", !state.busy, selected = session.id == state.session?.id, modifier = Modifier.weight(1f)) { engine.run { select(session); drawer = false } }
+                        IconControl("more", "Opsi chat ${session.project}", !state.busy) { historyMenu = session }
+                    }
                 }
                 Action("Bersihkan snapshot tak terpakai…", !state.busy) { cleanupConfirm = true }
                 Action("Tutup") { drawer = false }
             }
         }
     }
+    if (overflow) Dialog(onDismissRequest = { overflow = false }) { Card {
+        listOf("Chat", "Files", "Changes").forEach { target -> QuietControl(target, !state.busy || target == "Chat") { screen = target; overflow = false } }
+        QuietControl("Koneksi dan aktivitas") { detail = true; overflow = false }
+        QuietControl(if (dark) "Tema terang" else "Tema gelap") { toggleTheme(); overflow = false }
+    } }
+    historyMenu?.let { session -> Dialog(onDismissRequest = { historyMenu = null }) { Card {
+        Label(session.project)
+        QuietControl("Hapus chat…", !state.busy) { deleteConfirm = session; historyMenu = null }
+        QuietControl("Batal") { historyMenu = null }
+    } } }
     if (detail) Dialog(onDismissRequest = { detail = false }) { Card {
         Label("Koneksi", size = 18)
         Label("Engine: Codex CLI 0.174.0\nBridge: ${state.bridge}\nProvider: ${state.providerLink}\nEndpoint: ${state.provider.baseUrl}\nStream: ${if(state.providerLink == LinkState.STREAMING) "aktif" else "idle"}\nEvent terakhir: ${state.lastEvent?.let { DateFormat.getTimeInstance().format(Date(it)) } ?: "belum ada"}", mono = true, size = 12)
@@ -265,107 +278,5 @@ class MainActivity : ComponentActivity() {
         if (state.error != null) Label(state.error!!, color = Color(0xFFFF8D8D))
         if (state.busy) Action("Stop") { engine.run { stop() } }
         Label("Status provider: ${state.providerLink}. Verifikasi live membutuhkan API key milikmu dan model yang mendukung Responses.", color = Muted, size = 12)
-    }
-}
-
-@Composable private fun Chat(engine: Engine, state: AppState, modifier: Modifier) {
-    var prompt by remember { mutableStateOf("") }
-    var showActivity by remember { mutableStateOf(false) }
-    val list = androidx.compose.foundation.lazy.rememberLazyListState()
-    val messages = state.session?.messages.orEmpty()
-    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) { if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex) }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (state.session?.interrupted == true && !state.busy) Label("Task sebelumnya terputus. Periksa Changes sebelum melanjutkan; tidak ada retry otomatis.", color = Color(0xFFFFCE80), size = 12)
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 10.dp)) {
-            if (messages.isEmpty()) item { Label("Apa yang ingin kamu buat?\nPilih model di Settings, lalu jelaskan tugas coding.", color = Muted, size = 18) }
-            items(messages) { message -> Card {
-                Label(if(message.role == "user") "You" else "Codex${if(message.partial) " · partial" else ""}", color = Muted, size = 12)
-                SelectionContainer { Label(message.text.ifBlank { "…" }, mono = message.text.contains("```")) }
-            } }
-        }
-        if (state.activity.isNotEmpty()) {
-            Action("${if(showActivity) "▾" else "▸"} Agent activity (${state.activity.size})") { showActivity = !showActivity }
-            if (showActivity) Column(Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState())) { state.activity.forEach { Label("${it.kind} · ${it.detail}", mono = true, size = 11) } }
-        }
-        if (state.tools.isNotEmpty()) Column(Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState())) {
-            state.tools.forEach { tool -> key(tool.id) {
-                var expanded by remember { mutableStateOf(false) }
-                Card {
-                    Action("${if (expanded) "▾" else "▸"} ${tool.title.take(60)} · ${tool.status}") { expanded = !expanded }
-                    if (expanded) {
-                        tool.durationMs?.let { Label("${it} ms", size = 11) }
-                        tool.exitCode?.let { Label("Exit $it", size = 11) }
-                        SelectionContainer { Label(tool.output.ifEmpty { "Belum ada output native." }, mono = true, size = 11) }
-                    }
-                }
-            } }
-        }
-        state.userInput?.let { input -> key(input.id.toString()) {
-            var answers by remember { mutableStateOf(mapOf<String, String>()) }
-            Card {
-                input.questions.forEach { question ->
-                    Label(question.header, color = Accent); Label(question.question)
-                    question.options.forEach { option -> Action(option) { answers = answers + (question.id to option) } }
-                    BasicTextField(value = answers[question.id].orEmpty(), onValueChange = { answers = answers + (question.id to it) },
-                        modifier = Modifier.fillMaxWidth().background(Panel).padding(12.dp), textStyle = TextStyle(color = Ink, fontSize = 14.sp),
-                        visualTransformation = if (question.secret) androidx.compose.ui.text.input.PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None)
-                }
-                Action("Kirim jawaban", input.questions.all { !answers[it.id].isNullOrBlank() }) { engine.run { answerNative(answers) } }
-            }
-        } }
-        state.approvals.firstOrNull()?.let { approval -> Card {
-            Label("Persetujuan diperlukan", color = Accent)
-            Label(approval.details, mono = true, size = 12)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Action("Setujui sekali", accent = true) { engine.run { approve(approval, true) } }
-                Action("Tolak") { engine.run { approve(approval, false) } }
-            }
-        } }
-        Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(20.dp)).border(1.dp, Border, RoundedCornerShape(20.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            NativeControls(engine, state)
-            if (prompt.startsWith("/")) {
-                Label("Perintah native tersedia melalui aksi berikut; slash CLI lain tidak dieksekusi.", size = 11)
-                Action("Compact thread", !state.busy && state.session?.threadId != null) { engine.run { compactNative() }; prompt = "" }
-            }
-            if (prompt.contains("@")) Label("Mention file/@ belum diaktifkan: dukungan native belum terverifikasi. Tidak ada isi file yang disisipkan otomatis.", size = 11)
-            BasicTextField(prompt, { prompt = it }, enabled = !state.busy, textStyle = TextStyle(color = Ink, fontSize = 15.sp), cursorBrush = SolidColor(Accent),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp, max = 140.dp), decorationBox = { inner -> if(prompt.isEmpty()) Label("Jelaskan tugas coding…", color = Muted); inner() })
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                if (state.busy) Action("Stop") { engine.run { stop() } }
-                else Action("Kirim ↑", state.runtimeReady && state.session != null && prompt.isNotBlank(), true) {
-                    val text = prompt; prompt = ""; engine.run { send(text) }
-                }
-            }
-        }
-        Spacer(Modifier.height(4.dp))
-    }
-}
-
-@Composable private fun NativeControls(engine: Engine, state: AppState) {
-    var modelsOpen by remember { mutableStateOf(false) }
-    var effortOpen by remember { mutableStateOf(false) }
-    val session = state.session
-    val model = state.nativeModels.find { it.model == session?.selectedModel }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Action(model?.label?.take(24) ?: "Model provider", !state.busy) { modelsOpen = !modelsOpen }
-        Action(session?.effort ?: "Effort default", !state.busy && model?.efforts?.isNotEmpty() == true) { effortOpen = !effortOpen }
-        Action(if (session?.mode == "plan") "Plan" else if (session?.mode == "default") "Build" else "Mode default",
-            !state.busy && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) {
-            engine.run { selectNative(model!!.model, session?.effort, if (session?.mode == "plan") "default" else "plan") }
-        }
-    }
-    if (modelsOpen) Column(Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState())) {
-        Action("Muat kemampuan native", !state.busy) { engine.run { discoverNative() } }
-        Label(state.nativeInfo, size = 11)
-        Action("Chat baru · konfigurasi provider", !state.busy) { engine.run { selectNative(null, null, null) }; modelsOpen = false }
-        state.nativeModels.forEach { candidate -> Action(candidate.label, !state.busy) {
-            engine.run { selectNative(candidate.model, candidate.defaultEffort?.takeIf { it in candidate.efforts }, session?.mode) }; modelsOpen = false
-        } }
-    }
-    if (effortOpen && model != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Action("Default", !state.busy) { engine.run { selectNative(model.model, model.defaultEffort?.takeIf { it in model.efforts }, session?.mode) }; effortOpen = false }
-        model.efforts.forEach { effort -> Action(effort, !state.busy) {
-            engine.run { selectNative(model.model, effort, session?.mode) }; effortOpen = false
-        } }
     }
 }
