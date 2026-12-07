@@ -56,6 +56,7 @@ class TestHost : EngineHost {
     var resumeError = false
     var saves = 0
     var foreground = false
+    val workEvents = mutableListOf<Boolean>()
     override suspend fun provider() = Provider(model = "test") to "test-key"
     override suspend fun saveProvider(provider: Provider, key: String) = Unit
     override suspend fun models(provider: Provider, key: String) = listOf("test")
@@ -65,9 +66,11 @@ class TestHost : EngineHost {
         saved[session.id] = session; saves++
     }
     override suspend fun history() = saved.values.toList().reversed()
+    override suspend fun deleteSession(id: String) { saved.remove(id) }
+    override suspend fun snapshotReferences() = saved.values.mapNotNull { it.snapshot }.toSet()
     override suspend fun install(progress: (String) -> Unit) = Unit
-    override fun foreground() { foreground = true }
-    override fun stopService() { foreground = false }
+    override fun foreground(active: Boolean) { foreground = true; workEvents += active }
+    override fun stopService() { foreground = false; workEvents += false }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
         launchEntered?.countDown(); check(launchRelease?.await(5, TimeUnit.SECONDS) != false)
         return ScriptedProcess().also { it.holdTurn = holdTurn; it.resumeError = resumeError; processes += it }
@@ -129,6 +132,40 @@ class EngineTest {
         process.emit("""{"id":${request["id"]},"result":{"turn":{"id":"turn-1"}}}""")
         sending.join()
         assertFalse(engine.state.value.busy); assertEquals("thread-1", host.saved[engine.state.value.session!!.id]!!.threadId)
+    }
+    @Test fun eachTaskOnAnIdleBridgeReacquiresAndReleasesActiveWork() = fixture { engine, host, _ ->
+        engine.connect(); host.workEvents.clear()
+        repeat(2) {
+            engine.send("hello")
+            host.processes.single().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+            waitForCondition { !engine.state.value.busy }
+        }
+        assertEquals(listOf(true, false, true, false), host.workEvents)
+        assertEquals(1, host.processes.size)
+    }
+    @Test fun sessionAndSnapshotDeletionRequireIdleAndExplicitConfirmation() = fixture { engine, host, dir ->
+        val shared = engine.workspace.snapshot("demo"); val unused = engine.workspace.snapshot("demo")
+        val one = ChatSession("one", "demo", snapshot = shared); val two = ChatSession("two", "demo", snapshot = shared)
+        host.saved.clear(); host.saved[one.id] = one; host.saved[two.id] = two; engine.select(one)
+        assertFails { engine.deleteSession("one", confirmed = false) }
+        assertFails { engine.cleanupSnapshots(confirmed = false) }
+        engine.deleteSession("one", confirmed = true)
+        assertEquals("two", engine.state.value.session!!.id); assertNotNull(host.saved["two"])
+        engine.cleanupSnapshots(confirmed = true)
+        assertTrue(File(dir, "snapshots/$shared").exists()); assertFalse(File(dir, "snapshots/$unused").exists())
+        engine.send("active")
+        assertFails { engine.deleteSession("two", confirmed = true) }
+        assertFails { engine.cleanupSnapshots(confirmed = true) }
+    }
+    @Test fun stopDuringImportHoldsBusyUntilTheImporterHasStopped() = fixture { engine, _, _ ->
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val importing = launch { engine.importProject("imported") { object : InputStream() {
+            override fun read(): Int { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)); return -1 }
+        } } }
+        withContext(Dispatchers.IO) { check(entered.await(5, TimeUnit.SECONDS)) }
+        val stopping = launch { engine.stop() }; delay(50)
+        try { assertTrue(engine.state.value.busy); assertFails { engine.send("cannot race importer") } }
+        finally { release.countDown(); importing.join(); stopping.join() }
     }
     @Test fun stopDuringTurnStartWaitsForShutdownBeforeReleasingBusy() = fixture { engine, host, _ ->
         host.holdTurn = true

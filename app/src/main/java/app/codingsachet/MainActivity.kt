@@ -95,6 +95,8 @@ class MainActivity : ComponentActivity() {
     var files by remember { mutableStateOf<List<String>>(emptyList()) }
     var changes by remember { mutableStateOf("") }
     var restoreConfirm by remember { mutableStateOf(false) }
+    var deleteConfirm by remember { mutableStateOf<ChatSession?>(null) }
+    var cleanupConfirm by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val importZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) engine.run {
@@ -164,7 +166,11 @@ class MainActivity : ComponentActivity() {
                 Label("Setup tools mengunduh paket Ubuntu (git, curl, Python, ripgrep, patch).", color = Muted, size = 11)
                 state.projects.forEach { project -> Action(project, !state.busy) { engine.run { newChat(project); drawer = false } } }
                 Label("Riwayat percakapan", color = Muted)
-                state.history.forEach { session -> Action("${session.project} · ${session.messages.firstOrNull()?.text?.take(32) ?: "Chat baru"}", !state.busy) { engine.run { select(session); drawer = false } } }
+                state.history.forEach { session ->
+                    Action("${session.project} · ${session.messages.firstOrNull()?.text?.take(32) ?: "Chat baru"}", !state.busy) { engine.run { select(session); drawer = false } }
+                    Action("Hapus chat…", !state.busy) { deleteConfirm = session }
+                }
+                Action("Bersihkan snapshot tak terpakai…", !state.busy) { cleanupConfirm = true }
                 Action("Tutup") { drawer = false }
             }
         }
@@ -188,6 +194,18 @@ class MainActivity : ComponentActivity() {
         Label("File baru dari task akan dihapus. Jika proyek berubah setelah task, restore ditolak. Riwayat chat tetap tersimpan.", color = Muted)
         Action("Restore", accent = true) { restoreConfirm = false; engine.run { restore() } }
         Action("Batal") { restoreConfirm = false }
+    } }
+    deleteConfirm?.let { session -> Dialog(onDismissRequest = { deleteConfirm = null }) { Card {
+        Label("Hapus chat ${session.project}?")
+        Label("Riwayat chat ini dihapus permanen. File proyek tetap disimpan. Snapshot dapat dibersihkan secara terpisah.", color = Muted)
+        Action("Hapus chat", !state.busy, accent = true) { deleteConfirm = null; engine.run { deleteSession(session.id, confirmed = true) } }
+        Action("Batal") { deleteConfirm = null }
+    } } }
+    if (cleanupConfirm) Dialog(onDismissRequest = { cleanupConfirm = false }) { Card {
+        Label("Hapus snapshot tak terpakai?")
+        Label("Hanya snapshot tanpa referensi dalam riwayat yang dihapus permanen. Snapshot chat yang tersimpan dan file proyek dipertahankan.", color = Muted)
+        Action("Bersihkan", !state.busy, accent = true) { cleanupConfirm = false; engine.run { cleanupSnapshots(confirmed = true) } }
+        Action("Batal") { cleanupConfirm = false }
     } }
 }
 

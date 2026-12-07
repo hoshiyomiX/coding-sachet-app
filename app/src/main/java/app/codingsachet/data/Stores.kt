@@ -11,9 +11,6 @@ import app.codingsachet.core.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -26,8 +23,13 @@ class Stores(private val context: Context) {
     private val base = stringPreferencesKey("baseUrl")
     private val model = stringPreferencesKey("model")
     private val secret = stringPreferencesKey("encryptedKey")
-    private val sessions = File(context.filesDir, "sessions").apply { mkdirs() }
-    private val json = Json { ignoreUnknownKeys = true }
+    private val sessions = SessionStore(File(context.filesDir, "sessions"),
+        readFile = { file -> AtomicFile(file).openRead().use { it.readBytes() } },
+        writeFile = { target, bytes ->
+            val file = AtomicFile(target); val output = file.startWrite()
+            try { output.write(bytes); file.finishWrite(output) }
+            catch (e: Exception) { file.failWrite(output); throw e }
+        })
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         return (ks.getKey("sachet-provider", null) as? SecretKey) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
@@ -54,18 +56,8 @@ class Stores(private val context: Context) {
         }
         context.settings.edit { it[base] = valid.baseUrl; it[model] = valid.model; it[secret] = encrypted }
     }
-    suspend fun save(session: ChatSession) = withContext(Dispatchers.IO) {
-        require(session.id.matches(Regex("[a-zA-Z0-9-]+")))
-        val encoded = SessionCodec.encode(session)
-        require(File(sessions, session.id + ".json").exists() || sessions.listFiles().orEmpty().count { it.extension == "json" } < 100) { "Batas 100 sesi tercapai" }
-        val file = AtomicFile(File(sessions, session.id + ".json"))
-        val output = file.startWrite()
-        try { output.write(encoded); file.finishWrite(output) }
-        catch (e: Exception) { file.failWrite(output); throw e }
-    }
-    suspend fun history(): List<ChatSession> = withContext(Dispatchers.IO) {
-        sessions.listFiles()?.filter { it.extension == "json" }?.sortedByDescending { it.lastModified() }?.mapNotNull {
-            runCatching { json.decodeFromString<ChatSession>(AtomicFile(it).openRead().bufferedReader().use { r -> r.readText() }) }.getOrNull()
-        }.orEmpty()
-    }
+    suspend fun save(session: ChatSession) = withContext(Dispatchers.IO) { sessions.save(session) }
+    suspend fun history(): List<ChatSession> = withContext(Dispatchers.IO) { sessions.history() }
+    suspend fun deleteSession(id: String) = withContext(Dispatchers.IO) { sessions.delete(id) }
+    suspend fun snapshotReferences(): Set<String> = withContext(Dispatchers.IO) { sessions.snapshotReferences() }
 }

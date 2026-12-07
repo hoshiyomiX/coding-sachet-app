@@ -5,9 +5,10 @@ import android.content.Intent
 import android.os.IBinder
 import android.os.PowerManager
 import app.codingsachet.Engine
+import app.codingsachet.core.ActiveWorkLock
 
 class RuntimeService : Service() {
-    private var wakeLock: PowerManager.WakeLock? = null
+    private lateinit var activeWork: ActiveWorkLock
     override fun onCreate() {
         super.onCreate()
         val manager = getSystemService(NotificationManager::class.java)
@@ -18,14 +19,16 @@ class RuntimeService : Service() {
         startForeground(1, Notification.Builder(this, "runtime").setContentTitle("Coding Sachet")
             .setContentText("Bridge Codex aktif · buka aplikasi untuk Stop")
             .setSmallIcon(android.R.drawable.stat_notify_sync).setContentIntent(pending).addAction(android.R.drawable.ic_media_pause, "Stop task", stop).setOngoing(true).build())
-        wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CodingSachet:runtime").apply { acquire(16 * 60 * 1000L) }
+        val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CodingSachet:runtime").apply { setReferenceCounted(false) }
+        activeWork = ActiveWorkLock({ lock.isHeld }, { lock.acquire(it) }, { lock.release() })
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "STOP") Engine.get(this).run { stop() }
+        else activeWork.update(intent?.action == "ACTIVE")
         return START_NOT_STICKY
     }
     override fun onDestroy() {
-        wakeLock?.let { if(it.isHeld) it.release() }; wakeLock = null
+        activeWork.update(false)
         super.onDestroy()
     }
     override fun onBind(intent: Intent?): IBinder? = null

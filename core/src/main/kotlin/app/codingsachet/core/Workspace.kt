@@ -94,6 +94,26 @@ open class Workspace(private val root: File, private val snapshots: File) {
         require(id.matches(Regex("[a-fA-F0-9-]{36}")))
         return File(snapshots, id).also { require(File(it, "project").readText() == project) }
     }
+    fun cleanupSnapshots(referenced: Set<String>): Int {
+        val pattern = Regex("[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}")
+        require(referenced.all { it.matches(pattern) }) { "Referensi snapshot tidak valid" }
+        require(snapshots.canonicalFile == snapshots.absoluteFile) { "Symlink penyimpanan snapshot tidak diizinkan" }
+        val candidates = (snapshots.listFiles() ?: error("Snapshot tidak dapat dibaca"))
+            .filter { it.name.matches(pattern) && it.name !in referenced }
+        require(candidates.all { it.isDirectory && !java.nio.file.Files.isSymbolicLink(it.toPath()) }) { "Path snapshot tidak valid" }
+        candidates.forEach { directory ->
+            java.nio.file.Files.walkFileTree(directory.toPath(), object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                override fun visitFile(file: java.nio.file.Path, attributes: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
+                    java.nio.file.Files.delete(file); return java.nio.file.FileVisitResult.CONTINUE
+                }
+                override fun postVisitDirectory(dir: java.nio.file.Path, error: java.io.IOException?): java.nio.file.FileVisitResult {
+                    if (error != null) throw error
+                    java.nio.file.Files.delete(dir); return java.nio.file.FileVisitResult.CONTINUE
+                }
+            })
+        }
+        return candidates.size
+    }
     fun hashes(project: String): Map<String, String?> = inventory(project).mapValues { hash(it.value) }
     private fun hash(file: File): String = MessageDigest.getInstance("SHA-256").let { d ->
         file.inputStream().use { input -> val b = ByteArray(8192); while (true) { val n = input.read(b); if (n < 0) break; d.update(b, 0, n) } }

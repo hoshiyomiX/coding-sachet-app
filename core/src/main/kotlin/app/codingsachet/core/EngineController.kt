@@ -25,9 +25,11 @@ interface EngineHost {
     suspend fun models(provider: Provider, key: String): List<String>
     suspend fun save(session: ChatSession)
     suspend fun history(): List<ChatSession>
+    suspend fun deleteSession(id: String)
+    suspend fun snapshotReferences(): Set<String>
     suspend fun install(progress: (String) -> Unit)
     fun launch(project: File, provider: Provider, key: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process
-    fun foreground()
+    fun foreground(active: Boolean)
     fun stopService()
 }
 
@@ -53,6 +55,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var persistenceFailed = false
     private var turnStartPending = false
     private var turnCompleted = false
+    private var taskSessionId: String? = null
     init {
         scope.launch {
             try {
@@ -72,9 +75,18 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         try { action() } catch (e: CancellationException) { throw e }
         catch (e: Exception) { mutable.update { it.copy(error = safeError(e)) } }
     } }
-    suspend fun saveProvider(provider: Provider, key: String) {
-        check(!state.value.busy) { "Hentikan task sebelum mengubah provider" }
-        disconnect(); host.saveProvider(provider, key); apiKey = key
+    private suspend fun idleMutation(action: suspend () -> Unit) = coroutineScope {
+        check(!state.value.busy && !shuttingDown) { "Satu operasi aktif saja" }
+        disconnect()
+        check(!state.value.busy && !shuttingDown) { "Satu operasi aktif saja" }
+        val owner = currentCoroutineContext()[Job]; operation = owner
+        mutable.update { it.copy(busy = true) }
+        try { action() } finally {
+            if (operation === owner) { operation = null; mutable.update { it.copy(busy = false) } }
+        }
+    }
+    suspend fun saveProvider(provider: Provider, key: String) = idleMutation {
+        host.saveProvider(provider, key); apiKey = key
         // A thread's endpoint/model is immutable here; changing configuration starts a new thread.
         val current = state.value.session?.copy(threadId = null)
         mutable.update { it.copy(provider = provider.validated(), configured = true, providerLink = LinkState.UNKNOWN, session = current, info = "Tersimpan. Provider belum diverifikasi melalui Responses.") }
@@ -82,56 +94,66 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun models(provider: Provider, key: String): List<String> = host.models(provider, key)
     suspend fun savedKey(): String = apiKey
-    suspend fun install() {
-        check(!state.value.busy)
+    suspend fun install() = idleMutation {
         installing = true
-        mutable.update { it.copy(busy = true) }
-        try { host.install { text -> mutable.update { it.copy(info = text) } }; mutable.update { it.copy(runtimeReady = true) } }
-        finally { installing = false; mutable.update { it.copy(busy = false) } }
+        try { host.foreground(true); host.install { text -> mutable.update { it.copy(info = text) } }; mutable.update { it.copy(runtimeReady = true) } }
+        finally { installing = false; host.stopService() }
     }
-    suspend fun setupTools() {
-        check(!state.value.busy); disconnect()
+    suspend fun setupTools() = idleMutation {
         val project = state.value.session?.project ?: error("Buat proyek dahulu")
         mutable.update { it.copy(busy = true, info = "Memasang git, curl, Python, ripgrep dan patch…") }
         try {
-            host.foreground()
+            host.foreground(true)
             withContext(Dispatchers.IO) {
                 val process = host.launch(workspace.project(project), state.value.provider, "", listOf("/bin/sh", "-lc", "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git curl ca-certificates python3 ripgrep patch bubblewrap"))
                 toolsProcess = process
-                val deadline = scope.launch { delay(10 * 60 * 1000L); withContext(Dispatchers.IO) { process.destroyForcibly() } }
+                var deadline: Job? = null
                 try {
+                    currentCoroutineContext().ensureActive()
+                    deadline = scope.launch { delay(10 * 60 * 1000L); withContext(Dispatchers.IO) { process.destroyForcibly() } }
                     process.inputStream.use { input -> val buffer = ByteArray(4096); while(input.read(buffer) >= 0) { /* discard package output */ } }
                     check(process.waitFor() == 0) { "Setup tools gagal. Periksa jaringan/storage dan coba lagi." }
-                } finally { deadline.cancel(); process.destroy(); toolsProcess = null }
+                } finally { deadline?.cancel(); ProcessTransport(process).close(); toolsProcess = null }
             }
             mutable.update { it.copy(info = "Tools siap: git, curl, Python, ripgrep, patch") }
-        } finally { mutable.update { it.copy(busy = false) }; host.stopService() }
+        } finally { host.stopService() }
     }
-    suspend fun newProject(name: String) {
-        check(!state.value.busy) { "Satu task aktif saja" }
+    suspend fun newProject(name: String) = idleMutation {
         withContext(Dispatchers.IO) { workspace.project(name) }
-        newChat(name)
+        createChat(name)
     }
-    suspend fun importProject(name: String, open: () -> java.io.InputStream) {
-        check(!state.value.busy) { "Satu operasi aktif saja" }
-        disconnect()
-        mutable.update { it.copy(busy = true) }
-        try {
-            withContext(Dispatchers.IO) { open().use { workspace.importZip(name, it) } }
-            val session = ChatSession(UUID.randomUUID().toString(), name)
-            mutable.update { it.copy(session = session, projects = workspace.projects(), activity = emptyList()) }
-            persist()
-        } finally { mutable.update { it.copy(busy = false) } }
+    suspend fun importProject(name: String, open: () -> java.io.InputStream) = idleMutation {
+        withContext(Dispatchers.IO) { open().use { workspace.importZip(name, it) } }
+        createChat(name)
     }
-    suspend fun newChat(project: String) {
-        check(!state.value.busy); disconnect()
+    suspend fun newChat(project: String) = idleMutation { createChat(project) }
+    private suspend fun createChat(project: String) {
+        workspace.project(project)
         persistenceFailed = false
         val session = ChatSession(UUID.randomUUID().toString(), project)
         mutable.update { it.copy(session = session, projects = workspace.projects(), activity = emptyList()) }; persist()
     }
-    suspend fun select(session: ChatSession) {
-        check(!state.value.busy); disconnect(); persistenceFailed = false
+    suspend fun select(session: ChatSession) = idleMutation {
+        workspace.project(session.project); persistenceFailed = false
         mutable.update { it.copy(session = session, activity = emptyList()) }
+    }
+    suspend fun deleteSession(id: String, confirmed: Boolean) {
+        require(confirmed) { "Konfirmasi penghapusan chat diperlukan" }
+        idleMutation {
+            saveLock.withLock {
+                host.deleteSession(id)
+                val history = host.history(); persistenceFailed = false
+                mutable.update { it.copy(history = history, session = if (it.session?.id == id) history.firstOrNull() else it.session,
+                    activity = emptyList(), info = "Chat dihapus. File proyek tetap disimpan.") }
+            }
+        }
+    }
+    suspend fun cleanupSnapshots(confirmed: Boolean) {
+        require(confirmed) { "Konfirmasi cleanup snapshot diperlukan" }
+        idleMutation {
+            val removed = saveLock.withLock { val referenced = host.snapshotReferences(); withContext(Dispatchers.IO) { workspace.cleanupSnapshots(referenced) } }
+            mutable.update { it.copy(info = "$removed snapshot tak terpakai dihapus. Snapshot dalam riwayat tetap disimpan.") }
+        }
     }
     private suspend fun persist(refreshHistory: Boolean = true) = saveLock.withLock {
         if (persistenceFailed) return@withLock
@@ -166,14 +188,14 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         try { ensureConnected() }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { disconnect(); throw e }
-        finally { if (operation === job && !shuttingDown) { operation = null; mutable.update { it.copy(busy = false) } } }
+        finally { if (operation === job && !shuttingDown) { operation = null; mutable.update { it.copy(busy = false) }; if (rpc != null) host.foreground(false) } }
     }
     private suspend fun ensureConnected() = connectionLock.withLock {
         if (rpc != null && state.value.bridge == LinkState.CONNECTED) return@withLock
         check(host.ready) { "Pasang runtime terlebih dahulu" }
         val project = state.value.session?.project ?: error("Buat proyek dahulu")
         val provider = state.value.provider; provider.config()
-        host.foreground()
+        host.foreground(true)
         mutable.update { it.copy(bridge = LinkState.CHECKING, providerLink = LinkState.UNKNOWN) }
         val epoch = generation
         var launched: Process? = null
@@ -234,12 +256,12 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 mutable.update { it.copy(error = safeError(e)) }
             } finally {
                 mutable.update { it.copy(busy = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList()) }
-                host.stopService(); shuttingDown = false
+                taskSessionId = null; host.stopService(); shuttingDown = false
             }
         } }
     }
     private suspend fun disconnectedTask() {
-        if (state.value.busy) {
+        if (state.value.busy && taskSessionId != null && taskSessionId == state.value.session?.id) {
             mutable.update { s -> s.copy(session = s.session?.copy(interrupted = true), approvals = emptyList(), info = "Task terputus; teks parsial dipertahankan. Kirim ulang secara manual setelah memeriksa Changes.") }
             finishSnapshot(); persist()
         }
@@ -252,9 +274,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         operation = currentCoroutineContext()[Job]
         persistenceFailed = false
         turnStartPending = true; turnCompleted = false
+        taskSessionId = state.value.session?.id
         mutable.update { it.copy(busy = true, error = null, activity = emptyList(), providerLink = LinkState.CHECKING) }
         try {
             ensureConnected(); val client = rpc ?: error("Bridge belum siap")
+            host.foreground(true)
             var session = state.value.session ?: error("Buat proyek dahulu")
             val snap = withContext(Dispatchers.IO) { workspace.snapshot(session.project) }
             session = session.copy(snapshot = snap, afterHashes = null, interrupted = true,
@@ -288,7 +312,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             if (rpc !== client || state.value.session?.id != session.id) return@coroutineScope
             mutable.update { it.copy(session = it.session?.copy(threadId = thread)) }; persist()
             turnStartPending = false
-            if (turnCompleted) { operation = null; mutable.update { it.copy(busy = false) }; return@coroutineScope }
+            if (turnCompleted) { operation = null; taskSessionId = null; mutable.update { it.copy(busy = false) }; host.foreground(false); return@coroutineScope }
             if (!state.value.busy) return@coroutineScope
             turnId = result.jsonObject["turn"]!!.jsonObject["id"]!!.jsonPrimitive.content
             watchdog?.cancel(); watchdog = scope.launch {
@@ -324,9 +348,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             mutable.update { it.copy(session = it.session?.copy(afterHashes = hashes)) }
         }
     }
-    suspend fun restore() {
-        check(!state.value.busy) { "Hentikan task dahulu" }; disconnect()
-        val session = state.value.session ?: return
+    suspend fun restore() = idleMutation {
+        val session = state.value.session ?: error("Buat proyek dahulu")
         withContext(Dispatchers.IO) { workspace.restore(session.project, session.snapshot ?: error("Snapshot tidak ada"), session.afterHashes ?: error("Task terputus; baseline akhir tidak diketahui. Restore otomatis dinonaktifkan.")) }
         mutable.update { it.copy(info = "Snapshot dipulihkan", session = session.copy(threadId = null, snapshot = null, afterHashes = null)) }; persist()
     }
@@ -376,7 +399,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     error = if (failed) "Task gagal. ${turn?.get("error")?.toString()?.let { raw -> if(apiKey.isEmpty()) raw else raw.replace(apiKey, "[redacted]") }?.take(600).orEmpty()}" else s.error,
                     info = "Task $status. Stop tidak membatalkan perubahan file.") }; persist()
                 turnCompleted = true
-                if (!turnStartPending) { operation = null; mutable.update { it.copy(busy = false) } }
+                if (!turnStartPending) { operation = null; taskSessionId = null; mutable.update { it.copy(busy = false) }; host.foreground(false) }
             }
             "error" -> mutable.update { it.copy(info = "Engine melaporkan error; menunggu status akhir task") }
         }

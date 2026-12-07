@@ -21,9 +21,11 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override suspend fun models(provider: Provider, key: String) = ProviderApi().models(provider, key)
     override suspend fun save(session: ChatSession) = stores.save(session)
     override suspend fun history() = stores.history()
+    override suspend fun deleteSession(id: String) = stores.deleteSession(id)
+    override suspend fun snapshotReferences() = stores.snapshotReferences()
     override suspend fun install(progress: (String) -> Unit) = installer.install(progress)
     override fun launch(project: File, provider: Provider, key: String, command: List<String>) = runtime.launch(project, provider, key, command)
-    override fun foreground() { context.startForegroundService(Intent(context, RuntimeService::class.java)) }
+    override fun foreground(active: Boolean) { context.startForegroundService(Intent(context, RuntimeService::class.java).setAction(if (active) "ACTIVE" else "IDLE")) }
     override fun stopService() { context.stopService(Intent(context, RuntimeService::class.java)) }
 }
 
