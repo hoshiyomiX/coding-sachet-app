@@ -170,6 +170,6 @@ class CoreTest {
         val error = async { runCatching { rpc.request("bad") } }; yield()
         rpc.accept("""{"id":"1","error":{"message":"bad request"}}""")
         assertTrue(error.await().exceptionOrNull() is RpcFailure)
-        assertFailsWith<TimeoutCancellationException> { rpc.request("never") }
+        assertTrue(assertFailsWith<RpcFailure> { rpc.request("never") }.message.orEmpty().contains("timeout"))
     }
 }

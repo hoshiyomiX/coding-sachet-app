@@ -145,7 +145,7 @@ class MainActivity : ComponentActivity() {
                         items(files) { path -> Action(path, !state.busy) { engine.run { preview = path to withContext(Dispatchers.IO) { workspace.read(state.session!!.project, path) } } } }
                     }
                     "Changes" -> Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Action("Restore snapshot…", !state.busy && state.session?.afterHashes != null) { restoreConfirm = true }
+                        Action("Restore snapshot…", !state.busy && (state.session?.afterHashes != null || state.session?.baselineStored == true)) { restoreConfirm = true }
                         SelectionContainer(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Label(changes.ifBlank { "Tidak ada perubahan." }, mono = true, size = 12) }
                     }
                 }

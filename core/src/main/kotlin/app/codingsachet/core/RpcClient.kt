@@ -26,7 +26,8 @@ class RpcClient(private val transport: LineTransport, private val timeoutMs: Lon
         pending[id] = waiter
         try {
             write(buildJsonObject { put("id", id); put("method", method); put("params", params) })
-            return withTimeout(timeoutMs) { waiter.await() }
+            return withTimeoutOrNull(timeoutMs) { waiter.await() }
+                ?: throw RpcFailure("RPC $method timeout setelah ${timeoutMs / 1000.0} detik")
         } finally { pending.remove(id) }
     }
     suspend fun notify(method: String) = write(buildJsonObject { put("method", method) })

@@ -94,6 +94,25 @@ open class Workspace(private val root: File, private val snapshots: File) {
         require(id.matches(Regex("[a-fA-F0-9-]{36}")))
         return File(snapshots, id).also { require(File(it, "project").readText() == project) }
     }
+    fun saveBaseline(project: String, id: String, hashes: Map<String, String?>) {
+        val directory = snapshotDir(id, project)
+        require(snapshots.canonicalFile == snapshots.absoluteFile && directory.canonicalFile == directory.absoluteFile) { "Symlink snapshot tidak diizinkan" }
+        val bytes = Json.encodeToString(hashes).toByteArray(Charsets.UTF_8)
+        require(bytes.size <= 100 * 1024 * 1024) { "Metadata snapshot melebihi 100 MiB" }
+        val pending = File(directory, ".after-${UUID.randomUUID()}.new")
+        try {
+            java.io.FileOutputStream(pending).use { it.write(bytes); it.fd.sync() }
+            java.nio.file.Files.move(pending.toPath(), File(directory, "after.json").toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally { java.nio.file.Files.deleteIfExists(pending.toPath()) }
+    }
+    fun loadBaseline(project: String, id: String): Map<String, String?> {
+        val directory = snapshotDir(id, project)
+        val file = File(directory, "after.json")
+        require(snapshots.canonicalFile == snapshots.absoluteFile && file.canonicalFile == file.absoluteFile) { "Symlink snapshot tidak diizinkan" }
+        require(file.length() <= 100 * 1024 * 1024) { "Metadata snapshot melebihi 100 MiB" }
+        return Json.decodeFromString(file.readText(Charsets.UTF_8))
+    }
     fun cleanupSnapshots(referenced: Set<String>): Int {
         val pattern = Regex("[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}")
         require(referenced.all { it.matches(pattern) }) { "Referensi snapshot tidak valid" }

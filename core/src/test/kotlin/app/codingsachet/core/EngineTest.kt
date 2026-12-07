@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.*
 import kotlinx.serialization.json.*
 import kotlin.test.*
 
@@ -16,19 +17,24 @@ class ScriptedProcess : Process() {
     @Volatile var destroyed = false
     var holdTurn = false
     var resumeError = false
+    var initializeError = false
+    var holdMethod: String? = null
+    var closeEntered: CountDownLatch? = null
+    var closeRelease: CountDownLatch? = null
     private val stdin = object : ByteArrayOutputStream() {
         override fun flush() {
             if (size() == 0) return
             val obj = Json.parseToJsonElement(toString("UTF-8").trim()).jsonObject; reset()
             requests += obj
             val method = obj["method"]?.jsonPrimitive?.content ?: return
-            if (obj["id"] == null || (method == "turn/start" && holdTurn)) return
+            if (obj["id"] == null || method == holdMethod || (method == "turn/start" && holdTurn)) return
             val result = when (method) {
                 "thread/start" -> """{"thread":{"id":"thread-1"}}"""
                 "turn/start" -> """{"turn":{"id":"turn-1"}}"""
                 else -> "{}"
             }
-            if (method == "thread/resume" && resumeError) emit("""{"id":${obj["id"]},"error":{"message":"no rollout found for thread id"}}""")
+            if (method == "initialize" && initializeError) emit("""{"id":${obj["id"]},"error":{"message":"initialization failed"}}""")
+            else if (method == "thread/resume" && resumeError) emit("""{"id":${obj["id"]},"error":{"message":"no rollout found for thread id"}}""")
             else emit("""{"id":${obj["id"]},"result":$result}""")
         }
     }
@@ -37,7 +43,7 @@ class ScriptedProcess : Process() {
     override fun getInputStream(): InputStream = stdout
     override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
     override fun getOutputStream(): OutputStream = stdin
-    override fun destroy() { destroyed = true; server.close(); stdout.close() }
+    override fun destroy() { closeEntered?.countDown(); check(closeRelease?.await(5, TimeUnit.SECONDS) != false); destroyed = true; server.close(); stdout.close() }
     override fun destroyForcibly(): Process { destroy(); return this }
     override fun waitFor(): Int = 0
     override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = destroyed
@@ -54,6 +60,11 @@ class TestHost : EngineHost {
     var holdTurn = false
     var failSave = false
     var resumeError = false
+    var initializeError = false
+    var holdMethod: String? = null
+    var store: SessionStore? = null
+    var closeEntered: CountDownLatch? = null
+    var closeRelease: CountDownLatch? = null
     var saves = 0
     var foreground = false
     val workEvents = mutableListOf<Boolean>()
@@ -62,6 +73,7 @@ class TestHost : EngineHost {
     override suspend fun models(provider: Provider, key: String) = listOf("test")
     override suspend fun save(session: ChatSession) {
         if (failSave) throw IOException("disk full")
+        store?.save(session)
         require(Json.encodeToString(ChatSession.serializer(), session).toByteArray().size <= 8 * 1024 * 1024)
         saved[session.id] = session; saves++
     }
@@ -73,18 +85,19 @@ class TestHost : EngineHost {
     override fun stopService() { foreground = false; workEvents += false }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
         launchEntered?.countDown(); check(launchRelease?.await(5, TimeUnit.SECONDS) != false)
-        return ScriptedProcess().also { it.holdTurn = holdTurn; it.resumeError = resumeError; processes += it }
+        return ScriptedProcess().also { it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
     }
 }
 
-suspend fun waitForCondition(test: () -> Boolean) = withTimeout(5_000) { while (!test()) delay(5) }
+suspend fun waitForCondition(timeoutMs: Long = 5_000, test: () -> Boolean) = withTimeout(timeoutMs) { while (!test()) delay(5) }
 
 class EngineTest {
-    private fun fixture(workspace: (File) -> Workspace = { Workspace(File(it, "projects"), File(it, "snapshots")) },
+    private fun fixture(dispatcher: CoroutineDispatcher? = null,
+        workspace: (File) -> Workspace = { Workspace(File(it, "projects"), File(it, "snapshots")) },
         test: suspend CoroutineScope.(EngineController, TestHost, File) -> Unit) = runBlocking {
         val dir = Files.createTempDirectory("engine-test").toFile()
         val uncaught = mutableListOf<Throwable>()
-        val owner = CoroutineScope(SupervisorJob() + coroutineContext.minusKey(Job) + CoroutineExceptionHandler { _, e -> uncaught += e })
+        val owner = CoroutineScope(SupervisorJob() + (dispatcher ?: coroutineContext.minusKey(Job)) + CoroutineExceptionHandler { _, e -> uncaught += e })
         val host = TestHost()
         val engine = EngineController(host, workspace(dir), owner)
         try {
@@ -103,6 +116,138 @@ class EngineTest {
         assertEquals(LinkState.DISCONNECTED, engine.state.value.bridge)
         assertTrue(host.processes.flatMap { it.requests }.none { it["method"]?.jsonPrimitive?.content == "turn/start" })
         engine.newChat("other"); assertEquals("other", engine.state.value.session?.project)
+    }
+    @Test fun failedNextSnapshotCannotAdoptManualEditsAsThePreviousBaseline() = fixture { engine, host, dir ->
+        val file = File(engine.workspace.project("demo"), "tracked").apply { writeText("original") }
+        engine.send("first task"); file.writeText("agent result")
+        host.processes.single().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        val previous = engine.state.value.session!!
+        file.writeText("manual edit")
+        RandomAccessFile(File(dir, "snapshots/quota-fixture"), "rw").use { it.setLength(513L * 1024 * 1024) }
+        engine.send("cannot create snapshot")
+        assertEquals(previous, engine.state.value.session, "failed preparation must preserve the previous completed task")
+        assertFails { engine.restore() }
+        assertEquals("manual edit", file.readText())
+    }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun initializeErrorOnImmediateDispatcherCannotDeadlockShutdown() = runBlocking {
+        val root = Files.createTempDirectory("immediate-engine").toFile()
+        val thread = java.util.concurrent.atomic.AtomicReference<Thread>()
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor { task -> Thread(task, "engine-test-main").also { thread.set(it) } }.asCoroutineDispatcher()
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun isDispatchNeeded(context: kotlin.coroutines.CoroutineContext) = Thread.currentThread() !== thread.get()
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) = executor.dispatch(context, block)
+        }
+        Dispatchers.setMain(dispatcher)
+        val errors = mutableListOf<Throwable>()
+        val owner = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, e -> errors += e })
+        val release = CountDownLatch(1); val entered = CountDownLatch(1)
+        val host = TestHost().apply { initializeError = true; closeEntered = entered; closeRelease = release }
+        val engine = EngineController(host, Workspace(File(root, "projects"), File(root, "snapshots")), owner)
+        try {
+            waitForCondition { !engine.state.value.loading }
+            withContext(dispatcher) { engine.newProject("demo") }
+            val sending = owner.launch { engine.send("hello") }
+            withContext(Dispatchers.IO) { assertTrue(entered.await(3, TimeUnit.SECONDS)) }
+            withContext(dispatcher) { /* drain the immediate initialization failure handler */ }
+            release.countDown()
+            withTimeout(3_000) { sending.join() }
+            waitForCondition { !engine.state.value.busy }
+            assertTrue(host.processes.single().destroyed)
+            assertTrue(engine.state.value.error.orEmpty().contains("initialization failed"))
+            assertTrue(errors.isEmpty(), errors.toString())
+        } finally {
+            release.countDown(); host.processes.forEach { it.destroy() }; owner.cancel(); Dispatchers.resetMain(); executor.close(); root.deleteRecursively()
+        }
+    }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun unansweredRequestsTimeoutIntoControlledShutdown() {
+        for (method in listOf("thread/start", "thread/resume", "turn/start")) {
+            val clock = TestCoroutineScheduler(); val dispatcher = UnconfinedTestDispatcher(clock)
+            fixture(dispatcher = dispatcher) { engine, host, _ ->
+                if (method == "thread/resume") engine.select(ChatSession("existing-thread", "demo", threadId = "thread-1"))
+                host.holdMethod = method
+                val sending = launch(dispatcher) { engine.send("one prompt") }
+                waitForCondition { host.processes.firstOrNull()?.requests?.any { it["method"]?.jsonPrimitive?.content == method } == true }
+                clock.advanceTimeBy(30_001); clock.runCurrent()
+                waitForCondition { sending.isCompleted }
+                assertFalse(engine.state.value.busy, "request timeout must release busy: $method")
+                assertTrue(host.processes.single().destroyed, "request timeout must close the process: $method")
+                assertNotNull(engine.state.value.error, "request timeout must be visible: $method")
+            }
+        }
+    }
+    @Test fun cancellingTheSendOwnerClosesTheProcessAndReleasesBusy() = fixture { engine, host, _ ->
+        host.holdTurn = true
+        val sending = launch { engine.send("hello") }
+        waitForCondition { host.processes.firstOrNull()?.requests?.any { it["method"]?.jsonPrimitive?.content == "turn/start" } == true }
+        sending.cancelAndJoin()
+        assertFalse(engine.state.value.busy)
+        assertTrue(host.processes.single().destroyed)
+        assertTrue(engine.state.value.session!!.interrupted)
+    }
+    @Test fun largeCompletionMetadataDoesNotCrowdOutTheSavedTranscript() = fixture { engine, host, dir ->
+        val project = engine.workspace.project("demo")
+        repeat(20_000) { File(project, "file-${it.toString().padStart(5, '0')}").writeText("") }
+        val store = SessionStore(File(dir, "sessions")); host.store = store
+        val text = "漢".repeat(2_400_000)
+        val session = ChatSession("large-workspace", "demo", messages = listOf(Message("assistant", text)))
+        store.save(session); engine.select(session); engine.send("next")
+        host.processes.single().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition(60_000) { !engine.state.value.busy }
+        val saved = store.history().single()
+        assertFalse(saved.interrupted, engine.state.value.error.orEmpty())
+        assertFalse(saved.messages.last().partial)
+        assertEquals(text, saved.messages.first().text)
+        assertNull(engine.state.value.error)
+        engine.restore()
+        assertEquals(20_000, engine.workspace.files("demo").size)
+    }
+    @Test fun failedProductionStoreWriteRetainsTheCommittedFile() = fixture { engine, host, dir ->
+        val directory = File(dir, "sessions")
+        val store = SessionStore(directory); host.store = store
+        engine.send("hello")
+        val committed = File(directory, "${engine.state.value.session!!.id}.json").readBytes()
+        host.store = SessionStore(directory, writeFile = { file, bytes ->
+            File(file.path + ".new").writeBytes(bytes.copyOf(100))
+            throw IOException("disk full during atomic write")
+        })
+        host.processes.single().emit("""{"method":"item/agentMessage/delta","params":{"delta":"uncommitted text"}}""")
+        waitForCondition { host.processes.single().destroyed && !engine.state.value.busy }
+        assertContentEquals(committed, File(directory, "${engine.state.value.session!!.id}.json").readBytes())
+        assertEquals("", store.history().single().messages.last().text)
+        assertTrue(engine.state.value.error.orEmpty().contains("disk full"))
+    }
+    @Test fun failedBaselineRenameCannotEnableRestore() = fixture { engine, host, dir ->
+        val store = SessionStore(File(dir, "sessions")); host.store = store
+        engine.send("hello")
+        val session = engine.state.value.session!!
+        val file = File(dir, "sessions/${session.id}.json"); val committed = file.readBytes()
+        val destination = File(dir, "snapshots/${session.snapshot}/after.json").apply { mkdir() }
+        File(destination, "keep").writeText("rename must fail")
+        host.processes.single().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertContentEquals(committed, file.readBytes())
+        assertFails { engine.restore() }
+        assertEquals("rename must fail", File(destination, "keep").readText())
+    }
+    @Test fun failedCompletionCommitKeepsTheLastPartialSessionRecoverable() = fixture { engine, host, dir ->
+        val directory = File(dir, "sessions"); val store = SessionStore(directory); host.store = store
+        engine.send("hello")
+        val session = engine.state.value.session!!
+        val file = File(directory, "${session.id}.json"); val committed = file.readBytes()
+        host.store = SessionStore(directory, writeFile = { target, bytes ->
+            File(target.path + ".new").writeBytes(bytes.copyOf(100)); throw IOException("completion write failed")
+        })
+        host.processes.single().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertTrue(File(dir, "snapshots/${session.snapshot}/after.json").isFile)
+        assertContentEquals(committed, file.readBytes())
+        val recovered = store.history().single()
+        assertTrue(recovered.interrupted); assertTrue(recovered.messages.last().partial)
+        assertFalse(recovered.baselineStored)
+        assertTrue(engine.state.value.error.orEmpty().contains("completion write failed"))
     }
     @Test fun temporaryThreadIsNotStoredBeforeTurnAcceptance() = fixture { engine, host, _ ->
         host.holdTurn = true

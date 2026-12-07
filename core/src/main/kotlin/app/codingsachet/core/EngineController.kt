@@ -56,6 +56,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var turnStartPending = false
     private var turnCompleted = false
     private var taskSessionId: String? = null
+    private var taskSnapshotId: String? = null
+    private var closingOperation: Job? = null
     init {
         scope.launch {
             try {
@@ -186,7 +188,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         val job = currentCoroutineContext()[Job]; operation = job
         mutable.update { it.copy(busy = true) }
         try { ensureConnected() }
-        catch (e: CancellationException) { throw e }
+        catch (e: CancellationException) { if (operation === job && !shuttingDown) disconnect(); throw e }
         catch (e: Exception) { disconnect(); throw e }
         finally { if (operation === job && !shuttingDown) { operation = null; mutable.update { it.copy(busy = false) }; if (rpc != null) host.foreground(false) } }
     }
@@ -234,15 +236,18 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 scope.launch { if (rpc === client) disconnect() }
             }
         }
-        try { client.initialize(); mutable.update { it.copy(bridge = LinkState.CONNECTED, lastEvent = System.currentTimeMillis()) } }
-        catch (e: CancellationException) { throw e }
-        catch (e: Exception) { scope.launch { if (rpc === client) disconnect() }; throw e }
+        // The connecting operation owns initialization failure cleanup. Reader
+        // failures may still initiate shutdown, but must not compete with it.
+        client.initialize(); mutable.update { it.copy(bridge = LinkState.CONNECTED, lastEvent = System.currentTimeMillis()) }
     }
     suspend fun disconnect() {
         val caller = currentCoroutineContext()[Job]
+        // A reader-owned shutdown may already be joining this operation. Let
+        // the operation unwind instead of waiting for the shutdown that joins it.
+        if (shuttingDown && caller === closingOperation) return
         withContext(NonCancellable) { shutdownLock.withLock {
             shuttingDown = true; generation++
-            val active = operation; operation = null
+            val active = operation; closingOperation = active; operation = null
             val old = rpc; rpc = null
             val readers = processJob; processJob = null
             watchdog?.cancel(); checkpoint?.cancelAndJoin(); checkpoint = null; turnId = null
@@ -256,12 +261,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 mutable.update { it.copy(error = safeError(e)) }
             } finally {
                 mutable.update { it.copy(busy = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList()) }
-                taskSessionId = null; host.stopService(); shuttingDown = false
+                taskSessionId = null; taskSnapshotId = null; closingOperation = null; host.stopService(); shuttingDown = false
             }
         } }
     }
     private suspend fun disconnectedTask() {
-        if (state.value.busy && taskSessionId != null && taskSessionId == state.value.session?.id) {
+        if (state.value.busy && taskSessionId != null && taskSessionId == state.value.session?.id &&
+            taskSnapshotId != null && taskSnapshotId == state.value.session?.snapshot) {
             mutable.update { s -> s.copy(session = s.session?.copy(interrupted = true), approvals = emptyList(), info = "Task terputus; teks parsial dipertahankan. Kirim ulang secara manual setelah memeriksa Changes.") }
             finishSnapshot(); persist()
         }
@@ -275,16 +281,17 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         persistenceFailed = false
         turnStartPending = true; turnCompleted = false
         taskSessionId = state.value.session?.id
+        taskSnapshotId = null
         mutable.update { it.copy(busy = true, error = null, activity = emptyList(), providerLink = LinkState.CHECKING) }
         try {
             ensureConnected(); val client = rpc ?: error("Bridge belum siap")
             host.foreground(true)
             var session = state.value.session ?: error("Buat proyek dahulu")
             val snap = withContext(Dispatchers.IO) { workspace.snapshot(session.project) }
-            session = session.copy(snapshot = snap, afterHashes = null, interrupted = true,
+            session = session.copy(snapshot = snap, afterHashes = null, baselineStored = false, interrupted = true,
                 messages = session.messages + Message("user", text) + Message("assistant", "", partial = true))
             check(SessionCodec.fitsStream(session)) { "Sesi hampir penuh; buat chat baru" }
-            mutable.update { it.copy(session = session) }; persist(); streamChars = 0
+            mutable.update { it.copy(session = session) }; taskSnapshotId = snap; persist(); streamChars = 0
             val thread = if (session.threadId == null) {
                 client.request("thread/start", buildJsonObject {
                     put("model", state.value.provider.model); put("cwd", "/workspace")
@@ -312,14 +319,16 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             if (rpc !== client || state.value.session?.id != session.id) return@coroutineScope
             mutable.update { it.copy(session = it.session?.copy(threadId = thread)) }; persist()
             turnStartPending = false
-            if (turnCompleted) { operation = null; taskSessionId = null; mutable.update { it.copy(busy = false) }; host.foreground(false); return@coroutineScope }
+            if (turnCompleted) { operation = null; taskSessionId = null; taskSnapshotId = null; mutable.update { it.copy(busy = false) }; host.foreground(false); return@coroutineScope }
             if (!state.value.busy) return@coroutineScope
             turnId = result.jsonObject["turn"]!!.jsonObject["id"]!!.jsonPrimitive.content
             watchdog?.cancel(); watchdog = scope.launch {
                 delay(15 * 60 * 1000L)
                 if (state.value.busy) { mutable.update { it.copy(error = "Batas task 15 menit tercapai; bridge ditutup. Periksa Changes.") }; disconnect() }
             }
-        } catch (e: CancellationException) { throw e
+        } catch (e: CancellationException) {
+            if (operation === currentCoroutineContext()[Job] && !shuttingDown) disconnect()
+            throw e
         } catch (e: Exception) {
             mutable.update { it.copy(error = safeError(e), providerLink = LinkState.DISCONNECTED) }
             disconnect()
@@ -343,15 +352,20 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     private suspend fun finishSnapshot() {
         val session = state.value.session ?: return
-        if (session.snapshot != null) {
-            val hashes = withContext(Dispatchers.IO) { workspace.hashes(session.project) }
-            mutable.update { it.copy(session = it.session?.copy(afterHashes = hashes)) }
-        }
+        val snapshot = taskSnapshotId ?: return
+        if (session.id != taskSessionId || session.snapshot != snapshot || session.baselineStored) return
+        withContext(Dispatchers.IO) { workspace.saveBaseline(session.project, snapshot, workspace.hashes(session.project)) }
+        mutable.update { it.copy(session = it.session?.copy(afterHashes = null, baselineStored = true)) }
     }
     suspend fun restore() = idleMutation {
         val session = state.value.session ?: error("Buat proyek dahulu")
-        withContext(Dispatchers.IO) { workspace.restore(session.project, session.snapshot ?: error("Snapshot tidak ada"), session.afterHashes ?: error("Task terputus; baseline akhir tidak diketahui. Restore otomatis dinonaktifkan.")) }
-        mutable.update { it.copy(info = "Snapshot dipulihkan", session = session.copy(threadId = null, snapshot = null, afterHashes = null)) }; persist()
+        withContext(Dispatchers.IO) {
+            val snapshot = session.snapshot ?: error("Snapshot tidak ada")
+            val baseline = session.afterHashes ?: if (session.baselineStored) workspace.loadBaseline(session.project, snapshot)
+                else error("Task terputus; baseline akhir tidak diketahui. Restore otomatis dinonaktifkan.")
+            workspace.restore(session.project, snapshot, baseline)
+        }
+        mutable.update { it.copy(info = "Snapshot dipulihkan", session = session.copy(threadId = null, snapshot = null, afterHashes = null, baselineStored = false)) }; persist()
     }
     private suspend fun onEvent(client: RpcClient, event: JsonObject) {
         if (rpc !== client) return
@@ -399,7 +413,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     error = if (failed) "Task gagal. ${turn?.get("error")?.toString()?.let { raw -> if(apiKey.isEmpty()) raw else raw.replace(apiKey, "[redacted]") }?.take(600).orEmpty()}" else s.error,
                     info = "Task $status. Stop tidak membatalkan perubahan file.") }; persist()
                 turnCompleted = true
-                if (!turnStartPending) { operation = null; taskSessionId = null; mutable.update { it.copy(busy = false) }; host.foreground(false) }
+                if (!turnStartPending) { operation = null; taskSessionId = null; taskSnapshotId = null; mutable.update { it.copy(busy = false) }; host.foreground(false) }
             }
             "error" -> mutable.update { it.copy(info = "Engine melaporkan error; menunggu status akhir task") }
         }
