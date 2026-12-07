@@ -27,6 +27,9 @@ import kotlinx.coroutines.launch
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val messages = state.session?.messages.orEmpty()
+    val draft = remember { QuestionDraft() }
+    val requestId = state.userInput?.id?.toString()
+    var answers by remember(requestId) { mutableStateOf(draft.answersFor(requestId)) }
     var follow by remember { mutableStateOf(true) }
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (moving, forward) ->
@@ -37,7 +40,9 @@ import kotlinx.coroutines.launch
         if (shouldFollowLatest(follow, list.isScrollInProgress) && list.layoutInfo.totalItemsCount > 0)
             list.scrollToItem(list.layoutInfo.totalItemsCount - 1)
     }
-    Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+    val budget = composerBudget(maxHeight.value)
+    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.weight(1f).widthIn(max = 712.dp).fillMaxWidth()) {
             if (messages.isEmpty()) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Label("Apa yang ingin kamu buat?", size = 28)
@@ -46,7 +51,8 @@ import kotlinx.coroutines.launch
             }
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
                 if (state.session?.interrupted == true && !state.busy) item { Label("Task terputus. Periksa Changes sebelum melanjutkan.", color = Muted, size = 12) }
-                itemsIndexed(messages) { _, message ->
+                itemsIndexed(messages) { index, message ->
+                    if (index == toolInsertionIndex(messages.map { it.role }) && state.tools.isNotEmpty()) ToolGroup(state.tools)
                     if (message.role == "user") Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         SelectionContainer(Modifier.fillMaxWidth(.88f).background(Elevated, RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 12.dp)) { Label(message.text, size = 15) }
                     } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -54,8 +60,10 @@ import kotlinx.coroutines.launch
                         if (message.partial && message.text.isEmpty()) Label("Sedang bekerja…", color = Muted, size = 13)
                     }
                 }
-                if (state.tools.isNotEmpty()) item { ToolGroup(state.tools) }
-                state.userInput?.let { input -> item(key = "question-${input.id}") { NativeQuestions(engine, input) } }
+                if (toolInsertionIndex(messages.map { it.role }) == messages.size && state.tools.isNotEmpty()) item { ToolGroup(state.tools) }
+                state.userInput?.let { input -> item(key = "question-${input.id}") { NativeQuestions(engine, input, answers) { question, value ->
+                    draft.answer(input.id.toString(), question, value); answers = draft.answersFor(input.id.toString())
+                } } }
                 items(state.approvals) { approval -> Card {
                     Label("Persetujuan diperlukan", size = 15)
                     
@@ -71,7 +79,8 @@ import kotlinx.coroutines.launch
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
-        Composer(engine, state, prompt, { prompt = it }, { val text = prompt; engine.run { send(text) }; prompt = "" })
+        Composer(engine, state, prompt, { prompt = it }, { val text = prompt; engine.run { send(text) }; prompt = "" }, budget)
+    }
     }
 }
 
@@ -118,30 +127,29 @@ private fun inlineText(text: String): AnnotatedString = buildAnnotatedString {
     }
 }
 
-@Composable private fun NativeQuestions(engine: Engine, input: NativeInput) {
+@Composable private fun NativeQuestions(engine: Engine, input: NativeInput, answers: Map<String, String>, onAnswer: (String, String) -> Unit) {
     key(input.id.toString()) {
-        var answers by remember { mutableStateOf(mapOf<String, String>()) }
         Card {
             Label("Konfirmasi rencana", size = 16)
             input.questions.forEach { question ->
                 Label(question.header, color = Muted, size = 12); Label(question.question)
-                question.options.forEach { option -> QuietControl(option, selected = answers[question.id] == option) { answers = answers + (question.id to option) } }
-                Field("Jawaban", answers[question.id].orEmpty(), { answers = answers + (question.id to it) }, secret = question.secret, multiline = true)
+                question.options.forEach { option -> QuietControl(option, selected = answers[question.id] == option, maxLines = Int.MAX_VALUE) { onAnswer(question.id, option) } }
+                Field("Jawaban", answers[question.id].orEmpty(), { onAnswer(question.id, it) }, secret = question.secret, multiline = true)
             }
             QuietControl("Kirim jawaban", input.questions.all { !answers[it.id].isNullOrBlank() }, selected = true) { engine.run { answerNative(answers) } }
         }
     }
 }
 
-@Composable private fun Composer(engine: Engine, state: AppState, prompt: String, onText: (String) -> Unit, send: () -> Unit) {
+@Composable private fun Composer(engine: Engine, state: AppState, prompt: String, onText: (String) -> Unit, send: () -> Unit, budget: ComposerBudget) {
     var menu by remember { mutableStateOf<String?>(null) }
     val session = state.session
     val model = state.nativeModels.find { it.model == session?.selectedModel }
-    Column(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
+    Column(Modifier.widthIn(max = 712.dp).fillMaxWidth().heightIn(max = budget.composer.dp).padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
         if (prompt.startsWith("/")) QuietControl("Compact thread · aksi native", !state.busy && session?.threadId != null) { engine.run { compactNative() }; onText("") }
         if (prompt.contains("@")) Label("@file belum tersedia; isi file tidak disisipkan otomatis.", color = Muted, size = 11)
-        Column(Modifier.fillMaxWidth().background(Elevated, RoundedCornerShape(24.dp)).border(1.dp, Border, RoundedCornerShape(24.dp)).padding(start = 14.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
-            BasicTextField(prompt, onText, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp, max = 160.dp).padding(end = 6.dp),
+        Column(Modifier.weight(1f, fill = false).fillMaxWidth().background(Elevated, RoundedCornerShape(24.dp)).border(1.dp, Border, RoundedCornerShape(24.dp)).padding(start = 14.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
+            BasicTextField(prompt, onText, modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = budget.input.dp).padding(end = 6.dp),
                 textStyle = TextStyle(color = Ink, fontSize = 16.sp, lineHeight = 24.sp), cursorBrush = SolidColor(Ink),
                 decorationBox = { inner -> Box { if (prompt.isEmpty()) Label("Kirim pesan ke Coding Sachet", color = Muted, size = 16); inner() } })
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

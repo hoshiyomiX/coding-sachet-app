@@ -16,9 +16,9 @@ fun markdownBlocks(text: String): List<MarkdownBlock> {
         val trimmed = line.trimStart()
         val marker = Regex("^(`{3,}|~{3,})(.*)$").find(trimmed)
         if (fence != null) {
-            if (trimmed.startsWith(fence!!) && trimmed.removePrefix(fence!!).isBlank()) { flush("code"); fence = null }
+            if (trimmed.takeWhile { it == fence!!.first() }.length >= fence!!.length && trimmed.trimEnd().all { it == fence!!.first() }) { flush("code"); fence = null }
             else pending += line
-        } else if (marker != null) {
+        } else if (marker != null && !(marker.groupValues[1].startsWith('`') && '`' in marker.groupValues[2])) {
             flush("paragraph"); fence = marker.groupValues[1]; language = marker.groupValues[2].trim()
         } else when {
             line.isBlank() -> flush("paragraph")
@@ -32,3 +32,25 @@ fun markdownBlocks(text: String): List<MarkdownBlock> {
 }
 
 fun shouldFollowLatest(atBottom: Boolean, scrolling: Boolean): Boolean = atBottom && !scrolling
+
+data class ComposerBudget(val composer: Float, val input: Float)
+fun composerBudget(viewport: Float): ComposerBudget {
+    val height = minOf(238f, viewport.coerceAtLeast(0f) * .7f)
+    return ComposerBudget(height, (height - 78f).coerceIn(0f, 160f))
+}
+
+/** Request-scoped, memory-only answers, independent of lazy item lifetime. */
+class QuestionDraft {
+    private var request: String? = null
+    private var values = emptyMap<String, String>()
+    fun answersFor(id: String?): Map<String, String> {
+        if (id != request || id == null) { request = id; values = emptyMap() }
+        return values
+    }
+    fun answer(id: String, question: String, value: String) {
+        answersFor(id)
+        values = values + (question to value)
+    }
+}
+
+fun toolInsertionIndex(roles: List<String>): Int = roles.indexOfLast { it == "assistant" }.let { if (it < 0) roles.size else it }

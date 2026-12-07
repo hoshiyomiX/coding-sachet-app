@@ -49,9 +49,9 @@ val Accent = Color(0xFF4099FF)
     }
 }
 
-@Composable fun QuietControl(text: String, enabled: Boolean = true, selected: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
+@Composable fun QuietControl(text: String, enabled: Boolean = true, selected: Boolean = false, modifier: Modifier = Modifier, maxLines: Int = 2, onClick: () -> Unit) {
     Box(modifier.heightIn(min = 48.dp).alpha(if (enabled) 1f else .4f)
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(horizontal = 8.dp, vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
-        BasicText(text, maxLines = 2, overflow = TextOverflow.Ellipsis, style = TextStyle(color = if (selected) Ink else Muted, fontSize = 13.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal))
+        BasicText(text, maxLines = maxLines, overflow = TextOverflow.Ellipsis, style = TextStyle(color = if (selected) Ink else Muted, fontSize = 13.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal))
     }
 }
