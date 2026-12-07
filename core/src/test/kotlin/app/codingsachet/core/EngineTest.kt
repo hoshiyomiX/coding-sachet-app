@@ -33,6 +33,7 @@ class ScriptedProcess : Process() {
         }
     }
     fun emit(line: String) { synchronized(server) { server.write((line + "\n").toByteArray()); server.flush() } }
+    fun endOutput() { server.close() }
     override fun getInputStream(): InputStream = stdout
     override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
     override fun getOutputStream(): OutputStream = stdin
@@ -52,11 +53,16 @@ class TestHost : EngineHost {
     var launchRelease: CountDownLatch? = null
     var holdTurn = false
     var failSave = false
+    var saves = 0
     var foreground = false
     override suspend fun provider() = Provider(model = "test") to "test-key"
     override suspend fun saveProvider(provider: Provider, key: String) = Unit
     override suspend fun models(provider: Provider, key: String) = listOf("test")
-    override suspend fun save(session: ChatSession) { if (failSave) throw IOException("disk full"); saved[session.id] = session }
+    override suspend fun save(session: ChatSession) {
+        if (failSave) throw IOException("disk full")
+        require(Json.encodeToString(ChatSession.serializer(), session).toByteArray().size <= 8 * 1024 * 1024)
+        saved[session.id] = session; saves++
+    }
     override suspend fun history() = saved.values.toList().reversed()
     override suspend fun install(progress: (String) -> Unit) = Unit
     override fun foreground() { foreground = true }
@@ -73,12 +79,13 @@ class EngineTest {
     private fun fixture(workspace: (File) -> Workspace = { Workspace(File(it, "projects"), File(it, "snapshots")) },
         test: suspend CoroutineScope.(EngineController, TestHost, File) -> Unit) = runBlocking {
         val dir = Files.createTempDirectory("engine-test").toFile()
-        val owner = CoroutineScope(SupervisorJob() + coroutineContext.minusKey(Job))
+        val uncaught = mutableListOf<Throwable>()
+        val owner = CoroutineScope(SupervisorJob() + coroutineContext.minusKey(Job) + CoroutineExceptionHandler { _, e -> uncaught += e })
         val host = TestHost()
         val engine = EngineController(host, workspace(dir), owner)
         try {
             yield(); engine.newProject("demo"); test(engine, host, dir)
-        } finally { engine.disconnect(); owner.cancel(); dir.deleteRecursively() }
+        } finally { host.failSave = false; engine.disconnect(); owner.cancel(); dir.deleteRecursively(); assertTrue(uncaught.isEmpty(), uncaught.toString()) }
     }
     @Test fun stopDuringLaunchCannotStartOrAttachALateProcess() = fixture { engine, host, _ ->
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
@@ -128,6 +135,61 @@ class EngineTest {
         val job = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { transport.close() } }
         job.cancelAndJoin()
         assertTrue(process.destroyed)
+    }
+    @Test fun failedStreamingSaveKeepsCommittedDataAndStopsCleanly() = fixture { engine, host, _ ->
+        engine.send("hello"); val saved = host.saved.toMap(); host.failSave = true
+        host.processes.single().emit("""{"method":"item/agentMessage/delta","params":{"delta":"new text"}}""")
+        waitForCondition { host.processes.single().destroyed && !engine.state.value.busy }
+        assertEquals(saved, host.saved)
+        assertTrue(engine.state.value.error.orEmpty().contains("disk full"))
+    }
+    @Test fun persistenceCanRecoverIntoANewChatAfterDiskSpaceReturns() = fixture { engine, host, _ ->
+        engine.send("hello"); host.failSave = true
+        host.processes.single().emit("""{"method":"item/agentMessage/delta","params":{"delta":"new text"}}""")
+        waitForCondition { host.processes.single().destroyed && !engine.state.value.busy }
+        host.failSave = false; engine.newChat("demo")
+        assertNotNull(host.saved[engine.state.value.session!!.id])
+    }
+    @Test fun malformedFrameDisconnectsWithAControlledError() = fixture { engine, host, _ ->
+        engine.send("hello"); host.processes.single().emit("{bad json")
+        waitForCondition { host.processes.single().destroyed && !engine.state.value.busy }
+        assertNotNull(engine.state.value.error)
+    }
+    @Test fun oversizedFrameDisconnectsWithoutAnUncaughtCoroutineError() = fixture { engine, host, _ ->
+        engine.send("hello"); host.processes.single().emit("x".repeat(1_048_577))
+        waitForCondition { host.processes.single().destroyed && !engine.state.value.busy }
+        assertTrue(engine.state.value.error.orEmpty().contains("frame"))
+    }
+    @Test fun eofClosesProcessAndFlushesPartialSession() = fixture { engine, host, _ ->
+        engine.send("hello")
+        host.processes.single().emit("""{"method":"item/agentMessage/delta","params":{"delta":"partial"}}""")
+        host.processes.single().endOutput()
+        waitForCondition { host.processes.single().destroyed && !engine.state.value.busy }
+        assertEquals("partial", host.saved[engine.state.value.session!!.id]!!.messages.last().text)
+        assertTrue(engine.state.value.session!!.interrupted)
+    }
+    @Test fun streamCheckpointsAreBatchedAndCompletionFlushesFinalText() = fixture { engine, host, _ ->
+        engine.send("hello"); val before = host.saves
+        repeat(20) { host.processes.single().emit("""{"method":"item/agentMessage/delta","params":{"delta":"x"}}""") }
+        waitForCondition { engine.state.value.session!!.messages.last().text.length == 20 }
+        assertTrue(host.saves - before <= 1, "delta events must not each rewrite the whole history")
+        host.processes.single().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertEquals("x".repeat(20), host.saved[engine.state.value.session!!.id]!!.messages.last().text)
+    }
+    @Test fun unicodeAndEscapingRespectSerializedByteBudget() {
+        for ((history, delta) in listOf("\u0000".repeat(1_100_000) to "\u0000".repeat(100_000), "漢".repeat(2_100_000) to "漢".repeat(200_000))) {
+            fixture { engine, host, _ ->
+                val session = ChatSession("large-session", "demo", messages = listOf(Message("assistant", history)))
+                host.saved[session.id] = session; engine.select(session); engine.send("next")
+                repeat(2) { host.processes.single().emit(buildJsonObject {
+                    put("method", "item/agentMessage/delta"); putJsonObject("params") { put("delta", delta) }
+                }.toString()) }
+                waitForCondition { host.processes.single().destroyed && !engine.state.value.busy }
+                assertTrue(engine.state.value.error.orEmpty().contains("Sesi"))
+                assertTrue(Json.encodeToString(ChatSession.serializer(), host.saved[session.id]!!).toByteArray().size <= 7 * 1024 * 1024)
+            }
+        }
     }
     @Test fun stopDuringSnapshotCannotSendATurnOrChangeTheNextSession() {
         val entered = CountDownLatch(1); val release = CountDownLatch(1)

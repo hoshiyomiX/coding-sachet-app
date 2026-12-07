@@ -49,6 +49,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var operation: Job? = null
     private var generation = 0L
     private var shuttingDown = false
+    private var checkpoint: Job? = null
+    private var persistenceFailed = false
     init {
         scope.launch {
             try {
@@ -121,17 +123,38 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun newChat(project: String) {
         check(!state.value.busy); disconnect()
+        persistenceFailed = false
         val session = ChatSession(UUID.randomUUID().toString(), project)
         mutable.update { it.copy(session = session, projects = workspace.projects(), activity = emptyList()) }; persist()
     }
     suspend fun select(session: ChatSession) {
-        check(!state.value.busy); disconnect(); mutable.update { it.copy(session = session, activity = emptyList()) }
+        check(!state.value.busy); disconnect(); persistenceFailed = false
+        mutable.update { it.copy(session = session, activity = emptyList()) }
     }
     private suspend fun persist(refreshHistory: Boolean = true) = saveLock.withLock {
-        state.value.session?.let { host.save(it) }
+        if (persistenceFailed) return@withLock
+        try { state.value.session?.let { SessionCodec.encode(it); host.save(it) } }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { persistenceFailed = true; throw e }
         if (refreshHistory) {
             val history = host.history()
             mutable.update { it.copy(history = history) }
+        }
+    }
+    private fun connectionFailure(client: RpcClient, error: Throwable) {
+        scope.launch {
+            if (rpc !== client) return@launch
+            mutable.update { it.copy(error = safeError(error)) }
+            disconnect()
+        }
+    }
+    private fun checkpoint(client: RpcClient) {
+        if (checkpoint?.isActive == true) return
+        checkpoint = scope.launch {
+            delay(250)
+            try { if (rpc === client) persist(refreshHistory = false) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { connectionFailure(client, e) }
         }
     }
     suspend fun connect() = coroutineScope {
@@ -161,10 +184,15 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
         val client = RpcClient(ProcessTransport(process)); rpc = client
         processJob = scope.launch {
-            val events = launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect { onEvent(client, it) } }
+            val events = launch(start = CoroutineStart.UNDISPATCHED) {
+                try { client.events.collect { onEvent(client, it) } }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { connectionFailure(client, e) }
+            }
             val stderr = launch(Dispatchers.IO) {
                 // Drain stderr, but never persist raw lines: subprocess errors may contain request data.
-                process.errorStream.use { input -> val buffer = ByteArray(4096); while (input.read(buffer) >= 0) { /* drain */ } }
+                try { process.errorStream.use { input -> val buffer = ByteArray(4096); while (input.read(buffer) >= 0) { /* drain */ } } }
+                catch (e: Exception) { if (isActive) connectionFailure(client, e) }
             }
             try {
                 withContext(Dispatchers.IO) { process.inputStream.bufferedReader().use { reader ->
@@ -175,8 +203,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                         else { check(line.length < 1_048_576) { "RPC frame terlalu besar" }; line.append(c.toChar()) }
                     }
                 } }
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) { connectionFailure(client, e)
             } finally {
-                client.disconnected(); events.cancel(); stderr.cancel()
+                client.disconnected(); events.join(); stderr.cancel()
                 scope.launch { if (rpc === client) disconnect() }
             }
         }
@@ -191,13 +221,15 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             val active = operation; operation = null
             val old = rpc; rpc = null
             val readers = processJob; processJob = null
-            watchdog?.cancel(); turnId = null
+            watchdog?.cancel(); checkpoint?.cancelAndJoin(); checkpoint = null; turnId = null
             if (active != caller) active?.cancel()
             try {
                 old?.close()
                 readers?.cancelAndJoin()
                 if (active != caller) active?.join()
                 disconnectedTask()
+            } catch (e: Exception) {
+                mutable.update { it.copy(error = safeError(e)) }
             } finally {
                 mutable.update { it.copy(busy = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList()) }
                 host.stopService(); shuttingDown = false
@@ -216,6 +248,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         check(state.value.session?.messages.orEmpty().sumOf { it.text.length } < 5_000_000) { "Riwayat sesi penuh. Buat chat baru." }
         check(host.availableBytes > 150L * 1024 * 1024) { "Storage tidak cukup untuk memulai task" }
         operation = currentCoroutineContext()[Job]
+        persistenceFailed = false
         mutable.update { it.copy(busy = true, error = null, activity = emptyList(), providerLink = LinkState.CHECKING) }
         try {
             ensureConnected(); val client = rpc ?: error("Bridge belum siap")
@@ -223,6 +256,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             val snap = withContext(Dispatchers.IO) { workspace.snapshot(session.project) }
             session = session.copy(snapshot = snap, afterHashes = null, interrupted = true,
                 messages = session.messages + Message("user", text) + Message("assistant", "", partial = true))
+            check(SessionCodec.fitsStream(session)) { "Sesi hampir penuh; buat chat baru" }
             mutable.update { it.copy(session = session) }; persist(); streamChars = 0
             val thread = if (session.threadId == null) {
                 client.request("thread/start", buildJsonObject {
@@ -300,11 +334,14 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 val delta = params["delta"]?.jsonPrimitive?.content.orEmpty()
                 streamChars += delta.length
                 if (streamChars > 2_000_000) { mutable.update { it.copy(error = "Output melampaui 2 juta karakter; task dihentikan") }; scope.launch { if (rpc === client) disconnect() }; return }
+                val previous = state.value.session ?: return
+                val messages = previous.messages.toMutableList()
+                if (messages.lastOrNull()?.role == "assistant") messages[messages.lastIndex] = messages.last().copy(text = messages.last().text + delta)
+                val candidate = previous.copy(messages = messages)
+                if (!SessionCodec.fitsStream(candidate)) { connectionFailure(client, IllegalStateException("Sesi hampir penuh; buat chat baru")); return }
                 mutable.update { s ->
-                    val messages = s.session?.messages.orEmpty().toMutableList()
-                    if (messages.lastOrNull()?.role == "assistant") messages[messages.lastIndex] = messages.last().copy(text = messages.last().text + delta)
-                    s.copy(providerLink = LinkState.STREAMING, session = s.session?.copy(messages = messages))
-                }; persist(refreshHistory = false)
+                    s.copy(providerLink = LinkState.STREAMING, session = candidate)
+                }; checkpoint(client)
             }
             "item/started", "item/completed" -> {
                 val item = params["item"] as? JsonObject
@@ -319,11 +356,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 val turn = params["turn"] as? JsonObject
                 val status = turn?.get("status")?.jsonPrimitive?.content ?: "unknown"
                 val failed = status == "failed"
-                mutable.update { s -> s.copy(busy = false, approvals = emptyList(),
+                checkpoint?.cancelAndJoin(); checkpoint = null
+                mutable.update { s -> s.copy(approvals = emptyList(),
                     providerLink = if (s.providerLink == LinkState.STREAMING) LinkState.CONNECTED else if (failed) LinkState.DISCONNECTED else s.providerLink,
                     session = s.session?.copy(interrupted = status != "completed", messages = s.session.messages.map { it.copy(partial = false) }),
                     error = if (failed) "Task gagal. ${turn?.get("error")?.toString()?.let { raw -> if(apiKey.isEmpty()) raw else raw.replace(apiKey, "[redacted]") }?.take(600).orEmpty()}" else s.error,
                     info = "Task $status. Stop tidak membatalkan perubahan file.") }; persist()
+                operation = null; mutable.update { it.copy(busy = false) }
             }
             "error" -> mutable.update { it.copy(info = "Engine melaporkan error; menunggu status akhir task") }
         }

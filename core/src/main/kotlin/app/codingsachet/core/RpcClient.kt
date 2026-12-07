@@ -1,8 +1,8 @@
 package app.codingsachet.core
 
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
@@ -16,8 +16,8 @@ class RpcClient(private val transport: LineTransport, private val timeoutMs: Lon
     private val next = AtomicLong()
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JsonElement>>()
     private val sendLock = Mutex()
-    private val incoming = MutableSharedFlow<JsonObject>(extraBufferCapacity = 256)
-    val events = incoming.asSharedFlow()
+    private val incoming = Channel<JsonObject>(256)
+    val events = incoming.receiveAsFlow()
     private val json = Json { ignoreUnknownKeys = true }
     private suspend fun write(obj: JsonObject) = sendLock.withLock { transport.send(obj.toString()) }
     suspend fun request(method: String, params: JsonElement = buildJsonObject {}): JsonElement {
@@ -35,9 +35,9 @@ class RpcClient(private val transport: LineTransport, private val timeoutMs: Lon
         put("id", id); putJsonObject("error") { put("code", -32601); put("message", "Unsupported client request") }
     })
     suspend fun accept(line: String) {
-        val obj = try { json.parseToJsonElement(line).jsonObject } catch (_: Exception) { return }
+        val obj = try { json.parseToJsonElement(line).jsonObject } catch (_: Exception) { throw RpcFailure("Frame RPC tidak valid") }
         val id = obj["id"]?.jsonPrimitive?.content
-        if (obj["method"] != null) incoming.emit(obj)
+        if (obj["method"] != null) incoming.send(obj)
         else if (id != null) {
             val waiter = pending.remove(id) ?: return
             if (obj["error"] != null) waiter.completeExceptionally(RpcFailure(obj["error"].toString()))
@@ -45,6 +45,7 @@ class RpcClient(private val transport: LineTransport, private val timeoutMs: Lon
         }
     }
     fun disconnected() {
+        incoming.close()
         pending.values.forEach { it.completeExceptionally(RpcFailure("Bridge terputus")) }; pending.clear()
     }
     suspend fun close() { disconnected(); transport.close() }

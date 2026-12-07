@@ -56,8 +56,7 @@ class Stores(private val context: Context) {
     }
     suspend fun save(session: ChatSession) = withContext(Dispatchers.IO) {
         require(session.id.matches(Regex("[a-zA-Z0-9-]+")))
-        val encoded = json.encodeToString(session).toByteArray()
-        require(encoded.size <= 8 * 1024 * 1024) { "Sesi melebihi 8 MiB; buat chat baru" }
+        val encoded = SessionCodec.encode(session)
         require(File(sessions, session.id + ".json").exists() || sessions.listFiles().orEmpty().count { it.extension == "json" } < 100) { "Batas 100 sesi tercapai" }
         val file = AtomicFile(File(sessions, session.id + ".json"))
         val output = file.startWrite()
