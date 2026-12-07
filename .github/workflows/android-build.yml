@@ -36,6 +36,8 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - name: Install Android SDK components
         run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+      - name: Test APK verification against compiled manifest fixtures
+        run: python3 -m unittest discover -s tools -p 'test_*.py' -v
       - name: Prepare verified ABI runtime
         run: python3 tools/prepare_runtime.py --abi '${{ matrix.abi }}'
       - name: Test core and build debug APK

@@ -1,17 +1,38 @@
 # Validation record
 
-Lingkungan: Android ARM64 / Termux, JDK 21. Tidak ada API key pengguna yang dibaca atau dipakai. Tahap F (APK/CI) belum dijalankan.
+Lingkungan audit/perbaikan: Android ARM64 / Termux, JDK 21, 7 Desember 2026. Tidak ada API key pengguna yang dibaca atau dipakai.
 
-## Bukti yang telah diperoleh
+## Verifikasi perbaikan audit
+
+- **47 tes core lulus, 0 gagal/error/skip.** Tes menjalankan EngineController, RPC, SessionStore, dan Workspace produksi. Fake process/provider hanya menggantikan batas proses/Android yang tidak tersedia di JVM.
+- Regresi meliputi ZIP staging dan hidden data, Stop saat launch/snapshot/turn-start/import, cleanup proses saat cancellation, EOF/frame rusak/frame terlalu besar, disk penuh, checkpoint streaming, anggaran byte JSON Unicode/escaping, thread sementara/resume hilang, completion sebelum balasan turn-start, transisi file/direktori, diff mode, batas sesi, referensi snapshot bersama, symlink, dan siklus active/idle wake lock.
+- **`:app:compileDebugKotlin` lulus beserta `processDebugResources`**, tanpa pengecualian task resource. SDK platform 36/build-tools 35.0.0 diperoleh dari arsip SDK resmi. Karena executable SDK Linux x86_64 tidak berjalan di Termux ARM64, kompilasi lokal memakai AAPT2 native Termux melalui `-Pandroid.aapt2FromMavenOverride=/path/to/native/aapt2`; pengganti ini hanya konfigurasi lokal, bukan perubahan CI.
+- **10 tes Python verifier lulus.** Fixture APK memiliki manifest biner yang benar-benar dikompilasi AAPT2. Tes kedua ABI memverifikasi bahwa versi manifest dan metadata harus sama; manifest hilang, duplikat, rusak, atau >2 MiB ditolak. Runtime fixture berisi header ELF sintetis: ini membuktikan perilaku verifier, bukan eksekusi runtime Android.
+- Verifier mendelegasikan pembacaan manifest biner kepada Android SDK `aapt2 dump badging`, dengan batas input manifest 2 MiB dan timeout 30 detik. `AAPT2`, `--aapt2`, atau SDK build-tools 35.0.0 menentukan executable. Tes Python juga membutuhkan platform 36 dan AAPT2.
+- CI kini menjalankan tes Python sebelum persiapan runtime. Perubahan branch ini belum dipush/dibangun/diterbitkan melalui CI; kompilasi Kotlin lokal tidak membuktikan assembly, instalasi, atau acceptance APK hasil perbaikan.
+
+Perintah yang digunakan (setel `AAPT2` pada host dengan executable pengganti; pada SDK Linux biasa tidak diperlukan):
+
+```sh
+python3 -m unittest discover -s tools -p 'test_*.py' -v
+./gradlew :core:test :app:compileDebugKotlin --offline --console=plain
+git diff --check
+```
+
+## Riwayat build APK sebelum perbaikan
+
+Pada baseline `8107fe3`, workflow run `47648651630` / build #5 berhasil untuk `arm64-v8a`, `x86_64`, dan publikasi prerelease `v0.1.0-dev.5` dengan kedua APK serta `SHA256SUMS.txt`. Ini bukti build/packaging baseline, bukan bukti build branch perbaikan atau pengujian runtime di kedua perangkat.
+
+## Bukti runtime dan core sebelum audit
 
 - `tools/prepare_runtime.py`: lima arsip terpin dalam `runtime-lock.json` lolos SHA256; rootfs/Codex assets dan native PRoot/dependensi berhasil disiapkan.
 - `tools/runtime_probe.py`: binary nyata mengembalikan `codex-cli 0.174.0`; app-server initialize berhasil di PRoot, platform `linux`, `aarch64`, CODEX_HOME terisolasi.
 - `tools/stream_probe.py`: request `/responses`, `stream=true`, delta `SACHET_STREAM_OK`, `turn/completed=completed`; `thread/resume` mempertahankan thread ID. Ini memakai fixture HTTP lokal, bukan endpoint produksi.
 - `tools/stream_probe.py --interrupt`: **PASS real turn/interrupt -> turn/completed status interrupted**. Probe menunggu `turn/started` sebelum mengirim interrupt; aplikasi memiliki fallback disconnect jika interrupt tidak selesai dalam 10 detik.
-- Uji core akhir: **14/14 PASS, 0 failures, 0 errors**; mencakup validasi endpoint, kerahasiaan konfigurasi, path/ZIP traversal, snapshot byte biner, restore konflik isi/mode/direktori, RPC out-of-order, approval, error, timeout, dan disconnect.
+- Uji core awal sebelum audit: **14/14 PASS, 0 failures, 0 errors**; mencakup validasi endpoint, kerahasiaan konfigurasi, path/ZIP traversal, snapshot byte biner, restore konflik isi/mode/direktori, RPC out-of-order, approval, error, timeout, dan disconnect. Regresi audit di atas memperluas cakupan ini.
 - Kompilasi Kotlin aplikasi awal: `:app:compileDebugKotlin` BUILD SUCCESSFUL. `processDebugResources` dikecualikan karena SDK build-tools host x86 tidak berjalan di Termux ARM64; aplikasi tidak mengacu ke resource R. Ini bukan bukti assembly/install APK.
 
-Perintah verifikasi akhir beserta output disimpan lokal dalam `.runtime/validation-gradle.log`; file tersebut diabaikan git. Pengujian tambahan mencakup executable bit dan konflik direktori sebelum restore.
+Catatan verifikasi awal disimpan lokal dalam `.runtime/validation-gradle.log`; file tersebut diabaikan git. Kutipan berikut adalah hasil historis sebelum perbaikan, bukan jumlah tes branch saat ini:
 
 ```text
 CoreTest: tests="14" skipped="0" failures="0" errors="0"
@@ -37,7 +58,7 @@ Ini membuktikan kendala akses kernel/proc pada lingkungan ini; penyebab pencaria
 - Dukungan command sandbox di bawah PRoot gagal pada probe perangkat ini; jangan menganggap keberhasilan handshake/streaming sebagai bukti eksekusi tool.
 - Simulasi server request approval diuji di core; approval native, interrupt saat tool aktif dan reconnect setelah process kill masih membutuhkan acceptance test APK. Interrupt pada turn Responses yang masih berjalan telah lulus probe nyata.
 
-## Acceptance test setelah tahap F
+## Acceptance APK yang masih diperlukan
 
 1. Pasang APK ARM64 pada perangkat bersih, jalankan instalasi runtime, ulangi dengan storage rendah/instalasi terputus.
 2. Simpan URL/key/model, tutup proses, buka kembali; key dapat dipakai namun tidak muncul di log/backup/config TOML.
@@ -45,3 +66,5 @@ Ini membuktikan kendala akses kernel/proc pada lingkungan ini; penyebab pencaria
 4. Task menambah, mengubah dan menghapus file; cek preview, approval, Stop dan snapshot. Ubah file setelah task: restore wajib menolak konflik.
 5. Background/rotate/kill aplikasi selama streaming; riwayat parsial bertahan, tidak ada retry otomatis atau dua task paralel.
 6. Uji sandbox dengan command sederhana sebelum proyek nyata. Jika kernel menolak, tampilkan kegagalan; jangan menambahkan fallback tanpa sandbox secara diam-diam.
+7. Uji Stop saat pemasangan/launch/import/snapshot/turn-start, lalu ganti chat; tidak ada proses atau turn lama yang melanjutkan task baru. Ulangi task setelah bridge lama idle dan periksa wake lock aktif/idle pada perangkat.
+8. Isi batas riwayat/snapshot, hapus chat melalui konfirmasi, lalu bersihkan snapshot tak terpakai. Chat lain, snapshot yang masih dirujuk, `.git`, symlink target, dan file proyek harus tetap utuh. Sesi rusak harus membatalkan cleanup, bukan menghilangkan referensinya.

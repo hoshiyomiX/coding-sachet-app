@@ -129,7 +129,7 @@ class MainActivity : ComponentActivity() {
                 }
                 if (!state.runtimeReady) Card {
                     Label("Runtime Linux + Codex belum dipasang")
-                    Label("ARM64 · tanpa root · sediakan ≥1 GB. PRoot bukan batas keamanan. Sandbox Codex tetap aktif; ketidakcocokan tidak dilewati otomatis.", color = Muted, size = 12)
+                    Label("${BuildConfig.RUNTIME_ABI} · tanpa root · sediakan ≥1 GB. PRoot bukan batas keamanan. Sandbox Codex tetap aktif; ketidakcocokan tidak dilewati otomatis.", color = Muted, size = 12)
                     Action("Pasang runtime", !state.busy) { engine.run { install() } }
                 }
                 if (state.info.isNotBlank()) Label(state.info, color = Muted, size = 12)

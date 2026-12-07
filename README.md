@@ -25,7 +25,7 @@ PRoot bukan batas keamanan. Codex memakai sandbox `workspace-write` / approval `
 
 Snapshot mencakup file reguler dan executable bit, tidak mencakup `.git`, symlink, atau direktori kosong. Diff MVP menampilkan isi sebelum/sesudah, bukan hunk Git. Restore preflight menolak perubahan isi/mode dan konflik path; kegagalan I/O saat penulisan tetap dapat menghasilkan restore parsial. Task yang mati tanpa baseline akhir tidak dapat direstore otomatis. Tidak ada terminal interaktif, editor penuh, preview web, login GitHub, atau build Android di dalam aplikasi.
 
-Metadata sesi menggunakan JSON privat dengan `AtomicFile` (maksimum 100 sesi, 8 MiB/sesi), bukan Room: format kecil ini menjaga penulisan atomik tanpa migrasi basis data pada MVP. Snapshot maksimum 100 MiB/task dan 512 MiB total; ZIP maksimum 100 MiB/20.000 entry, viewer 1 MiB, task 15 menit. Tidak ada penghapusan snapshot otomatis; batas penuh memerlukan pengelolaan data manual.
+Metadata sesi menggunakan JSON privat dengan `AtomicFile` (maksimum 100 sesi, 8 MiB/sesi), bukan Room: format kecil ini menjaga penulisan atomik tanpa migrasi basis data pada MVP. Snapshot maksimum 100 MiB/task dan 512 MiB total; ZIP maksimum 100 MiB/20.000 entry, viewer 1 MiB, task 15 menit. Drawer riwayat menyediakan hapus chat dan cleanup snapshot dengan konfirmasi; cleanup hanya menghapus snapshot yang tidak dirujuk sesi tersimpan dan dibatalkan bila ada sesi yang tidak dapat dibaca. File proyek tidak dihapus. Tidak ada cleanup otomatis.
 
 ## Persiapan dan pemeriksaan
 
@@ -35,7 +35,10 @@ Gunakan JDK 21, Android SDK platform 36, dan Gradle wrapper 8.13. Python 3.11+ d
 python tools/prepare_runtime.py
 ./gradlew -PcoreOnly :core:test
 ./gradlew :app:compileDebugKotlin
+python3 -m unittest discover -s tools -p 'test_*.py' -v
 ```
+
+Tes Python memakai manifest APK biner hasil kompilasi Android SDK platform 36/build-tools 35.0.0 dan memanggil `aapt2` sebenarnya. Setel `ANDROID_HOME` atau `ANDROID_SDK_ROOT`; `AAPT2`/`--aapt2` dapat menunjuk executable pengganti pada host ARM64. Verifier membandingkan versi manifest APK dengan metadata Gradle dan nomor build.
 
 Pada host Android/Termux dengan proot tersedia, probe berikut memakai runtime nyata dan provider fixture lokal tanpa kredensial pengguna:
 
