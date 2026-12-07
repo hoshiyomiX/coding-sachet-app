@@ -8,7 +8,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipInputStream
 
-class Workspace(private val root: File, private val snapshots: File) {
+open class Workspace(private val root: File, private val snapshots: File) {
     init { root.mkdirs(); snapshots.mkdirs() }
     fun projects(): List<String> = root.listFiles()?.filter { it.isDirectory && !it.name.startsWith('.') }?.map { it.name }?.sorted().orEmpty()
     fun project(name: String): File {
@@ -75,7 +75,7 @@ class Workspace(private val root: File, private val snapshots: File) {
             java.nio.file.Files.move(staging.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
         } finally { staging.deleteRecursively() }
     }
-    fun snapshot(project: String): String {
+    open fun snapshot(project: String): String {
         val files = inventory(project)
         require(files.values.sumOf { it.length() } <= 100L * 1024 * 1024) { "Snapshot dibatasi 100 MiB" }
         val bytes = files.values.sumOf { it.length() }

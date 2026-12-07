@@ -8,298 +8,40 @@ import android.net.NetworkCapabilities
 import app.codingsachet.core.*
 import app.codingsachet.data.*
 import app.codingsachet.runtime.*
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.json.*
 import java.io.File
-import java.util.UUID
 
-data class AppState(
-    val loading: Boolean = true, val configured: Boolean = false,
-    val provider: Provider = Provider(), val projects: List<String> = emptyList(),
-    val session: ChatSession? = null, val history: List<ChatSession> = emptyList(),
-    val bridge: LinkState = LinkState.UNKNOWN, val providerLink: LinkState = LinkState.UNKNOWN,
-    val busy: Boolean = false, val runtimeReady: Boolean = false,
-    val activity: List<Activity> = emptyList(), val approvals: List<Approval> = emptyList(),
-    val error: String? = null, val info: String = "", val lastEvent: Long? = null,
-)
-
-class Engine private constructor(private val context: Context) {
-    companion object {
-        @Volatile private var instance: Engine? = null
-        fun get(context: Context): Engine = instance ?: synchronized(this) { instance ?: Engine(context.applicationContext).also { instance = it } }
-    }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val mutable = MutableStateFlow(AppState())
-    val state = mutable.asStateFlow()
-    val stores = Stores(context)
-    val workspace = Workspace(File(context.filesDir, "projects"), File(context.filesDir, "snapshots"))
+private class AndroidEngineHost(private val context: Context) : EngineHost {
+    private val stores = Stores(context)
     private val installer = RuntimeInstaller(context)
     private val runtime = ProotRuntime(context, installer)
-    private var apiKey = ""
-    private var rpc: RpcClient? = null
-    private var processJob: Job? = null
-    private var turnId: String? = null
-    private val saveLock = Mutex()
-    private var streamChars = 0
-    private var watchdog: Job? = null
-    private var installing = false
-    @Volatile private var toolsProcess: Process? = null
-    private val connectionLock = Mutex()
+    override val ready get() = installer.ready
+    override val availableBytes get() = context.filesDir.usableSpace
+    override suspend fun provider() = stores.provider()
+    override suspend fun saveProvider(provider: Provider, key: String) = stores.saveProvider(provider, key)
+    override suspend fun models(provider: Provider, key: String) = ProviderApi().models(provider, key)
+    override suspend fun save(session: ChatSession) = stores.save(session)
+    override suspend fun history() = stores.history()
+    override suspend fun install(progress: (String) -> Unit) = installer.install(progress)
+    override fun launch(project: File, provider: Provider, key: String, command: List<String>) = runtime.launch(project, provider, key, command)
+    override fun foreground() { context.startForegroundService(Intent(context, RuntimeService::class.java)) }
+    override fun stopService() { context.stopService(Intent(context, RuntimeService::class.java)) }
+}
+
+class Engine private constructor(context: Context) : EngineController(AndroidEngineHost(context),
+    Workspace(File(context.filesDir, "projects"), File(context.filesDir, "snapshots"))) {
+    companion object {
+        @Volatile private var instance: Engine? = null
+        fun get(context: Context): Engine = instance ?: synchronized(this) {
+            instance ?: Engine(context.applicationContext).also { instance = it }
+        }
+    }
     init {
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
         connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             override fun onLost(network: Network) {
-                val current = connectivity.activeNetwork
-                if (current == null || connectivity.getNetworkCapabilities(current)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true)
-                    mutable.update { it.copy(providerLink = LinkState.DISCONNECTED, info = "Jaringan offline. Tidak ada retry task otomatis.") }
+                val active = connectivity.activeNetwork
+                if (active == null || connectivity.getNetworkCapabilities(active)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true) networkLost()
             }
         })
-        scope.launch {
-            try {
-                val (provider, key) = stores.provider(); apiKey = key
-                val history = stores.history().map { session ->
-                    if (session.messages.any { it.partial } || session.interrupted) session.copy(interrupted = true) else session
-                }
-                mutable.update { it.copy(loading = false, configured = key.isNotEmpty(), provider = provider,
-                    projects = workspace.projects(), history = history, session = history.firstOrNull(), runtimeReady = installer.ready) }
-            } catch (_: Exception) { mutable.update { it.copy(loading = false, error = "Pengaturan tidak dapat didekripsi. Masukkan kembali kredensial.") } }
-        }
-    }
-    fun clearError() { mutable.update { it.copy(error = null) } }
-    private fun safeError(e: Throwable): String = (e.message ?: "Operasi gagal").replace(apiKey.takeIf { it.isNotEmpty() } ?: "\u0000", "[redacted]").take(800)
-    fun run(action: suspend Engine.() -> Unit) { scope.launch {
-        try { action() } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { mutable.update { it.copy(error = safeError(e)) } }
-    } }
-    suspend fun saveProvider(provider: Provider, key: String) {
-        check(!state.value.busy) { "Hentikan task sebelum mengubah provider" }
-        disconnect(); stores.saveProvider(provider, key); apiKey = key
-        // A thread's endpoint/model is immutable here; changing configuration starts a new thread.
-        val current = state.value.session?.copy(threadId = null)
-        mutable.update { it.copy(provider = provider.validated(), configured = true, providerLink = LinkState.UNKNOWN, session = current, info = "Tersimpan. Provider belum diverifikasi melalui Responses.") }
-        persist()
-    }
-    suspend fun models(provider: Provider, key: String): List<String> = ProviderApi().models(provider, key)
-    suspend fun savedKey(): String = apiKey
-    suspend fun install() {
-        check(!state.value.busy)
-        installing = true
-        mutable.update { it.copy(busy = true) }
-        try { installer.install { text -> mutable.update { it.copy(info = text) } }; mutable.update { it.copy(runtimeReady = true) } }
-        finally { installing = false; mutable.update { it.copy(busy = false) } }
-    }
-    suspend fun setupTools() {
-        check(!state.value.busy); disconnect()
-        val project = state.value.session?.project ?: error("Buat proyek dahulu")
-        mutable.update { it.copy(busy = true, info = "Memasang git, curl, Python, ripgrep dan patch…") }
-        try {
-            context.startForegroundService(Intent(context, RuntimeService::class.java))
-            withContext(Dispatchers.IO) {
-                val process = runtime.launch(workspace.project(project), state.value.provider, "", listOf("/bin/sh", "-lc", "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git curl ca-certificates python3 ripgrep patch bubblewrap"))
-                toolsProcess = process
-                val deadline = scope.launch { delay(10 * 60 * 1000L); withContext(Dispatchers.IO) { process.destroyForcibly() } }
-                try {
-                    process.inputStream.use { input -> val buffer = ByteArray(4096); while(input.read(buffer) >= 0) { /* discard package output */ } }
-                    check(process.waitFor() == 0) { "Setup tools gagal. Periksa jaringan/storage dan coba lagi." }
-                } finally { deadline.cancel(); process.destroy(); toolsProcess = null }
-            }
-            mutable.update { it.copy(info = "Tools siap: git, curl, Python, ripgrep, patch") }
-        } finally { mutable.update { it.copy(busy = false) }; context.stopService(Intent(context, RuntimeService::class.java)) }
-    }
-    suspend fun newProject(name: String) {
-        check(!state.value.busy) { "Satu task aktif saja" }
-        withContext(Dispatchers.IO) { workspace.project(name) }
-        newChat(name)
-    }
-    suspend fun importProject(name: String, open: () -> java.io.InputStream) {
-        check(!state.value.busy) { "Satu operasi aktif saja" }
-        disconnect()
-        mutable.update { it.copy(busy = true) }
-        try {
-            withContext(Dispatchers.IO) { open().use { workspace.importZip(name, it) } }
-            val session = ChatSession(UUID.randomUUID().toString(), name)
-            mutable.update { it.copy(session = session, projects = workspace.projects(), activity = emptyList()) }
-            persist()
-        } finally { mutable.update { it.copy(busy = false) } }
-    }
-    suspend fun newChat(project: String) {
-        check(!state.value.busy); disconnect()
-        val session = ChatSession(UUID.randomUUID().toString(), project)
-        mutable.update { it.copy(session = session, projects = workspace.projects(), activity = emptyList()) }; persist()
-    }
-    suspend fun select(session: ChatSession) {
-        check(!state.value.busy); disconnect(); mutable.update { it.copy(session = session, activity = emptyList()) }
-    }
-    private suspend fun persist(refreshHistory: Boolean = true) = saveLock.withLock {
-        state.value.session?.let { stores.save(it) }
-        if (refreshHistory) {
-            val history = stores.history()
-            mutable.update { it.copy(history = history) }
-        }
-    }
-    suspend fun connect() = connectionLock.withLock {
-        if (rpc != null && state.value.bridge == LinkState.CONNECTED) return@withLock
-        check(installer.ready) { "Pasang runtime terlebih dahulu" }
-        val project = state.value.session?.project ?: error("Buat proyek dahulu")
-        val provider = state.value.provider; provider.config()
-        context.startForegroundService(Intent(context, RuntimeService::class.java))
-        mutable.update { it.copy(bridge = LinkState.CHECKING, providerLink = LinkState.UNKNOWN) }
-        val process = try { withContext(Dispatchers.IO) { runtime.launch(workspace.project(project), provider, apiKey) } }
-        catch (e: Exception) { disconnect(); throw e }
-        val client = RpcClient(ProcessTransport(process)); rpc = client
-        processJob = scope.launch {
-            val events = launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect { onEvent(client, it) } }
-            val stderr = launch(Dispatchers.IO) {
-                // Drain stderr, but never persist raw lines: subprocess errors may contain request data.
-                process.errorStream.use { input -> val buffer = ByteArray(4096); while (input.read(buffer) >= 0) { /* drain */ } }
-            }
-            try {
-                withContext(Dispatchers.IO) { process.inputStream.bufferedReader().use { reader ->
-                    val line = StringBuilder()
-                    while (true) {
-                        val c = reader.read(); if (c < 0) break
-                        if (c == 10) { client.accept(line.toString()); line.setLength(0) }
-                        else { check(line.length < 1_048_576) { "RPC frame terlalu besar" }; line.append(c.toChar()) }
-                    }
-                } }
-            } finally {
-                client.disconnected(); events.cancel(); stderr.cancel()
-                if (rpc === client) { rpc = null; disconnectedTask(); mutable.update { it.copy(bridge = LinkState.DISCONNECTED, providerLink = LinkState.DISCONNECTED) } }
-            }
-        }
-        try { client.initialize(); mutable.update { it.copy(bridge = LinkState.CONNECTED, lastEvent = System.currentTimeMillis()) } }
-        catch (e: Exception) { disconnect(); throw e }
-    }
-    suspend fun disconnect() {
-        watchdog?.cancel(); turnId = null
-        val old = rpc; rpc = null; processJob?.cancel(); processJob = null
-        old?.close(); disconnectedTask()
-        mutable.update { it.copy(bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList()) }
-        context.stopService(Intent(context, RuntimeService::class.java))
-    }
-    private suspend fun disconnectedTask() {
-        if (state.value.busy) {
-            mutable.update { s -> s.copy(busy = false, session = s.session?.copy(interrupted = true), approvals = emptyList(), info = "Task terputus; teks parsial dipertahankan. Kirim ulang secara manual setelah memeriksa Changes.") }
-            persist()
-        }
-    }
-    suspend fun send(text: String, verification: Boolean = false) {
-        require(text.isNotBlank() && text.length <= 32_000) { "Prompt dibatasi 32.000 karakter" }
-        check(!state.value.busy) { "Satu task aktif saja" }
-        check(state.value.session?.messages.orEmpty().sumOf { it.text.length } < 5_000_000) { "Riwayat sesi penuh. Buat chat baru." }
-        check(context.filesDir.usableSpace > 150L * 1024 * 1024) { "Storage tidak cukup untuk memulai task" }
-        mutable.update { it.copy(busy = true, error = null, activity = emptyList(), providerLink = LinkState.CHECKING) }
-        try {
-            connect(); val client = rpc ?: error("Bridge belum siap")
-            var session = state.value.session ?: error("Buat proyek dahulu")
-            val snap = withContext(Dispatchers.IO) { workspace.snapshot(session.project) }
-            session = session.copy(snapshot = snap, afterHashes = null, interrupted = true,
-                messages = session.messages + Message("user", text) + Message("assistant", "", partial = true))
-            mutable.update { it.copy(session = session) }; persist(); streamChars = 0
-            val thread = if (session.threadId == null) {
-                client.request("thread/start", buildJsonObject {
-                    put("model", state.value.provider.model); put("cwd", "/workspace")
-                    put("approvalPolicy", "on-request"); put("sandbox", if (verification) "read-only" else "workspace-write")
-                }).jsonObject["thread"]!!.jsonObject["id"]!!.jsonPrimitive.content
-            } else {
-                client.request("thread/resume", buildJsonObject {
-                    put("threadId", session.threadId!!); put("cwd", "/workspace")
-                    put("sandbox", if (verification) "read-only" else "workspace-write")
-                    put("approvalPolicy", "on-request")
-                })
-                session.threadId!!
-            }
-            mutable.update { it.copy(session = it.session?.copy(threadId = thread)) }; persist()
-            val result = client.request("turn/start", buildJsonObject {
-                put("threadId", thread)
-                putJsonArray("input") { addJsonObject { put("type", "text"); put("text", text); putJsonArray("text_elements") {} } }
-            })
-            if (!state.value.busy) return
-            turnId = result.jsonObject["turn"]!!.jsonObject["id"]!!.jsonPrimitive.content
-            watchdog?.cancel(); watchdog = scope.launch {
-                delay(15 * 60 * 1000L)
-                if (state.value.busy) { mutable.update { it.copy(error = "Batas task 15 menit tercapai; bridge ditutup. Periksa Changes.") }; disconnect() }
-            }
-        } catch (e: Exception) {
-            mutable.update { it.copy(busy = false, error = safeError(e), providerLink = LinkState.DISCONNECTED) }
-            finishSnapshot(); persist()
-        }
-    }
-    suspend fun stop() {
-        if (installing) { mutable.update { it.copy(info = "Pemasangan runtime sedang menyelesaikan ekstraksi atomik; tunggu hingga selesai.") }; return }
-        toolsProcess?.let { withContext(Dispatchers.IO) { it.destroy() }; return }
-        val client = rpc; val thread = state.value.session?.threadId; val turn = turnId
-        if (client != null && thread != null && turn != null) {
-            try {
-                client.request("turn/interrupt", buildJsonObject { put("threadId", thread); put("turnId", turn) })
-                watchdog?.cancel(); watchdog = scope.launch { delay(10_000); if (state.value.busy) disconnect() }
-            }
-            catch (_: Exception) { disconnect() }
-        } else disconnect()
-    }
-    suspend fun approve(approval: Approval, accept: Boolean) {
-        rpc?.answer(approval.id, buildJsonObject { put("decision", if (accept) "accept" else "decline") })
-        mutable.update { it.copy(approvals = it.approvals.filterNot { a -> a.id == approval.id }) }
-    }
-    private suspend fun finishSnapshot() {
-        val session = state.value.session ?: return
-        if (session.snapshot != null) {
-            val hashes = withContext(Dispatchers.IO) { workspace.hashes(session.project) }
-            mutable.update { it.copy(session = it.session?.copy(afterHashes = hashes)) }
-        }
-    }
-    suspend fun restore() {
-        check(!state.value.busy) { "Hentikan task dahulu" }; disconnect()
-        val session = state.value.session ?: return
-        withContext(Dispatchers.IO) { workspace.restore(session.project, session.snapshot ?: error("Snapshot tidak ada"), session.afterHashes ?: error("Task terputus; baseline akhir tidak diketahui. Restore otomatis dinonaktifkan.")) }
-        mutable.update { it.copy(info = "Snapshot dipulihkan", session = session.copy(threadId = null, snapshot = null, afterHashes = null)) }; persist()
-    }
-    private suspend fun onEvent(client: RpcClient, event: JsonObject) {
-        if (rpc !== client) return
-        val method = event["method"]?.jsonPrimitive?.content ?: return
-        val params = event["params"] as? JsonObject ?: buildJsonObject {}
-        mutable.update { it.copy(lastEvent = System.currentTimeMillis()) }
-        if (event["id"] != null) {
-            if (method in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval")) {
-                val detail = params.toString().let { if(apiKey.isEmpty()) it else it.replace(apiKey, "[redacted]") }.take(6000)
-                mutable.update { it.copy(approvals = it.approvals + Approval(event["id"]!!, method, detail)) }
-            } else client.reject(event["id"]!!)
-            return
-        }
-        when (method) {
-            "item/agentMessage/delta" -> {
-                val delta = params["delta"]?.jsonPrimitive?.content.orEmpty()
-                streamChars += delta.length
-                if (streamChars > 2_000_000) { mutable.update { it.copy(error = "Output melampaui 2 juta karakter; task dihentikan") }; disconnect(); return }
-                mutable.update { s ->
-                    val messages = s.session?.messages.orEmpty().toMutableList()
-                    if (messages.lastOrNull()?.role == "assistant") messages[messages.lastIndex] = messages.last().copy(text = messages.last().text + delta)
-                    s.copy(providerLink = LinkState.STREAMING, session = s.session?.copy(messages = messages))
-                }; persist(refreshHistory = false)
-            }
-            "item/started", "item/completed" -> {
-                val item = params["item"] as? JsonObject
-                val kind = item?.get("type")?.jsonPrimitive?.content ?: "activity"
-                val status = item?.get("status")?.jsonPrimitive?.content
-                // Do not log raw command arguments or output to disk/logcat.
-                mutable.update { it.copy(activity = (it.activity + Activity(kind, "$method${status?.let { value -> " · $value" }.orEmpty()}")).takeLast(100),
-                    error = if (status == "failed" || status == "declined") "Tool $kind $status. Periksa dukungan sandbox/runtime sebelum melanjutkan." else it.error) }
-            }
-            "turn/completed" -> {
-                turnId = null; watchdog?.cancel(); finishSnapshot()
-                val turn = params["turn"] as? JsonObject
-                val status = turn?.get("status")?.jsonPrimitive?.content ?: "unknown"
-                val failed = status == "failed"
-                mutable.update { s -> s.copy(busy = false, approvals = emptyList(),
-                    providerLink = if (s.providerLink == LinkState.STREAMING) LinkState.CONNECTED else if (failed) LinkState.DISCONNECTED else s.providerLink,
-                    session = s.session?.copy(interrupted = status != "completed", messages = s.session.messages.map { it.copy(partial = false) }),
-                    error = if (failed) "Task gagal. ${turn?.get("error")?.toString()?.let { raw -> if(apiKey.isEmpty()) raw else raw.replace(apiKey, "[redacted]") }?.take(600).orEmpty()}" else s.error,
-                    info = "Task $status. Stop tidak membatalkan perubahan file.") }; persist()
-            }
-            "error" -> mutable.update { it.copy(info = "Engine melaporkan error; menunggu status akhir task") }
-        }
     }
 }

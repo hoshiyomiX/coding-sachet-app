@@ -51,13 +51,3 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
         }.start()
     }
 }
-
-class ProcessTransport(private val process: Process) : LineTransport {
-    private val writer = process.outputStream.bufferedWriter()
-    override suspend fun send(line: String) = withContext(Dispatchers.IO) { writer.write(line); writer.newLine(); writer.flush() }
-    override suspend fun close() = withContext(Dispatchers.IO) {
-        runCatching { writer.close() }; process.destroy()
-        if (!process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) process.destroyForcibly()
-        Unit
-    }
-}
