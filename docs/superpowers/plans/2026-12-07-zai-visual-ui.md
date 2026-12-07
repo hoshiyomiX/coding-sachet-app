@@ -32,5 +32,5 @@ Consumes Task 1 presentation helpers; produces Chat(engine,state,modifier), sema
 
 ### Task 3: Review and delivery
 Files: docs/VALIDATION.md and this plan.
-- [ ] Run independent read-only whole-branch review; reproduce/fix important findings, run suite and release R8 offline.
-- [ ] Record evidence and limits; commit local branch and offer integration options.
+- [x] Run independent read-only whole-branch review; reproduce/fix important findings, run suite and release R8 offline.
+- [x] Record evidence and limits; commit local branch. User authorized local main merge and remote push.
