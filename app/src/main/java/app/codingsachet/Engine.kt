@@ -114,6 +114,17 @@ class Engine private constructor(private val context: Context) {
         withContext(Dispatchers.IO) { workspace.project(name) }
         newChat(name)
     }
+    suspend fun importProject(name: String, open: () -> java.io.InputStream) {
+        check(!state.value.busy) { "Satu operasi aktif saja" }
+        disconnect()
+        mutable.update { it.copy(busy = true) }
+        try {
+            withContext(Dispatchers.IO) { open().use { workspace.importZip(name, it) } }
+            val session = ChatSession(UUID.randomUUID().toString(), name)
+            mutable.update { it.copy(session = session, projects = workspace.projects(), activity = emptyList()) }
+            persist()
+        } finally { mutable.update { it.copy(busy = false) } }
+    }
     suspend fun newChat(project: String) {
         check(!state.value.busy); disconnect()
         val session = ChatSession(UUID.randomUUID().toString(), project)

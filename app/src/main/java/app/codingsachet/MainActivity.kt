@@ -98,11 +98,9 @@ class MainActivity : ComponentActivity() {
     val context = LocalContext.current
     val importZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) engine.run {
-            newProject(projectName)
-            withContext(Dispatchers.IO) {
-                context.contentResolver.openInputStream(uri)?.use { workspace.importZip(projectName, it) } ?: error("ZIP tidak dapat dibuka")
-            }
-            files = withContext(Dispatchers.IO) { workspace.files(projectName) }; screen = "Files"
+            val name = projectName
+            importProject(name) { context.contentResolver.openInputStream(uri) ?: error("ZIP tidak dapat dibuka") }
+            files = withContext(Dispatchers.IO) { workspace.files(name) }; screen = "Files"
         }
     }
     LaunchedEffect(screen, state.session?.id, state.busy) {

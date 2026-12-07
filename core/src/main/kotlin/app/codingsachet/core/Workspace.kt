@@ -40,19 +40,26 @@ class Workspace(private val root: File, private val snapshots: File) {
         walk(base); require(result.size <= 20_000) { "Terlalu banyak file" }; return result
     }
     fun importZip(project: String, input: java.io.InputStream) {
-        require(files(project).isEmpty()) { "Impor hanya ke proyek kosong" }
-        val created = mutableListOf<File>()
+        val destination = project(project)
+        fun requireEmpty() { require(destination.listFiles()?.isEmpty() == true) { "Impor hanya ke proyek kosong (termasuk file tersembunyi)" } }
+        requireEmpty()
+        val staging = File(root, ".import-${UUID.randomUUID()}")
+        check(staging.mkdir()) { "Gagal membuat staging ZIP" }
         try {
             ZipInputStream(input).use { zip ->
                 var count = 0; var bytes = 0L
+                val seen = mutableSetOf<String>()
                 while (true) {
                     val e = zip.nextEntry ?: break
                     require(++count <= 20_000) { "ZIP terlalu banyak entry" }
                     require(!e.name.startsWith('/') && !e.name.contains('\\')) { "Path ZIP tidak valid" }
-                    val out = resolve(project, e.name)
-                    require(out != this.project(project)) { "Entry ZIP tidak valid" }
-                    if (e.isDirectory) out.mkdirs() else {
-                        out.parentFile!!.mkdirs(); created += out
+                    require(e.name.split('/').none { it == ".." }) { "Path ZIP tidak valid" }
+                    val out = File(staging, e.name).canonicalFile
+                    require(out.path.startsWith(staging.path + File.separator)) { "Entry ZIP tidak valid" }
+                    require(seen.add(out.path)) { "Entry ZIP duplikat: ${e.name}" }
+                    if (e.isDirectory) check(out.isDirectory || out.mkdirs()) else {
+                        check(out.parentFile!!.isDirectory || out.parentFile!!.mkdirs())
+                        check(out.createNewFile()) { "Entry ZIP bentrok: ${e.name}" }
                         out.outputStream().use { stream ->
                             val buffer = ByteArray(8192)
                             while (true) { val n = zip.read(buffer); if (n < 0) break
@@ -62,7 +69,11 @@ class Workspace(private val root: File, private val snapshots: File) {
                     }
                 }
             }
-        } catch (e: Exception) { created.forEach { it.delete() }; throw e }
+            requireEmpty()
+            // Same-filesystem rename replaces only an empty directory. A failed
+            // rename leaves the original destination and all its data intact.
+            java.nio.file.Files.move(staging.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } finally { staging.deleteRecursively() }
     }
     fun snapshot(project: String): String {
         val files = inventory(project)

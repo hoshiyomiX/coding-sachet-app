@@ -12,6 +12,33 @@ import java.util.zip.ZipEntry
 import java.io.ByteArrayOutputStream
 
 class CoreTest {
+    private fun archive(vararg names: String): ByteArray = ByteArrayOutputStream().also { buffer ->
+        ZipOutputStream(buffer).use { zip -> names.forEach { name ->
+            zip.putNextEntry(ZipEntry(name)); zip.write("replacement".toByteArray()); zip.closeEntry()
+        } }
+    }.toByteArray()
+    @Test fun zipRejectsHiddenExistingDataWithoutOverwritingIt() = workspace { w, _ ->
+        val config = File(w.project("demo"), ".git/config").apply { parentFile!!.mkdirs(); writeText("original") }
+        assertFails { w.importZip("demo", archive(".git/config", "../escape").inputStream()) }
+        assertTrue(config.isFile); assertEquals("original", config.readText())
+    }
+    @Test fun zipRejectsDuplicateNormalizedPaths() = workspace { w, _ ->
+        assertFails { w.importZip("demo", archive("src/a", "src/./a").inputStream()) }
+        assertTrue(w.project("demo").listFiles()!!.isEmpty())
+    }
+    @Test fun failedZipLeavesNoPartialDirectories() = workspace { w, _ ->
+        assertFails { w.importZip("demo", archive("src/deep/a", "../escape").inputStream()) }
+        assertTrue(w.project("demo").listFiles()!!.isEmpty())
+    }
+    @Test fun brokenInputLeavesEmptyProject() = workspace { w, _ ->
+        val bytes = archive("src/a", "src/b")
+        val input = object : java.io.InputStream() {
+            var i = 0
+            override fun read(): Int { if (i >= 70) throw java.io.IOException("read failed"); return bytes[i++].toInt() and 255 }
+        }
+        assertFails { w.importZip("demo", input) }
+        assertTrue(w.project("demo").listFiles()!!.isEmpty())
+    }
     @Test fun restorePreservesExecutableAndRefusesModeConflicts() = workspace { w, _ ->
         val script = File(w.project("demo"), "run.sh").apply { writeText("echo before"); setExecutable(true, false) }
         val snap = w.snapshot("demo")
