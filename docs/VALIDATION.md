@@ -3,6 +3,7 @@
 ## Native coding chat — verifikasi lokal
 
 - Suite terbaru: **66 tes core lulus**, tanpa failure/error/skip; **14 tes Python lulus** dengan SDK/AAPT2 lokal. Kompilasi Android debug berhasil. Seluruh Gradle berjalan `--offline`; tidak ada unduhan dependency/runtime.
+- Assembly release terakhir setelah perbaikan review berhasil (`:core:test :app:assembleRelease`, 3 menit 18 detik), termasuk R8 dan resource shrinking. APK lokal ini unsigned dan tidak berisi assets runtime Ubuntu/Codex; hasil ini membuktikan assembly, bukan APK distribusi atau acceptance perangkat.
 - Satu review independen menemukan enam masalah penting. Regresi RED→GREEN mencakup `options: null` pada pertanyaan native, resume thread sebelum compact, reset konfigurasi ke chat provider baru, validasi metadata sebelum mutasi transcript, redaksi key yang terbelah antar-delta, dan pembersihan tool saat perpindahan chat.
 - Kontrak mode experimental diperiksa terhadap source Codex `rust-v0.174.0`; payload dan alur engine diuji dengan proses protokol terkontrol. Ini belum merupakan acceptance native runtime, provider langsung, atau interaksi UI pada perangkat.
 

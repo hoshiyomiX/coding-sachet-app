@@ -21,4 +21,4 @@
 1. [x] Add protocol models/adapters and regression tests: native metadata, effort validation, mode payload, bounded tool merging and request-input answers. Run tests RED then GREEN.
 2. [x] Integrate discovery and per-session selection with EngineController; enable experimental negotiation, handle native clarification requests and compact RPC. Test and compile offline.
 3. [x] Add composer selectors, expandable tool cards, clarification UI and a capability-honest command menu. Generic @ file mentions and CLI-only slash commands remain unavailable pending bridge approval.
-4. Run complete core/Python tests and Android compilation offline, independent final review and any necessary regression fixes. Record limits and deliver local changes.
+4. [x] Run complete core/Python tests and Android compilation offline, independent final review and any necessary regression fixes. Record limits and deliver local changes.
