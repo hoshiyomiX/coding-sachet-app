@@ -6,6 +6,9 @@ local.properties
 .runtime/
 *.key
 *.jks
+*.keystore
+*.p12
+*.pfx
 app/src/main/assets/runtime/
 app/src/main/jniLibs/
 .idea/

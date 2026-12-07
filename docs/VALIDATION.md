@@ -9,7 +9,7 @@ Lingkungan audit/perbaikan: Android ARM64 / Termux, JDK 21, 7 Desember 2026. Tid
 - **`:app:compileDebugKotlin` lulus beserta `processDebugResources`**, tanpa pengecualian task resource. SDK platform 36/build-tools 35.0.0 diperoleh dari arsip SDK resmi. Karena executable SDK Linux x86_64 tidak berjalan di Termux ARM64, kompilasi lokal memakai AAPT2 native Termux melalui `-Pandroid.aapt2FromMavenOverride=/path/to/native/aapt2`; pengganti ini hanya konfigurasi lokal, bukan perubahan CI.
 - **10 tes Python verifier lulus.** Fixture APK memiliki manifest biner yang benar-benar dikompilasi AAPT2. Tes kedua ABI memverifikasi bahwa versi manifest dan metadata harus sama; manifest hilang, duplikat, rusak, atau >2 MiB ditolak. Runtime fixture berisi header ELF sintetis: ini membuktikan perilaku verifier, bukan eksekusi runtime Android.
 - Verifier mendelegasikan pembacaan manifest biner kepada Android SDK `aapt2 dump badging`, dengan batas input manifest 2 MiB dan timeout 30 detik. `AAPT2`, `--aapt2`, atau SDK build-tools 35.0.0 menentukan executable. Tes Python juga membutuhkan platform 36 dan AAPT2.
-- CI kini menjalankan tes Python sebelum persiapan runtime. Perubahan branch ini belum dipush/dibangun/diterbitkan melalui CI; kompilasi Kotlin lokal tidak membuktikan assembly, instalasi, atau acceptance APK hasil perbaikan.
+- CI menjalankan tes Python sebelum persiapan runtime. Perbaikan audit sudah digabung dan dipush ke `main` pada commit `7988feb`; hasil kompilasi Kotlin lokal tidak membuktikan instalasi atau acceptance APK hasil perbaikan.
 
 Review independen menemukan empat celah tambahan yang sudah direproduksi dan diperbaiki melalui siklus tes RED→GREEN: kegagalan snapshot task berikutnya mengubah baseline task sebelumnya, deadlock dua pemilik shutdown pada dispatcher immediate, timeout RPC/owner cancellation tanpa cleanup, dan metadata completion proyek besar yang menghabiskan batas sesi. Regresi memakai quota file sparse, dispatcher main immediate dengan penutupan proses yang ditahan, waktu virtual untuk ketiga request pembuka task, serta 20.000 file nyata dengan percakapan Unicode mendekati 7 MiB. Penulisan gagal juga diuji melalui SessionStore produksi dengan kegagalan I/O pada batas writer atomik; kegagalan rename baseline dan kegagalan commit sesi sesudah baseline ditulis mempertahankan file sesi terakhir.
 
@@ -22,6 +22,13 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 ./gradlew :core:test :app:compileDebugKotlin --offline --console=plain
 git diff --check
 ```
+
+## Verifikasi perubahan signing CI
+
+- Empat tes penyiapan keystore lulus: decode base64 mempertahankan bytes dengan permission `0600`, setiap secret wajib tersedia, base64 rusak/kosong ditolak, dan file keystore yang sudah ada tidak ditimpa. Total tes Python saat ini 14 (10 verifier APK dan 4 signing).
+- Workflow lolos `actionlint` v1.7.7. CI memverifikasi kedua varian APK dengan verifier runtime/versi, memeriksa signature release melalui Android SDK `apksigner`, mencocokkan fingerprint dengan keystore, dan menolak manifest debuggable sebelum upload.
+- Build lokal `:core:test :app:assembleDebug :app:assembleRelease` berhasil dengan keystore RSA sementara khusus pengujian. APK release ARM64 lolos `apksigner verify`, fingerprint cocok dengan sertifikat key uji, dan manifest tidak debuggable. Key uji dihapus sesudah tes. APK lokal ini tidak memuat assets runtime yang disiapkan CI, sehingga hanya membuktikan assembly/signing; ini bukan APK distribusi atau bukti runtime/perangkat. Hasil 55 tes core tetap tanpa gagal/error/skip.
+- Repository Actions secrets belum tersedia saat pemeriksaan. Key produksi belum dibuat/dipasang dan workflow signing produksi belum dijalankan; empat secret pada README dibutuhkan sebelum CI baru dapat berhasil.
 
 ## Riwayat build APK sebelum perbaikan
 

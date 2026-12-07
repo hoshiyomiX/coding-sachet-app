@@ -8,6 +8,11 @@ val runtimeAbi = providers.gradleProperty("runtimeAbi").getOrElse("arm64-v8a")
 require(runtimeAbi in setOf("arm64-v8a", "x86_64")) { "Unsupported runtime ABI: $runtimeAbi" }
 val buildNumber = providers.gradleProperty("buildNumber").getOrElse("1").toInt()
 require(buildNumber in 1..2_000_000_000)
+val releaseSigning = listOf("ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD")
+    .associateWith { providers.environmentVariable(it).orNull }
+require(releaseSigning.values.all { it.isNullOrEmpty() } || releaseSigning.values.all { !it.isNullOrEmpty() }) {
+    "Release signing requires ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD"
+}
 android {
     namespace = "app.codingsachet"
     compileSdk = 36
@@ -22,6 +27,20 @@ android {
         buildConfigField("String", "RUNTIME_ABI", "\"$runtimeAbi\"")
     }
     splits { abi { isEnable = true; reset(); include(runtimeAbi); isUniversalApk = false } }
+    if (releaseSigning.values.all { !it.isNullOrEmpty() }) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(releaseSigning.getValue("ANDROID_KEYSTORE_PATH")!!)
+                storePassword = releaseSigning.getValue("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = releaseSigning.getValue("ANDROID_KEY_ALIAS")
+                keyPassword = releaseSigning.getValue("ANDROID_KEY_PASSWORD")
+            }
+        }
+        buildTypes.getByName("release") {
+            signingConfig = signingConfigs.getByName("release")
+            isDebuggable = false
+        }
+    }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     packaging { jniLibs.useLegacyPackaging = true; resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }

@@ -49,7 +49,22 @@ python tools/stream_probe.py --interrupt
 python tools/stream_probe.py --tool
 ```
 
-Lihat `docs/VALIDATION.md` untuk bukti dan keterbatasan pengujian. Workflow `.github/workflows/android-build.yml` menjalankan matrix `arm64-v8a` dan `x86_64` pada push ke main atau workflow_dispatch. Setiap job menyiapkan runtime khusus ABI, menjalankan tes core, membangun APK split tanpa universal APK, lalu memeriksa ABI ELF, checksum runtime, dan versi APK. Prerelease diterbitkan hanya setelah kedua job berhasil, dengan tag `v0.1.0-dev.N`, judul `Coding Sachet #N`, dan `versionCode=N` (nomor run workflow). Asset: `coding-sachet-0.1.0-dev.N-arm64-v8a.apk`, `coding-sachet-0.1.0-dev.N-x86_64.apk`, serta `SHA256SUMS.txt`. Unduh dari Releases pada repo privat menggunakan akun yang memiliki akses.
+Lihat `docs/VALIDATION.md` untuk bukti dan keterbatasan pengujian. Workflow `.github/workflows/android-build.yml` menjalankan matrix `arm64-v8a` dan `x86_64` pada push ke main atau workflow_dispatch. Setiap job menyiapkan runtime khusus ABI, menjalankan tes core, membangun APK debug dan release signed tanpa universal APK, lalu memeriksa ABI ELF, checksum runtime, dan versi kedua APK. Signature release diverifikasi dengan `apksigner`, fingerprint sertifikat harus cocok dengan keystore, dan manifest release tidak boleh debuggable. Prerelease diterbitkan hanya setelah kedua job berhasil, dengan tag `v0.1.0-dev.N`, judul `Coding Sachet #N`, dan `versionCode=N` (nomor run workflow). Empat APK: `coding-sachet-0.1.0-dev.N-<abi>.apk` (debug) dan `coding-sachet-0.1.0-dev.N-<abi>-release.apk` untuk masing-masing ABI, serta `SHA256SUMS.txt`. Unduh dari Releases pada repo privat menggunakan akun yang memiliki akses. Build type release tetap merupakan prerelease eksperimental; ini tidak menyelesaikan blocker runtime.
+
+### Signing release di GitHub Actions
+
+Tambahkan empat repository Actions secrets melalui Settings → Secrets and variables → Actions:
+
+| Secret | Nilai |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Seluruh file keystore release JKS/PKCS12 yang di-encode base64, misalnya dengan `base64 -w0 release.jks` |
+| `ANDROID_KEYSTORE_PASSWORD` | Password keystore |
+| `ANDROID_KEY_ALIAS` | Alias private key di dalam keystore |
+| `ANDROID_KEY_PASSWORD` | Password private key |
+
+Gunakan keystore release yang sama untuk kedua ABI dan build selanjutnya. CI tidak membuat key baru setiap run dan tidak memakai debug key sebagai pengganti. Jika secret belum lengkap atau base64 tidak valid, workflow berhenti sebelum build/publikasi. Key didecode dengan permission `0600` ke `RUNNER_TEMP`, dipakai melalui environment Gradle, lalu dihapus pada langkah `always()`. Key/password tidak dimasukkan ke repository, artifact, atau Gradle command line. Simpan backup keystore dan password secara terpisah; kehilangan key menghalangi upgrade dengan identitas signing yang sama.
+
+Build release lokal memakai environment `ANDROID_KEYSTORE_PATH` (path ke file keystore), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, dan `ANDROID_KEY_PASSWORD`, lalu `./gradlew :app:assembleRelease -PruntimeAbi=arm64-v8a`. Semua empat environment harus diisi bersama. Tanpa environment signing, Gradle lokal tetap dapat membuat release unsigned; workflow CI mewajibkan credentials dan menolak output tanpa signature yang benar.
 
 Untuk build satu ABI secara lokal, pasangkan parameter persiapan dan Gradle:
 
@@ -59,6 +74,6 @@ python tools/prepare_runtime.py --abi x86_64
 python tools/verify_apk.py app/build/outputs/apk/debug/app-x86_64-debug.apk --abi x86_64 --build-number 4
 ```
 
-Default lokal adalah ARM64. Jangan memakai assets hasil persiapan ABI lain; installer dan verifikasi CI menolak ketidakcocokan. APK debug ini untuk pengujian; blocker sandbox yang tercatat belum terselesaikan. Signing debug dapat berubah antar-run CI, sehingga upgrade bisa memerlukan backup dan uninstall. Tidak ada release produksi atau signing key pribadi yang disertakan.
+Default lokal adalah ARM64. Jangan memakai assets hasil persiapan ABI lain; installer dan verifikasi CI menolak ketidakcocokan. Blocker sandbox yang tercatat belum terselesaikan. Signing debug dapat berubah antar-run CI. Debug dan release menggunakan application ID yang sama tetapi key berbeda: perpindahan dari debug ke release memerlukan backup lalu uninstall aplikasi debug; upgrade antar-release membutuhkan key yang sama. Tidak ada release produksi atau signing key pribadi yang disertakan.
 
 Untuk menguji Xingchi, masukkan key dan model yang memang tersedia di akun melalui Settings, sesuaikan path Base URL jika diwajibkan provider, kemudian Test connection. Jangan commit key atau mengirimkannya melalui chat. Model pada fixture hanyalah nama untuk pengujian protokol, bukan rekomendasi model Xingchi.
