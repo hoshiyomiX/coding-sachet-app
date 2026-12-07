@@ -28,7 +28,15 @@ git diff --check
 - Empat tes penyiapan keystore lulus: decode base64 mempertahankan bytes dengan permission `0600`, setiap secret wajib tersedia, base64 rusak/kosong ditolak, dan file keystore yang sudah ada tidak ditimpa. Total tes Python saat ini 14 (10 verifier APK dan 4 signing).
 - Workflow lolos `actionlint` v1.7.7. CI memverifikasi kedua varian APK dengan verifier runtime/versi, memeriksa signature release melalui Android SDK `apksigner`, mencocokkan fingerprint dengan keystore, dan menolak manifest debuggable sebelum upload.
 - Build lokal `:core:test :app:assembleDebug :app:assembleRelease` berhasil dengan keystore RSA sementara khusus pengujian. APK release ARM64 lolos `apksigner verify`, fingerprint cocok dengan sertifikat key uji, dan manifest tidak debuggable. Key uji dihapus sesudah tes. APK lokal ini tidak memuat assets runtime yang disiapkan CI, sehingga hanya membuktikan assembly/signing; ini bukan APK distribusi atau bukti runtime/perangkat. Hasil 55 tes core tetap tanpa gagal/error/skip.
-- Repository Actions secrets belum tersedia saat pemeriksaan. Key produksi belum dibuat/dipasang dan workflow signing produksi belum dijalankan; empat secret pada README dibutuhkan sebelum CI baru dapat berhasil.
+- Pada pemeriksaan awal signing, repository Actions secrets belum tersedia. Sesudahnya keystore release dibuat dan empat secrets dipasang; run main #8 (`47814546875`, commit `48c25f2`) terpicu dan langkah persiapan signing berhasil pada kedua ABI. Catatan ini bukan klaim minify atau acceptance perangkat untuk build tersebut.
+
+## Minify release
+
+Release mengaktifkan `isMinifyEnabled`, `isShrinkResources`, default `proguard-android-optimize.txt`, serta optimized resource shrinking AGP 8.13. Pengaturan ini tidak bergantung pada environment signing; debug tetap tidak diminify. CI mewajibkan `mapping.txt` nonkosong dan mengunggahnya per ABI dengan retensi 90 hari. Pemeriksaan ABI/runtime/versi/signature APK tetap berlaku.
+
+Pemeriksaan task graph sebelum perubahan gagal dengan `Release code shrinking is disabled`, sehingga regresi konfigurasi terdeteksi pada keadaan semula. Pengujian APK minified memeriksa signature, manifest non-debuggable, header compiler R8 pada mapping, dan adanya nama kelas yang benar-benar berubah. Assembly lokal tidak membuktikan perilaku APK minified pada perangkat; acceptance perangkat di bawah tetap diperlukan.
+
+Build lokal `:core:test :app:assembleDebug :app:assembleRelease` berhasil dengan R8 dan keystore sementara khusus tes. Task `minifyReleaseWithR8`, `convertShrunkResourcesToBinaryRelease`, dan `optimizeReleaseResources` berjalan; mapping membuktikan 3.335 nama kelas berubah. APK release fixture berukuran 2.649.934 byte (DEX 2.372.236 byte), dibanding fixture lokal sebelum minify 21.308.793 byte. Fixture tidak berisi runtime Ubuntu/Codex, sehingga ukuran ini bukan ukuran APK distribusi CI. Signature v2 valid, fingerprint cocok dengan key uji, manifest tidak debuggable, dan key uji dihapus sesudah pengujian. Review konfigurasi independen tidak menemukan masalah; acceptance perangkat untuk APK minified belum dilakukan.
 
 ## Riwayat build APK sebelum perbaikan
 

@@ -51,6 +51,8 @@ python tools/stream_probe.py --tool
 
 Lihat `docs/VALIDATION.md` untuk bukti dan keterbatasan pengujian. Workflow `.github/workflows/android-build.yml` menjalankan matrix `arm64-v8a` dan `x86_64` pada push ke main atau workflow_dispatch. Setiap job menyiapkan runtime khusus ABI, menjalankan tes core, membangun APK debug dan release signed tanpa universal APK, lalu memeriksa ABI ELF, checksum runtime, dan versi kedua APK. Signature release diverifikasi dengan `apksigner`, fingerprint sertifikat harus cocok dengan keystore, dan manifest release tidak boleh debuggable. Prerelease diterbitkan hanya setelah kedua job berhasil, dengan tag `v0.1.0-dev.N`, judul `Coding Sachet #N`, dan `versionCode=N` (nomor run workflow). Empat APK: `coding-sachet-0.1.0-dev.N-<abi>.apk` (debug) dan `coding-sachet-0.1.0-dev.N-<abi>-release.apk` untuk masing-masing ABI, serta `SHA256SUMS.txt`. Unduh dari Releases pada repo privat menggunakan akun yang memiliki akses. Build type release tetap merupakan prerelease eksperimental; ini tidak menyelesaikan blocker runtime.
 
+Release selalu mengaktifkan minify/obfuscation R8 dan resource shrinking, termasuk ketika dibangun lokal tanpa konfigurasi signing. Debug tetap tidak diminify. Aturan Android optimized dan consumer rules library dipakai bersama aturan aplikasi terarah di `app/proguard-rules.pro`. CI menolak release tanpa `mapping.txt` dan menyimpan mapping per ABI sebagai artifact `coding-sachet-<abi>-r8-N` selama 90 hari untuk retrace crash. Unduh dan arsipkan mapping build yang didistribusikan sebelum artifact kedaluwarsa.
+
 ### Signing release di GitHub Actions
 
 Tambahkan empat repository Actions secrets melalui Settings → Secrets and variables → Actions:

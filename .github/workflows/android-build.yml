@@ -62,6 +62,7 @@ jobs:
           set -euo pipefail
           python3 tools/verify_apk.py app/build/outputs/apk/debug/app-${{ matrix.abi }}-debug.apk --abi '${{ matrix.abi }}' --build-number '${{ github.run_number }}'
           release_apk='app/build/outputs/apk/release/app-${{ matrix.abi }}-release.apk'
+          test -s app/build/outputs/mapping/release/mapping.txt
           python3 tools/verify_apk.py "$release_apk" --abi '${{ matrix.abi }}' --build-number '${{ github.run_number }}'
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$release_apk" > "$RUNNER_TEMP/release-signature.txt"
           expected=$(keytool -exportcert -keystore "$RUNNER_TEMP/coding-sachet-release.jks" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" | sha256sum | cut -d' ' -f1)
@@ -93,6 +94,13 @@ jobs:
           path: core/build/reports/tests/test/
           if-no-files-found: ignore
           retention-days: 7
+      - name: Upload release R8 mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: coding-sachet-${{ matrix.abi }}-r8-${{ github.run_number }}
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 90
 
   prerelease:
     needs: build
@@ -124,7 +132,7 @@ jobs:
 
           Download arm64-v8a for ARM64 Android devices, or x86_64 for compatible Intel/AMD Android devices/emulators. Each APK includes its own matching Linux and Codex runtime. Android 10+; sideload only. No 32-bit runtime is provided.
 
-          Each ABI has a debug APK and a signed release APK (filename ending -release.apk). Release APKs use the repository release keystore and are not debuggable. Preserve the same release key for future upgrades; moving from a debug APK to a release APK requires uninstalling the differently signed debug app first (back up app data).
+          Each ABI has a debug APK and a signed release APK (filename ending -release.apk). Release APKs use R8 code optimization/obfuscation and resource shrinking, use the repository release keystore, and are not debuggable. R8 mappings are retained as workflow artifacts for crash retracing. Preserve the same release key for future upgrades; moving from a debug APK to a release APK requires uninstalling the differently signed debug app first (back up app data).
 
           These are experimental prereleases, including release build variants. Debug signing keys may differ between CI builds. Command sandbox compatibility remains blocked on the tested Android device. A successful build does not certify device runtime support. Live provider access requires your own API key and compatible model.
 

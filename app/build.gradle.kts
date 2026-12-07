@@ -27,6 +27,12 @@ android {
         buildConfigField("String", "RUNTIME_ABI", "\"$runtimeAbi\"")
     }
     splits { abi { isEnable = true; reset(); include(runtimeAbi); isUniversalApk = false } }
+    buildTypes.getByName("release") {
+        isMinifyEnabled = true
+        isShrinkResources = true
+        isDebuggable = false
+        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
     if (releaseSigning.values.all { !it.isNullOrEmpty() }) {
         signingConfigs {
             create("release") {
@@ -38,7 +44,6 @@ android {
         }
         buildTypes.getByName("release") {
             signingConfig = signingConfigs.getByName("release")
-            isDebuggable = false
         }
     }
     buildFeatures { compose = true; buildConfig = true }
