@@ -10,7 +10,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 interface LineTransport { suspend fun send(line: String); suspend fun close() }
-class RpcFailure(message: String) : Exception(message)
+class RpcFailure(message: String, val code: Int? = null) : Exception(message)
 
 class RpcClient(private val transport: LineTransport, private val timeoutMs: Long = 30_000) {
     private val next = AtomicLong()
@@ -41,7 +41,8 @@ class RpcClient(private val transport: LineTransport, private val timeoutMs: Lon
         if (obj["method"] != null) incoming.send(obj)
         else if (id != null) {
             val waiter = pending.remove(id) ?: return
-            if (obj["error"] != null) waiter.completeExceptionally(RpcFailure(obj["error"].toString()))
+            if (obj["error"] != null) waiter.completeExceptionally(RpcFailure(obj["error"].toString(),
+                (obj["error"] as? JsonObject)?.get("code")?.jsonPrimitive?.intOrNull))
             else waiter.complete(obj["result"] ?: JsonNull)
         }
     }

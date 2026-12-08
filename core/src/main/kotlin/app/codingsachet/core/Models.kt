@@ -32,7 +32,8 @@ enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
 @Serializable data class Message(val role: String, val text: String, val partial: Boolean = false,
     val nativeTurnId: String? = null, val nativeThreadId: String? = null, val turnCompleted: Boolean = false)
 /** Persisted before the native operation, so an interrupted RPC never permits a blind resend. */
-@Serializable data class PendingRevert(val threadId: String, val beforeTurnId: String, val messageIndex: Int)
+@Serializable data class PendingRevert(val threadId: String, val beforeTurnId: String, val messageIndex: Int,
+    val originalTurnIds: List<String> = emptyList())
 @Serializable data class ChatSession(
     val id: String, val project: String, val threadId: String? = null,
     val messages: List<Message> = emptyList(), val interrupted: Boolean = false,
