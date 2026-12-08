@@ -117,6 +117,10 @@ Ini membuktikan kendala akses kernel/proc pada lingkungan ini; penyebab pencaria
 6. Uji sandbox dengan command sederhana sebelum proyek nyata. Jika kernel menolak, tampilkan kegagalan; jangan menambahkan fallback tanpa sandbox secara diam-diam.
 7. Uji Stop saat pemasangan/launch/import/snapshot/turn-start, lalu ganti chat; tidak ada proses atau turn lama yang melanjutkan task baru. Ulangi task setelah bridge lama idle dan periksa wake lock aktif/idle pada perangkat.
 8. Isi batas riwayat/snapshot, hapus chat melalui konfirmasi, lalu bersihkan snapshot tak terpakai. Chat lain, snapshot yang masih dirujuk, `.git`, symlink target, dan file proyek harus tetap utuh. Sesi rusak harus membatalkan cleanup, bukan menghilangkan referensinya.
+9. Ubah judul chat, sematkan, arsipkan, tutup dan buka ulang APK. Sematan dan arsip bertahan; perubahan judul/sematan tidak mempromosikan waktu aktivitas. Pulihkan arsip, cari judul melalui runtime, lalu buka hasil pada proyek yang benar. Aksi native tanpa dukungan runtime harus nonaktif dengan alasan.
+10. Salin prompt, jawaban, blok kode, dan detail tool yang dibuka. Clipboard harus sesuai teks yang ditampilkan, tanpa key provider atau output tersembunyi. Teks kosong atau di atas 128 KiB UTF-8 tidak boleh disalin; uji teks Unicode dekat batas tersebut.
+11. Edit prompt pada chat dengan beberapa turn selesai. Batal edit/konfirmasi tidak mengubah riwayat. Setelah konfirmasi revert, turn terpilih dan semua sesudahnya hilang, prompt revisi menjadi turn baru pada thread yang sama, dan file workspace tetap pada kondisi saat ini. Pesan lama tanpa ID native tidak dapat diedit.
+12. Putuskan koneksi atau matikan proses saat revert; setelah restart pengiriman harus diblokir sampai pemulihan native. Jika revert sudah diterapkan, prefix tersisa dan draft edit dipertahankan; pemulihan tidak otomatis mengirim ulang. Ulangi dengan kegagalan penyimpanan lokal dan pengiriman ulang.
 
 ## Native coding chat
 
