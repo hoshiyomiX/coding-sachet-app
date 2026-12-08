@@ -43,7 +43,9 @@ class SessionStore(private val directory: File,
         require(existing.any { it == target } || existing.size < 100) { "Batas 100 sesi tercapai; hapus chat lama melalui riwayat" }
         writeFile(target, encoded)
     }
-    @Synchronized fun history(): List<ChatSession> = files().mapNotNull { runCatching { read(it) }.getOrNull() }
+    @Synchronized fun history(): List<ChatSession> = files().mapNotNull { source -> runCatching {
+        read(source).let { if (it.lastActivityAt == 0L) it.copy(lastActivityAt = source.lastModified()) else it }
+    }.getOrNull() }.sortedByDescending { it.lastActivityAt }
     @Synchronized fun delete(id: String) {
         val target = file(id)
         listOf(target, File(target.path + ".bak"), File(target.path + ".new")).forEach { Files.deleteIfExists(it.toPath()) }
