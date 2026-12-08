@@ -34,7 +34,12 @@ interface EngineHost {
     suspend fun checkProvider(provider: Provider, key: String, model: String?): ProviderCheck =
         ProviderCheck(models(provider, key), null, "Katalog diterima. Responses belum diuji.")
     suspend fun save(session: ChatSession)
+    suspend fun commit(session: ChatSession, truncateAt: Int? = null): ChatSession { save(session); return session }
     suspend fun history(): List<ChatSession>
+    suspend fun loadSession(id: String, before: Int? = null): ChatSession? = history().find { it.id == id }?.let {
+        if (before == null) it else it.copy(messages = it.messages.take(before), totalMessages = it.messages.size)
+    }
+    suspend fun messageAt(id: String, index: Int): Message? = loadSession(id)?.let { it.messages.getOrNull(index - it.messageOffset) }
     suspend fun deleteSession(id: String)
     suspend fun snapshotReferences(): Set<String>
     suspend fun install(progress: (String) -> Unit)
@@ -94,10 +99,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 val history = host.history().map { session ->
                     if (session.messages.any { it.partial } || session.interrupted) session.copy(interrupted = true) else session
                 }
+                val current = history.firstOrNull { it.project != "connection-check" }?.let { host.loadSession(it.id) }
                 mutable.update { it.copy(loading = false, configured = key.isNotEmpty(), provider = provider,
-                    projects = workspace.projects(), history = history, session = history.firstOrNull { it.project != "connection-check" },
-                    selectedProject = history.firstOrNull { it.project != "connection-check" }?.project, runtimeReady = host.ready) }
-            } catch (_: Exception) { mutable.update { it.copy(loading = false, error = "Pengaturan tidak dapat didekripsi. Masukkan kembali kredensial.") } }
+                    projects = workspace.projects(), history = history, session = current,
+                    selectedProject = current?.project, runtimeReady = host.ready) }
+            } catch (e: Exception) { mutable.update { it.copy(loading = false, error = "Pemuatan pengaturan/riwayat gagal. ${safeError(e)}") } }
         }
     }
     fun networkLost() { mutable.update { it.copy(providerLink = LinkState.DISCONNECTED, info = "Jaringan offline. Tidak ada retry task otomatis.") } }
@@ -272,7 +278,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     suspend fun selectProject(project: String) = idleMutation {
         check(project in workspace.projects() && project != "connection-check") { "Proyek tidak tersedia" }
         val history = host.history()
-        val session = orderedHistory(history).firstOrNull { it.project == project }
+        val session = orderedHistory(history).firstOrNull { it.project == project }?.let { host.loadSession(it.id) }
         persistenceFailed = false
         mutable.update { it.copy(session = session, selectedProject = project, activity = emptyList(), tools = emptyList(), userInput = null) }
         updateHistory(history)
@@ -285,7 +291,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun select(session: ChatSession) = idleMutation {
         val history = host.history()
-        val latest = history.find { it.id == session.id } ?: error("Chat tidak tersedia")
+        val latest = host.loadSession(session.id) ?: error("Chat tidak tersedia")
         workspace.project(latest.project); persistenceFailed = false
         mutable.update { it.copy(session = latest, selectedProject = latest.project, activity = emptyList(), tools = emptyList(), userInput = null) }
         updateHistory(history)
@@ -303,10 +309,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 host.deleteSession(id)
                 val history = host.history(); persistenceFailed = false
                 val visible = orderedHistory(history.filter { it.project != "connection-check" })
+                val active = state.value
+                val next = if (active.session?.id == id)
+                    (visible.firstOrNull { it.project == active.selectedProject } ?: visible.firstOrNull())?.let { host.loadSession(it.id) }
+                else active.session
                 mutable.update { state ->
-                    val next = if (state.session?.id == id)
-                        visible.firstOrNull { it.project == state.selectedProject } ?: visible.firstOrNull()
-                    else state.session
                     state.copy(history = history, session = next,
                         selectedProject = next?.project ?: state.selectedProject?.takeUnless { it == "connection-check" },
                         activity = emptyList(), tools = emptyList(), searchResults = emptyList(), info = "Chat dihapus. File proyek tetap disimpan.")
@@ -316,9 +323,35 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     private fun findSession(id: String): ChatSession = state.value.session?.takeIf { it.id == id }
         ?: state.value.history.find { it.id == id } ?: error("Chat tidak tersedia")
-    private suspend fun storeSession(session: ChatSession) = saveLock.withLock {
-        SessionCodec.encode(session); host.save(session); persistenceFailed = false
-        updateHistory(host.history(), session)
+    private suspend fun storeSession(session: ChatSession, truncateAt: Int? = null): ChatSession = saveLock.withLock {
+        val saved = host.commit(session, truncateAt); persistenceFailed = false
+        updateHistory(host.history(), saved)
+        saved
+    }
+    private fun mergeStorage(snapshot: ChatSession, saved: ChatSession) {
+        if (saved.storageRevision == 0L) return
+        mutable.update { state ->
+            val live = state.session ?: return@update state
+            if (live.id != saved.id) return@update state
+            state.copy(session = boundWindow(live.copy(storageRevision = saved.storageRevision, preview = saved.preview,
+                totalMessages = maxOf(saved.totalMessages, live.messageOffset + live.messages.size),
+                messages = if (live.messageOffset != snapshot.messageOffset) live.messages else live.messages.mapIndexed { i, m ->
+                    if (m.localId.isEmpty()) m.copy(localId = saved.messages.getOrNull(i)?.localId.orEmpty()) else m
+                })))
+        }
+    }
+    private fun boundWindow(session: ChatSession): ChatSession {
+        if (session.storageRevision == 0L) return session
+        val messages = session.messages
+        var bytes = messages.sumOf { it.text.toByteArray().size.toLong() + 256 }
+        var start = 0
+        // Keep the active user/assistant pair until both have verified completion metadata.
+        val protected = if (state.value.busy && taskSessionId == session.id) taskMessageIndex ?: Int.MAX_VALUE else Int.MAX_VALUE
+        while (start < messages.lastIndex && session.messageOffset + start < protected &&
+            (messages.size - start > 50 || bytes > SqlSessionRepository.WINDOW_BYTES)) {
+            bytes -= messages[start].text.toByteArray().size + 256; start++
+        }
+        return if (start == 0) session else session.copy(messages = messages.drop(start), messageOffset = session.messageOffset + start)
     }
     private fun updateHistory(history: List<ChatSession>, saved: ChatSession? = null) {
         val latest = history.associateBy { it.id }
@@ -375,6 +408,20 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         val session = state.value.session ?: return@idleMutation
         if (session.draft != text) storeSession(session.copy(draft = text))
     }
+    suspend fun loadEarlierMessages() = idleMutation(disconnectFirst = false) {
+        val session = state.value.session ?: return@idleMutation
+        check(!session.requiresHistoryRecovery) { "Pulihkan riwayat native dahulu" }
+        if (session.messageOffset > 0) {
+            val page = host.loadSession(session.id, session.messageOffset) ?: error("Chat tidak tersedia")
+            mutable.update { it.copy(session = page) }
+        }
+    }
+    suspend fun loadLatestMessages() = idleMutation(disconnectFirst = false) {
+        val session = state.value.session ?: return@idleMutation
+        check(!session.requiresHistoryRecovery) { "Pulihkan riwayat native dahulu" }
+        val page = host.loadSession(session.id) ?: error("Chat tidak tersedia")
+        mutable.update { it.copy(session = page) }
+    }
     fun updateDraft(sessionId: String, text: String) {
         require(text.length <= 32_000)
         val session = state.value.session ?: return
@@ -396,13 +443,20 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 val snapshot = state.value.session ?: return@withLock
                 val version = draftGeneration
                 saveLock.withLock {
-                    SessionCodec.encode(snapshot); host.save(snapshot); persistenceFailed = false
+                    val saved = host.commit(snapshot); persistenceFailed = false
+                    mergeStorage(snapshot, saved)
                     // The live draft may have advanced while storage was suspended.
                     updateHistory(host.history())
                 }
                 if (state.value.session?.id == snapshot.id && draftGeneration == version) draftDirty = false
             }
         }
+    }
+    suspend fun editAndResend(messageId: String, text: String, confirmed: Boolean) {
+        val session = state.value.session ?: error("Chat tidak tersedia")
+        val index = session.messages.indexOfFirst { it.localId == messageId && messageId.isNotBlank() }
+        check(index >= 0) { "Pesan tidak tersedia pada halaman ini" }
+        editAndResend(index, text, confirmed)
     }
     suspend fun editAndResend(messageIndex: Int, text: String, confirmed: Boolean) {
         require(confirmed) { "Konfirmasi revert diperlukan" }; validatePrompt(text)
@@ -420,8 +474,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             val ids = NativeThreads.turnIds(client, session.threadId!!)
             val target = session.messages[messageIndex].nativeTurnId!!
             check(target in ids) { "Turn terpilih tidak ditemukan di native" }
-            val pending = session.copy(draft = text, pendingRevert = PendingRevert(session.threadId, target, messageIndex, ids))
-            storeSession(pending)
+            val absolute = session.messageOffset + messageIndex
+            val pending = storeSession(session.copy(draft = text, pendingRevert = PendingRevert(session.threadId, target, absolute, ids)))
             try {
                 val result = client.request("thread/revert", buildJsonObject { put("threadId", session.threadId); put("beforeTurnId", target) }).jsonObject
                 check(result["thread"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull == session.threadId) { "Respons revert tidak dapat diverifikasi; pulihkan sebelum mengirim" }
@@ -430,9 +484,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 if (e.code != null) storeSession(pending.copy(pendingRevert = null))
                 throw e
             }
-            prefix = pending.copy(messages = session.messages.take(messageIndex), pendingRevert = null, interrupted = false,
-                pendingResend = PendingResend(session.threadId, ids.take(ids.indexOf(target)), messageIndex, text))
-            storeSession(prefix!!)
+            prefix = storeSession(pending.copy(messages = session.messages.take(messageIndex), pendingRevert = null, interrupted = false,
+                contextUsage = null, pendingResend = PendingResend(session.threadId, ids.take(ids.indexOf(target)), absolute, text)), truncateAt = absolute)
             mutable.update { it.copy(tools = emptyList(), activity = emptyList(), info = "Riwayat di-revert. File workspace tetap pada kondisi sekarang.") }
         }
         resendPrefix = prefix
@@ -442,17 +495,18 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         val session = state.value.session ?: error("Chat tidak tersedia")
         session.pendingResend?.let { pending ->
             check(session.pendingRevert == null && session.threadId == pending.threadId) { "Thread berubah; pemulihan diblokir" }
-            check(pending.messageIndex in 0..session.messages.size) { "Penanda resend tidak lengkap" }
+            check(pending.messageIndex in 0..maxOf(session.totalMessages, session.messageOffset + session.messages.size)) { "Penanda resend tidak lengkap" }
             val client = threadClient(session, "thread/turns/list")
             val ids = NativeThreads.turnIds(client, pending.threadId)
-            val prefix = pending.prefixTurnIds
-            check(ids.take(prefix.size) == prefix && ids.size in prefix.size..prefix.size + 1) { "Riwayat native berubah; pemulihan tidak dapat diverifikasi" }
-            val recovered = if (ids.size == prefix.size) {
+            val prefixIds = pending.prefixTurnIds
+            check(ids.take(prefixIds.size) == prefixIds && ids.size in prefixIds.size..prefixIds.size + 1) { "Riwayat native berubah; pemulihan tidak dapat diverifikasi" }
+            val recovered = if (ids.size == prefixIds.size) {
                 check(pending.acceptedTurnId == null) { "Turn resend yang diterima tidak ditemukan di native" }
                 emptyList()
             } else NativeThreads.resendMessages(client, pending, ids.last()).map { it.copy(text = visibleText(it.text)) }
-            storeSession(session.copy(messages = session.messages.take(pending.messageIndex) + recovered,
-                pendingResend = null, draft = pending.prompt, interrupted = recovered.firstOrNull()?.turnCompleted == false))
+            val prefix = host.loadSession(session.id, pending.messageIndex) ?: error("Chat tidak tersedia")
+            storeSession(prefix.copy(messages = prefix.messages + recovered, contextUsage = null,
+                pendingResend = null, draft = pending.prompt, interrupted = recovered.firstOrNull()?.turnCompleted == false), truncateAt = pending.messageIndex)
             mutable.update { it.copy(info = "Riwayat resend diselaraskan. Draft tersedia; tidak ada pengiriman otomatis.", tools = emptyList(), activity = emptyList()) }
             return@idleMutation
         }
@@ -464,9 +518,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         check(cut >= 0) { "Penanda revert tidak lengkap" }
         val reverted = native == pending.originalTurnIds.take(cut)
         check(reverted || native == pending.originalTurnIds) { "Riwayat native berubah; pemulihan tidak dapat diverifikasi" }
-        check(session.messages.getOrNull(pending.messageIndex)?.nativeTurnId == pending.beforeTurnId) { "Pesan revert tidak cocok" }
-        storeSession(session.copy(messages = if (reverted) session.messages.take(pending.messageIndex) else session.messages,
-            pendingRevert = null, interrupted = false))
+        check(host.messageAt(session.id, pending.messageIndex)?.nativeTurnId == pending.beforeTurnId) { "Pesan revert tidak cocok" }
+        val prefix = if (reverted) host.loadSession(session.id, pending.messageIndex) ?: error("Chat tidak tersedia") else session
+        storeSession(prefix.copy(pendingRevert = null, interrupted = false, contextUsage = null), truncateAt = if (reverted) pending.messageIndex else null)
         mutable.update { it.copy(info = "Riwayat diselaraskan. Draft tersedia; kirim ulang secara manual.", tools = emptyList(), activity = emptyList()) }
     }
     suspend fun cleanupSnapshots(confirmed: Boolean) {
@@ -478,7 +532,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     private suspend fun persist(refreshHistory: Boolean = true) = saveLock.withLock {
         if (persistenceFailed) return@withLock
-        try { state.value.session?.let { SessionCodec.encode(it); host.save(it) } }
+        try { state.value.session?.let { snapshot -> mergeStorage(snapshot, host.commit(snapshot)) } }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { persistenceFailed = true; throw e }
         if (refreshHistory) {
@@ -614,7 +668,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         check(state.value.session?.pendingResend == null || (resendPrefix?.id == state.value.session?.id &&
             resendPrefix?.pendingResend == state.value.session?.pendingResend)) { "Pulihkan riwayat resend sebelum mengirim" }
         check(state.value.session?.archived != true) { "Pulihkan chat dari arsip sebelum mengirim" }
-        check(state.value.session?.messages.orEmpty().sumOf { it.text.length } < 5_000_000) { "Riwayat sesi penuh. Buat chat baru." }
+        state.value.session?.let { current ->
+            val latest = host.loadSession(current.id) ?: error("Chat tidak tersedia")
+            mutable.update { it.copy(session = latest) }
+        }
         check(host.availableBytes > 150L * 1024 * 1024) { "Storage tidak cukup untuk memulai task" }
         operation = currentCoroutineContext()[Job]
         persistenceFailed = false
@@ -634,12 +691,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             }
             host.foreground(true)
             var session = state.value.session ?: error("Buat proyek dahulu")
-            taskMessageIndex = session.messages.size
+            taskMessageIndex = session.messageOffset + session.messages.size
             val snap = withContext(Dispatchers.IO) { workspace.snapshot(session.project) }
             session = session.copy(snapshot = snap, afterHashes = null, baselineStored = false, interrupted = true,
                 lastActivityAt = System.currentTimeMillis(), draft = if (resendPrefix != null) text else session.draft,
-                messages = session.messages + Message("user", text) + Message("assistant", "", partial = true))
-            check(SessionCodec.fitsStream(session)) { "Sesi hampir penuh; buat chat baru" }
+                messages = session.messages + Message("user", text, localId = UUID.randomUUID().toString()) + Message("assistant", "", partial = true, localId = UUID.randomUUID().toString()))
             mutable.update { it.copy(session = session) }; taskSnapshotId = snap; persist(); streamChars = 0
             val thread = if (session.threadId == null) {
                 client.request("thread/start", buildJsonObject {
@@ -655,7 +711,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     })
                 } catch (e: RpcFailure) {
                     if (e.message.orEmpty().let { it.contains("no rollout found", ignoreCase = true) || it.contains("thread not found", ignoreCase = true) }) {
-                        mutable.update { it.copy(session = it.session?.copy(threadId = null)) }; persist()
+                        mutable.update { it.copy(session = it.session?.copy(threadId = null, contextUsage = null)) }; persist()
                     }
                     throw e
                 }
@@ -698,7 +754,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             mutable.update { it.copy(error = safeError(e), providerLink = LinkState.DISCONNECTED) }
             try {
                 if (resendPrefix != null && turnId == null && e is RpcFailure && e.code != null) {
-                    storeSession(resendPrefix!!.copy(draft = text, pendingResend = null))
+                    val prefix = resendPrefix!!
+                    val cut = prefix.pendingResend!!.messageIndex
+                    val latest = host.loadSession(prefix.id, cut) ?: error("Chat tidak tersedia")
+                    storeSession(latest.copy(draft = text, pendingResend = null), truncateAt = cut)
                 }
             } finally { disconnect() }
         }
@@ -735,7 +794,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 else error("Task terputus; baseline akhir tidak diketahui. Restore otomatis dinonaktifkan.")
             workspace.restore(session.project, snapshot, baseline)
         }
-        mutable.update { it.copy(info = "Snapshot dipulihkan", session = session.copy(threadId = null, snapshot = null, afterHashes = null, baselineStored = false)) }; persist()
+        mutable.update { it.copy(info = "Snapshot dipulihkan", session = session.copy(threadId = null, contextUsage = null, snapshot = null, afterHashes = null, baselineStored = false)) }; persist()
     }
     private fun associateTurn(thread: String, turn: String, completed: Boolean) {
         val index = taskMessageIndex ?: return
@@ -743,7 +802,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             val session = state.session ?: return@update state
             if (session.id != taskSessionId || session.threadId != thread) return@update state
             state.copy(session = session.copy(messages = session.messages.mapIndexed { at, message ->
-                if (at == index || at == index + 1) message.copy(nativeThreadId = thread, nativeTurnId = turn,
+                if (at + session.messageOffset == index || at + session.messageOffset == index + 1) message.copy(nativeThreadId = thread, nativeTurnId = turn,
                     turnCompleted = completed || message.turnCompleted) else message
             }))
         }
@@ -833,7 +892,6 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 if (messages.lastOrNull()?.role == "assistant") messages[messages.lastIndex] = messages.last().copy(
                     text = (messages.last().text + delta).let { if (apiKey.isEmpty()) it else it.replace(apiKey, "[redacted]") })
                 val candidate = previous.copy(messages = messages)
-                if (!SessionCodec.fitsStream(candidate)) { connectionFailure(client, IllegalStateException("Sesi hampir penuh; buat chat baru")); return }
                 mutable.update { s ->
                     s.copy(providerLink = LinkState.STREAMING, session = candidate)
                 }; checkpoint(client)
@@ -876,7 +934,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     error = if (failed) "Task gagal. ${turn?.get("error")?.toString()?.let { raw -> if(apiKey.isEmpty()) raw else raw.replace(apiKey, "[redacted]") }?.take(600).orEmpty()}" else s.error,
                     info = "Task $status. Stop tidak membatalkan perubahan file.") }
                 turnCompleted = true
-                if (!turnStartPending) { operation = null; taskSessionId = null; taskSnapshotId = null; mutable.update { it.copy(busy = false) }; host.foreground(false) }
+                if (!turnStartPending) { operation = null; taskSessionId = null; taskSnapshotId = null; mutable.update { it.copy(busy = false, session = it.session?.let(::boundWindow)) }; host.foreground(false) }
             }
             "error" -> {
                 val failure = params["error"] as? JsonObject

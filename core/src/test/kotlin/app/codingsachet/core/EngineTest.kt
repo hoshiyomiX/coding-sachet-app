@@ -478,7 +478,7 @@ class EngineTest {
         waitForCondition { !engine.state.value.busy }
         assertEquals("x".repeat(20), host.saved[engine.state.value.session!!.id]!!.messages.last().text)
     }
-    @Test fun unicodeAndEscapingRespectSerializedByteBudget() {
+    @Test fun unicodeAndEscapingCanContinueBeyondLegacyStreamingBudget() {
         for ((history, delta) in listOf("\u0000".repeat(1_100_000) to "\u0000".repeat(100_000), "漢".repeat(2_100_000) to "漢".repeat(200_000))) {
             fixture { engine, host, _ ->
                 val session = ChatSession("large-session", "demo", messages = listOf(Message("assistant", history)))
@@ -486,9 +486,12 @@ class EngineTest {
                 repeat(2) { host.processes.single().emit(buildJsonObject {
                     put("method", "item/agentMessage/delta"); putJsonObject("params") { put("delta", delta) }
                 }.toString()) }
-                waitForCondition { host.processes.single().destroyed && !engine.state.value.busy }
-                assertTrue(engine.state.value.error.orEmpty().contains("Sesi"))
-                assertTrue(Json.encodeToString(ChatSession.serializer(), host.saved[session.id]!!).toByteArray().size <= 7 * 1024 * 1024)
+                waitForCondition { engine.state.value.session!!.messages.last().text == delta + delta }
+                assertTrue(engine.state.value.busy)
+                host.processes.single().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+                waitForCondition { !engine.state.value.busy }
+                assertEquals(delta + delta, host.saved[session.id]!!.messages.last().text)
+                assertNull(engine.state.value.error)
             }
         }
     }

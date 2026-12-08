@@ -33,7 +33,8 @@ import java.net.URI
 data class ProviderCheck(val models: List<String>, val responsesVerified: Boolean?, val detail: String)
 enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
 @Serializable data class Message(val role: String, val text: String, val partial: Boolean = false,
-    val nativeTurnId: String? = null, val nativeThreadId: String? = null, val turnCompleted: Boolean = false)
+    val nativeTurnId: String? = null, val nativeThreadId: String? = null, val turnCompleted: Boolean = false,
+    val localId: String = "")
 /** Persisted before the native operation, so an interrupted RPC never permits a blind resend. */
 @Serializable data class PendingRevert(val threadId: String, val beforeTurnId: String, val messageIndex: Int,
     val originalTurnIds: List<String> = emptyList())
@@ -51,6 +52,8 @@ enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
     val pendingResend: PendingResend? = null,
     val pendingCompaction: PendingCompaction? = null,
     val compaction: CompactionState = CompactionState(), val contextUsage: ContextUsage? = null,
+    val messageOffset: Int = 0, val totalMessages: Int = 0, val storageRevision: Long = 0,
+    val preview: String = "",
 )
 data class Activity(val kind: String, val detail: String)
 data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String)

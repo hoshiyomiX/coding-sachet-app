@@ -30,13 +30,14 @@ class Stores(private val context: Context) {
         require(value in setOf("system", "light", "dark"))
         context.settings.edit { it[appearance] = value }
     }
-    private val sessions = SessionStore(File(context.filesDir, "sessions"),
+    private val legacy = SessionStore(File(context.filesDir, "sessions"),
         readFile = { file -> AtomicFile(file).openRead().use { it.readBytes() } },
         writeFile = { target, bytes ->
             val file = AtomicFile(target); val output = file.startWrite()
             try { output.write(bytes); file.finishWrite(output) }
             catch (e: Exception) { file.failWrite(output); throw e }
         })
+    private val sessions by lazy { SqlSessionRepository(AndroidSqlDriver(context)).also { it.migrate(legacy) } }
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         return (ks.getKey("sachet-provider", null) as? SecretKey) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
@@ -66,8 +67,11 @@ class Stores(private val context: Context) {
             it[base] = retained.baseUrl; it[model] = retained.model; it[secret] = encrypted
         }
     }
-    suspend fun save(session: ChatSession) = withContext(Dispatchers.IO) { sessions.save(session) }
+    suspend fun save(session: ChatSession) { commit(session) }
+    suspend fun commit(session: ChatSession, truncateAt: Int? = null): ChatSession = withContext(Dispatchers.IO) { sessions.save(session, truncateAt) }
+    suspend fun loadSession(id: String, before: Int? = null): ChatSession? = withContext(Dispatchers.IO) { sessions.load(id, before) }
+    suspend fun messageAt(id: String, index: Int): Message? = withContext(Dispatchers.IO) { sessions.messageAt(id, index) }
     suspend fun history(): List<ChatSession> = withContext(Dispatchers.IO) { sessions.history() }
-    suspend fun deleteSession(id: String) = withContext(Dispatchers.IO) { sessions.delete(id) }
+    suspend fun deleteSession(id: String) { withContext(Dispatchers.IO) { sessions.delete(id) } }
     suspend fun snapshotReferences(): Set<String> = withContext(Dispatchers.IO) { sessions.snapshotReferences() }
 }

@@ -46,6 +46,10 @@ class SessionStore(private val directory: File,
     @Synchronized fun history(): List<ChatSession> = files().mapNotNull { source -> runCatching {
         read(source).let { if (it.lastActivityAt == 0L) it.copy(lastActivityAt = source.lastModified()) else it }
     }.getOrNull() }.sortedByDescending { it.lastActivityAt }
+    /** Migration is deliberately strict; unreadable records must not silently disappear. */
+    @Synchronized fun migrateEach(import: (ChatSession) -> Unit) { files().forEach { source ->
+        import(read(source).let { if (it.lastActivityAt == 0L) it.copy(lastActivityAt = source.lastModified()) else it })
+    } }
     @Synchronized fun delete(id: String) {
         val target = file(id)
         listOf(target, File(target.path + ".bak"), File(target.path + ".new")).forEach { Files.deleteIfExists(it.toPath()) }

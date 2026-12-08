@@ -11,7 +11,7 @@
 
 - Preserve verified native identities, same-thread revert/resend markers and workspace safety; no automatic prompt replay or fork.
 - Observe native auto-compaction, never add a competing APK percentage trigger.
-- Transcript windows: at most 50 messages/4 MiB, except a single bounded large message; 100 sessions and 256 MiB serialized records/session with explicit failure.
+- Transcript windows: at most 50 messages/4 MiB, except a single bounded large message or the active user/assistant pair until verified completion; 100 sessions and 256 MiB serialized records/session with explicit failure.
 - Copy only displayed sanitized received data, at most 128 KiB; no HTML execution or automatic image loading.
 - Preserve legacy files and unrelated worktrees. No merge, push, installation or publication.
 
@@ -30,20 +30,20 @@
 **Files:** core Models.kt, EngineController.kt, ChatHistory.kt; new ContextState.kt; new ContextStateTest.kt/CompactionTest.kt; ChatScreen.kt context/recovery controls.
 **Interfaces:** `PendingCompaction(threadId,originalTurnIds,turnId?,itemId?)`, `ContextUsage(threadId,turnId,lastTokens,totalTokens,modelWindow?,updatedAt)`, `CompactionState`; `compactNative()` and `recoverCompaction()`; `requiresHistoryRecovery` includes uncertain manual compaction.
 
-- [ ] Write failing regressions: acknowledgement keeps busy and send blocked, matching context/turn completion releases, foreign/stale events ignored, disconnect keeps durable marker, reconciliation never replays, native usage keeps totals distinct.
-- [ ] Run targeted core tests; expect failure for missing behavior.
-- [ ] Implement persisted manual ownership and native event observation, scope auto compaction to verified active turns; expose safe contextual status/errors.
-- [ ] Run full core tests and commit. Expected: zero failures, existing revert/resend tests retained.
+- [x] Write failing regressions: acknowledgement keeps busy and send blocked, matching context/turn completion releases, foreign/stale events ignored, disconnect keeps durable marker, reconciliation never replays, native usage keeps totals distinct.
+- [x] Run targeted core tests; expect failure for missing behavior.
+- [x] Implement persisted manual ownership and native event observation, scope auto compaction to verified active turns; expose safe contextual status/errors.
+- [x] Run full core tests and commit. Expected: zero failures, existing revert/resend tests retained.
 
 ### Task 2: Transactional paged transcripts
 
 **Files:** new core SqlDriver.kt, SqlSessionRepository.kt and tests; Models.kt/EngineController.kt/EngineHost APIs; new app data AndroidSqlDriver.kt; Stores.kt and Engine.kt; ChatScreen.kt paging/stable keys.
 **Interfaces:** `SqlDriver.execute/query/transaction`, `SqlSessionRepository.save/history/load/delete/migrate`; `ChatSession.messageOffset/totalMessages/storageRevision`, `Message.localId`; host `loadSession(id,before?)` and `messageAt(id,index)` defaults for existing hosts. Save uses revision checking and updates only supplied rows; explicit truncation must be a repository transaction.
 
-- [ ] Write failing real-SQLite tests for >8 MiB transcripts in windows, metadata history, incremental updates, stale revision rejection, rollback, migration replay, disk/record quotas and stable IDs. Add engine tests for paged send/edit/recovery.
-- [ ] Run regressions against absent behavior; expect failure.
-- [ ] Implement Android SQLite driver and a persistent Python sqlite3 external test driver; migrate old SessionStore JSON without deleting source files; integrate bounded windows and absolute target positions.
-- [ ] Run core/app tests and debug compile, commit with zero failures.
+- [x] Write failing real-SQLite tests for >8 MiB transcripts in windows, metadata history, incremental updates, stale revision rejection, rollback, migration replay, disk/record quotas and stable IDs. Add engine tests for paged send/edit/recovery.
+- [x] Run regressions against absent behavior; expect failure.
+- [x] Implement Android SQLite driver and a persistent Python sqlite3 external test driver; migrate old SessionStore JSON without deleting source files; integrate bounded windows and absolute target positions.
+- [x] Run core/app tests and debug compile, commit with zero failures.
 
 ### Task 3: Durable compact tool activity
 

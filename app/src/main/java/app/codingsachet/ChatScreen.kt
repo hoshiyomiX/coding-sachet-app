@@ -24,7 +24,7 @@ import kotlinx.coroutines.launch
 
 @Composable private fun ChatSessionView(engine: Engine, state: AppState, modifier: Modifier) {
     var prompt by remember { mutableStateOf(state.session?.draft.orEmpty()) }
-    var editing by remember { mutableStateOf<Int?>(null) }
+    var editing by remember { mutableStateOf<String?>(null) }
     var previousDraft by remember { mutableStateOf("") }
     var confirmEdit by remember { mutableStateOf(false) }
     LaunchedEffect(state.session?.draft, editing) {
@@ -55,9 +55,14 @@ import kotlinx.coroutines.launch
                 Spacer(Modifier.height(12.dp))
                 Label("Mulai dari ide, telusuri kode, atau susun rencana.", color = Muted)
             }
-            LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                if ((state.session?.messageOffset ?: 0) > 0) item(key = "older") {
+                    QuietControl("Pesan sebelumnya", !state.busy && editing == null && state.session?.requiresHistoryRecovery != true) {
+                        follow = false; engine.run { loadEarlierMessages() }
+                    }
+                }
                 if (state.session?.interrupted == true && !state.busy) item { Label("Task terputus. Periksa Changes sebelum melanjutkan.", color = Muted, size = 12) }
-                itemsIndexed(messages) { index, message ->
+                itemsIndexed(messages, key = { index, message -> message.localId.ifEmpty { "message-${state.session?.messageOffset ?: 0}-$index" } }) { index, message ->
                     if (index == toolInsertionIndex(messages.map { it.role }) && state.tools.isNotEmpty()) ToolGroup(state.tools)
                     val shown = engine.visibleText(message.text)
                     if (message.role == "user") Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
@@ -66,7 +71,7 @@ import kotlinx.coroutines.launch
                         Row {
                             CopyAction(shown)
                             QuietControl("Edit", reason == null, modifier = Modifier.semantics { contentDescription = reason ?: "Edit prompt dan kirim ulang" }) {
-                                previousDraft = prompt; editing = index; prompt = shown
+                                previousDraft = prompt; editing = message.localId; prompt = shown
                             }
                         }
                     } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -76,6 +81,11 @@ import kotlinx.coroutines.launch
                     }
                 }
                 if (toolInsertionIndex(messages.map { it.role }) == messages.size && state.tools.isNotEmpty()) item { ToolGroup(state.tools) }
+                if ((state.session?.messageOffset ?: 0) + messages.size < (state.session?.totalMessages ?: 0)) item(key = "latest") {
+                    QuietControl("Buka pesan terbaru", !state.busy && editing == null && state.session?.requiresHistoryRecovery != true) {
+                        follow = true; engine.run { loadLatestMessages() }
+                    }
+                }
                 state.userInput?.let { input -> item(key = "question-${input.id}") { NativeQuestions(engine, input, answers) { question, value ->
                     draft.answer(input.id.toString(), question, value); answers = draft.answersFor(input.id.toString())
                 } } }
@@ -103,13 +113,14 @@ import kotlinx.coroutines.launch
         if (state.session?.requiresHistoryRecovery == true) Card {
             Label("Riwayat native perlu diselaraskan", size = 15)
             Label(if (state.session?.pendingResend != null) "Resend mungkin sudah diterima. Periksa riwayat sebelum mengirim lagi; draft edit tetap tersimpan."
+                else if (state.session?.pendingCompaction != null) "Compact mungkin masih aktif atau sudah selesai. Periksa status native sebelum melanjutkan."
                 else "Revert mungkin sudah selesai. Pulihkan riwayat sebelum mengirim; draft edit tetap tersimpan.", color = Muted, size = 12)
             QuietControl("Pulihkan status native", !state.busy && state.runtimeReady) { engine.run {
                 if (this.state.value.session?.pendingCompaction != null) recoverCompaction() else recoverRevert()
             }; editing = null }
         }
-        editing?.let { index -> Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Label("Edit prompt · ${messages.drop(index).count { it.role == "user" }} turn akan diganti", Modifier.weight(1f), color = Muted, size = 12)
+        editing?.let { Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Label("Edit prompt · semua turn sesudahnya akan diganti", Modifier.weight(1f), color = Muted, size = 12)
             QuietControl("Batal edit", !state.busy) {
                 editing = null; prompt = previousDraft
                 engine.run { saveDraft(previousDraft) }
@@ -128,14 +139,14 @@ import kotlinx.coroutines.launch
     }
     if (confirmEdit) Dialog(onDismissRequest = { confirmEdit = false }) { Card {
         Label("Revert dan kirim ulang?", size = 18)
-        Label(engine.visibleText(messages.getOrNull(editing ?: -1)?.text.orEmpty()).take(120), color = Muted, size = 12)
+        Label(engine.visibleText(messages.find { it.localId == editing }?.text.orEmpty()).take(120), color = Muted, size = 12)
         Label("Prompt ini dan seluruh turn setelahnya akan dihapus dari percakapan yang sama. File workspace tidak akan dikembalikan.")
         QuietControl("Revert & kirim ulang", !state.busy && editing != null && prompt.isNotBlank(), selected = true) {
-            val index = editing!!; val text = prompt; val originalTurn = messages.getOrNull(index)?.nativeTurnId
+            val id = editing!!; val text = prompt; val originalTurn = messages.find { it.localId == id }?.nativeTurnId
             confirmEdit = false
             engine.run {
-                try { editAndResend(index, text, confirmed = true) }
-                finally { if (this.state.value.session?.messages?.getOrNull(index)?.nativeTurnId != originalTurn) editing = null }
+                try { editAndResend(id, text, confirmed = true) }
+                finally { if (this.state.value.session?.messages?.find { it.localId == id }?.nativeTurnId != originalTurn) editing = null }
             }
         }
         QuietControl("Batal") { confirmEdit = false }

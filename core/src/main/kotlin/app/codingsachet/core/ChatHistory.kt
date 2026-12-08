@@ -1,6 +1,7 @@
 package app.codingsachet.core
 
 fun chatTitle(session: ChatSession): String = session.title?.takeIf { it.isNotBlank() }
+    ?: session.preview.takeIf { it.isNotBlank() }
     ?: session.messages.firstOrNull { it.role == "user" }?.text?.lineSequence()?.firstOrNull()?.take(100)?.takeIf { it.isNotBlank() }
     ?: "Chat baru"
 
