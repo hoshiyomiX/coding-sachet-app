@@ -1,5 +1,19 @@
 # Validation record
 
+## Pengelolaan chat — 8 Desember 2026
+
+- **95 tes core lulus**, tanpa failure/error/skip. Regresi mencakup migrasi metadata, pin/arsip/pengurutan, batas clipboard UTF-8, identitas turn native, lifecycle, pagination pencarian, serta revert/resend dan pemulihannya ketika RPC atau penyimpanan gagal. Kompilasi Android debug offline berhasil.
+- **Assembly release offline berhasil** melalui `:core:test :app:assembleRelease` dengan AAPT2 lokal, termasuk R8/resource shrinking (3 menit 59 detik). APK fixture lokal unsigned dan belum berisi assets runtime distribusi; hasil ini membuktikan build, bukan instalasi APK.
+- **14 tes Python lulus** memakai SDK/AAPT2 lokal: `AAPT2=$PWD/.runtime/audit-build-tools/aapt2 ANDROID_HOME=$PWD/.runtime/audit-build-tools/android-sdk python3 -m unittest discover -s tools -p 'test_*.py'`.
+- `tools/chat_management_probe.py` lulus terhadap **Codex 0.174.0 Linux aarch64** nyata di PRoot: rename, pencarian judul, arsip/pulihkan/hapus, revert dan resend pada thread yang sama, prompt yang dihapus tidak masuk konteks resend, dan file workspace tetap utuh. Probe memakai CODEX_HOME/workspace baru dan fixture Responses SSE lokal tanpa kredensial pengguna. Probe juga menguji koneksi baru sebelum revert; thread harus di-resume sebelum operasi tersebut.
+- Hasil probe: `revert_same_thread=true`, `resend_context_excludes_removed_prompt=true`, `native_lifecycle=true`, `workspace_preserved=true`, dengan tiga request Responses. Jalankan ulang melalui `python3 tools/chat_management_probe.py --rootfs /path/to/extracted/rootfs`; hasil JSON ditulis pada subdirektori unik `.runtime/chat-management-probe/`.
+- Pencarian native hanya memetakan thread yang sudah dimiliki riwayat APK. Thread asing tidak diimpor karena path guest `/workspace` tidak mengidentifikasi proyek lokal dengan aman.
+
+Pengujian ini belum membuktikan interaksi APK pada perangkat: clipboard sistem,
+layout, IME, aksesibilitas, process death pada UID aplikasi, dan provider produksi
+masih memerlukan acceptance perangkat. Batas sandbox PRoot yang dicatat di bawah
+tetap berlaku; probe tidak memakai fallback tanpa sandbox.
+
 ## Option A — antarmuka bergaya Z.ai
 
 - Acuan berasal dari CSS/JS publik frontend `prod-fe-1.2.82`, bukan screenshot browser: palet gelap/terang, composer bersudut 24 dp, batas konten 712 dp, serta gutter 12–16 dp diterapkan ke Compose native.
