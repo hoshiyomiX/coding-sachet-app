@@ -83,8 +83,9 @@ class TestHost : EngineHost {
     var saveRelease: CompletableDeferred<Unit>? = null
     var foreground = false
     val workEvents = mutableListOf<Boolean>()
+    val providerSaves = mutableListOf<Pair<Provider, String>>()
     override suspend fun provider() = Provider(model = "test") to "test-key"
-    override suspend fun saveProvider(provider: Provider, key: String) = Unit
+    override suspend fun saveProvider(provider: Provider, key: String) { providerSaves += provider to key }
     override suspend fun models(provider: Provider, key: String) = listOf("test")
     override suspend fun save(session: ChatSession) {
         saveEntered?.complete(Unit); saveRelease?.await()

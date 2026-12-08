@@ -10,6 +10,9 @@ import java.net.URI
         require(uri.userInfo == null && uri.query == null && uri.fragment == null) { "URL tidak boleh mengandung kredensial, query, atau fragment" }
         return copy(baseUrl = baseUrl.trim().trimEnd('/'))
     }
+    fun withLegacyModel(previousModel: String): Provider = validated().let { valid ->
+        if (valid.model.isBlank()) valid.copy(model = previousModel) else valid
+    }
     val modelsUrl get() = validated().baseUrl + "/models"
     fun config(): String {
         val p = validated()

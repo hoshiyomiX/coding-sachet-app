@@ -66,5 +66,5 @@
 
 - [x] Run core tests, 14 existing Python tooling tests, debug compilation and minified release assembly.
 - [x] Probe actual Codex with model-optional config and same-thread revert/recovery; verify no new native regression.
-- [ ] Obtain one independent whole-branch review, including Review Focus above; address Critical/Important findings RED→GREEN and rerun the affected suite.
-- [ ] Record counts, native/build evidence and physical-device limitations; commit final fixes. Keep branch/worktree for the user; no automatic merge/push.
+- [x] Obtain one independent whole-branch review, including Review Focus above; address Critical/Important findings RED→GREEN and rerun the affected suite.
+- [x] Record counts, native/build evidence and physical-device limitations; commit final fixes. Keep branch/worktree for the user; no automatic merge/push.

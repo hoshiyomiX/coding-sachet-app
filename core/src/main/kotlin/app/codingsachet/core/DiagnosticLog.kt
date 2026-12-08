@@ -70,7 +70,11 @@ class DiagnosticLog(directory: File, session: String, header: String, private va
         check(directory.isDirectory || directory.mkdirs())
         file = File(directory, "$session.log")
         require(!file.exists()) { "Diagnostic session already exists" }
-        directory.listFiles().orEmpty().filter { it.extension == "log" }
+        // A killed atomic write must not leave uncounted files behind after restart.
+        directory.listFiles().orEmpty().filter { it.name.matches(Regex("[A-Za-z0-9_-]{1,100}\\.log\\.new")) }
+            .forEach { check(it.delete()) { "Diagnostic temporary cleanup failed" } }
+        sessions().filter { it.length() > maxBytes }.forEach { check(it.delete()) }
+        sessions()
             .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
             .drop(2).forEach { check(it.delete()) }
         flush()
@@ -88,14 +92,27 @@ class DiagnosticLog(directory: File, session: String, header: String, private va
         }
     }
     private fun repeatSummary() { if (repeats > 0) { add("[repeated=$repeats${repeatedUntil?.let { " until=$it" }.orEmpty()}]"); repeats = 0; repeatedUntil = null } }
+    private fun sessions() = file.parentFile.listFiles().orEmpty().filter { it.extension == "log" }
+    private fun reserveWriteSpace(pendingBytes: Long) {
+        val existing = sessions()
+        var diskBytes = existing.sumOf { it.length() }
+        val budget = 3L * maxBytes
+        for (old in existing.filter { it != file }.sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })) {
+            if (diskBytes + pendingBytes <= budget) break
+            val size = old.length(); check(old.delete()) { "Diagnostic retention failed" }; diskBytes -= size
+        }
+        check(diskBytes + pendingBytes <= budget) { "Diagnostic storage budget exceeded" }
+    }
     @Synchronized fun flush() {
         if (!dirty) return
         repeatSummary()
         val pending = File(file.path + ".new")
+        val marker = if (truncated) "[truncated: older records removed]\n" else ""
+        reserveWriteSpace(startup.toByteArray().size.toLong() + marker.toByteArray().size + bytes)
         try {
             FileOutputStream(pending).use { out ->
                 out.write(startup.toByteArray())
-                if (truncated) out.write("[truncated: older records removed]\n".toByteArray())
+                out.write(marker.toByteArray())
                 records.forEach { out.write(it.toByteArray()) }; out.fd.sync()
             }
             Files.move(pending.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)

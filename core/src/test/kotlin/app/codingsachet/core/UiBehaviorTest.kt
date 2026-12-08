@@ -32,6 +32,26 @@ class UiBehaviorTest {
         assertEquals(1, requests.size)
         assertEquals("thread-1", requests.single()["params"]!!.jsonObject["threadId"]!!.jsonPrimitive.content)
     }
+    @Test fun failingMetadataDoesNotBlockOtherNativeActions() {
+        for (failedMethod in listOf("model/list", "collaborationMode/list")) fixture { engine, host ->
+            host.nativeMetadata = true
+            val session = engine.state.value.session!!.copy(threadId = "thread-1", selectedModel = "native", effort = "high", mode = "plan")
+            host.saved[session.id] = session; engine.select(session)
+            host.reply = { _, request ->
+                if (request["method"]?.jsonPrimitive?.content == failedMethod) Json.parseToJsonElement(
+                    """{"error":{"code":-32601,"message":"Metadata unsupported"}}""").jsonObject else null
+            }
+            engine.renameSession(session.id, "Still supported")
+            engine.archiveSession(session.id, true); engine.archiveSession(session.id, false)
+            engine.compactNative()
+            assertEquals("Still supported", host.saved.getValue(session.id).title)
+            assertFailsWith<RpcFailure> { engine.discoverNative() }
+            assertEquals(session.messages, engine.state.value.session!!.messages)
+            engine.deleteSession(session.id, true)
+            val methods = host.processes.flatMap { it.requests }.mapNotNull { it["method"]?.jsonPrimitive?.content }
+            for (method in listOf("thread/name/set", "thread/archive", "thread/unarchive", "thread/compact/start", "thread/delete")) assertTrue(method in methods)
+        }
+    }
     @Test fun providerCheckUsesUnsavedCredentialsWithoutTouchingCurrentChatOrConfig() = fixture { engine, host ->
         val before = engine.state.value
         val stored = host.saved.toMap()
@@ -43,6 +63,24 @@ class UiBehaviorTest {
         assertEquals(stored, host.saved)
         assertTrue(host.processes.isEmpty())
         assertEquals(listOf("demo"), engine.workspace.projects())
+    }
+    @Test fun modelLessProviderSavePreservesLegacyModelAndUnchangedThread() = fixture { engine, host ->
+        val provider = engine.state.value.provider
+        val session = engine.state.value.session!!.copy(threadId = "thread-1", messages = listOf(
+            Message("user", "history", nativeThreadId = "thread-1", nativeTurnId = "turn-1", turnCompleted = true)))
+        host.saved[session.id] = session; engine.select(session)
+        val other = session.copy(id = "unrelated-chat", project = "other-project", threadId = "other-thread")
+        host.saved[other.id] = other
+        engine.saveProvider(Provider(provider.baseUrl + "/"), "rotated-key")
+        assertEquals(provider, host.providerSaves.last().first)
+        assertEquals(provider, engine.state.value.provider)
+        assertEquals(session, host.saved.getValue(session.id))
+        assertEquals(other, host.saved.getValue(other.id))
+        engine.saveProvider(Provider("https://changed.example/v1"), "rotated-key")
+        assertEquals(provider.model, host.providerSaves.last().first.model)
+        assertNull(engine.state.value.session!!.threadId)
+        assertEquals(session.messages, engine.state.value.session!!.messages)
+        assertEquals(other, host.saved.getValue(other.id))
     }
     @Test fun delayedDraftForOldChatCannotOverwriteActiveChatAndSwitchFlushesTyping() = fixture { engine, host ->
         val first = engine.state.value.session!!
@@ -57,6 +95,20 @@ class UiBehaviorTest {
         engine.select(first)
         assertEquals("typed before navigation", engine.state.value.session!!.draft)
     }
+    @Test fun typingDuringSuspendedDraftWritePersistsTheLatestText() = fixture { engine, host ->
+        val session = engine.state.value.session!!
+        host.saveEntered = CompletableDeferred(); host.saveRelease = CompletableDeferred()
+        engine.updateDraft(session.id, "older draft")
+        val flush = launch { engine.flushDraft() }
+        host.saveEntered!!.await()
+        try {
+            engine.updateDraft(session.id, "latest draft typed during storage")
+            assertEquals("latest draft typed during storage", engine.state.value.session!!.draft)
+        } finally { host.saveRelease!!.complete(Unit); flush.join() }
+        engine.flushDraft()
+        assertEquals("latest draft typed during storage", host.saved.getValue(session.id).draft)
+        assertEquals("latest draft typed during storage", engine.state.value.session!!.draft)
+    }
     @Test fun selectingAProjectReusesItsChatInsteadOfCreatingMoreHistory() = fixture { engine, host ->
         val demo = engine.state.value.session!!
         engine.newProject("other")
@@ -65,6 +117,29 @@ class UiBehaviorTest {
         assertEquals(demo.id, engine.state.value.session!!.id)
         assertEquals("demo", engine.state.value.selectedProject)
         assertEquals(size, host.saved.size)
+    }
+    @Test fun deletingActiveChatPrefersItsProjectAndNeverOpensLegacyDiagnostics() = fixture { engine, host ->
+        val active = engine.state.value.session!!
+        val sameProject = ChatSession("remaining-demo", "demo", lastActivityAt = 1)
+        val otherProject = ChatSession("other-chat", "other-project", lastActivityAt = 10)
+        val hidden = ChatSession("old-check", "connection-check", lastActivityAt = 20)
+        val archived = ChatSession("archived-demo", "demo", archived = true, lastActivityAt = 30)
+        for (chat in listOf(sameProject, otherProject, hidden, archived)) {
+            engine.workspace.project(chat.project); host.saved[chat.id] = chat
+        }
+        engine.select(active)
+        engine.deleteSession(active.id, true)
+        assertEquals(sameProject.id, engine.state.value.session!!.id)
+        assertEquals("demo", engine.state.value.selectedProject)
+        engine.deleteSession(sameProject.id, true)
+        assertEquals(otherProject.id, engine.state.value.session!!.id)
+        assertEquals(otherProject.project, engine.state.value.selectedProject)
+        engine.deleteSession(otherProject.id, true)
+        assertNull(engine.state.value.session)
+        assertEquals(otherProject.project, engine.state.value.selectedProject)
+        assertEquals(hidden, host.saved.getValue(hidden.id))
+        assertEquals(archived, host.saved.getValue(archived.id))
+        assertTrue(engine.workspace.project("connection-check").exists())
     }
     @Test fun nativeErrorEventShowsRedDebugWithoutLeakingTheSavedKey() = fixture { engine, host ->
         engine.send("hello")

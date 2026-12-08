@@ -82,6 +82,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var closingOperation: Job? = null
     private var draftJob: Job? = null
     private var draftDirty = false
+    private var draftGeneration = 0L
+    private val draftFlushLock = Mutex()
     init {
         scope.launch {
             try {
@@ -116,11 +118,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun saveProvider(provider: Provider, key: String) = idleMutation {
         check(state.value.session?.requiresHistoryRecovery != true) { "Pulihkan riwayat native sebelum mengganti konfigurasi" }
-        host.saveProvider(provider, key); apiKey = key
+        val previous = state.value.provider.validated()
+        val valid = provider.withLegacyModel(previous.model)
+        host.saveProvider(valid, key); apiKey = key
         host.diagnostic("provider_save")
         // A thread's endpoint/model is immutable here; changing configuration starts a new thread.
-        val current = state.value.session?.copy(threadId = null)
-        mutable.update { it.copy(provider = provider.validated(), configured = true, providerLink = LinkState.UNKNOWN, session = current, info = "Tersimpan. Provider belum diverifikasi melalui Responses.") }
+        val current = state.value.session?.let { if (valid != previous) it.copy(threadId = null) else it }
+        mutable.update { it.copy(provider = valid, configured = true, providerLink = LinkState.UNKNOWN, session = current, info = "Tersimpan. Provider belum diverifikasi melalui Responses.") }
         persist()
     }
     suspend fun models(provider: Provider, key: String): List<String> = host.models(provider, key)
@@ -240,8 +244,15 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             saveLock.withLock {
                 host.deleteSession(id)
                 val history = host.history(); persistenceFailed = false
-                mutable.update { it.copy(history = history, session = if (it.session?.id == id) history.firstOrNull() else it.session,
-                    activity = emptyList(), tools = emptyList(), searchResults = emptyList(), info = "Chat dihapus. File proyek tetap disimpan.") }
+                val visible = orderedHistory(history.filter { it.project != "connection-check" })
+                mutable.update { state ->
+                    val next = if (state.session?.id == id)
+                        visible.firstOrNull { it.project == state.selectedProject } ?: visible.firstOrNull()
+                    else state.session
+                    state.copy(history = history, session = next,
+                        selectedProject = next?.project ?: state.selectedProject?.takeUnless { it == "connection-check" },
+                        activity = emptyList(), tools = emptyList(), searchResults = emptyList(), info = "Chat dihapus. File proyek tetap disimpan.")
+                }
             }
         }
     }
@@ -310,7 +321,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         require(text.length <= 32_000)
         val session = state.value.session ?: return
         if (session.id != sessionId || state.value.busy || session.draft == text) return
-        mutable.update { it.copy(session = it.session?.copy(draft = text)) }; draftDirty = true
+        mutable.update { it.copy(session = it.session?.copy(draft = text)) }; draftDirty = true; draftGeneration++
         draftJob?.cancel()
         draftJob = scope.launch {
             delay(250)
@@ -322,8 +333,18 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     suspend fun flushDraft() {
         val pending = draftJob; draftJob = null
         if (pending !== currentCoroutineContext()[Job]) pending?.cancelAndJoin()
-        if (!draftDirty) return
-        state.value.session?.let { storeSession(it) }; draftDirty = false
+        draftFlushLock.withLock {
+            while (draftDirty) {
+                val snapshot = state.value.session ?: return@withLock
+                val version = draftGeneration
+                saveLock.withLock {
+                    SessionCodec.encode(snapshot); host.save(snapshot); persistenceFailed = false
+                    // The live draft may have advanced while storage was suspended.
+                    updateHistory(host.history())
+                }
+                if (state.value.session?.id == snapshot.id && draftGeneration == version) draftDirty = false
+            }
+        }
     }
     suspend fun editAndResend(messageIndex: Int, text: String, confirmed: Boolean) {
         require(confirmed) { "Konfirmasi revert diperlukan" }; validatePrompt(text)
@@ -486,7 +507,6 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         // The connecting operation owns initialization failure cleanup. Reader
         // failures may still initiate shutdown, but must not compete with it.
         client.initialize(); mutable.update { it.copy(bridge = LinkState.CONNECTED, lastEvent = System.currentTimeMillis()) }
-        if (state.value.session?.selectedModel != null) loadNative(client)
     }
     suspend fun disconnect() {
         val caller = currentCoroutineContext()[Job]
@@ -546,8 +566,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         try {
             ensureConnected(); val client = rpc ?: error("Bridge belum siap")
             state.value.session?.selectedModel?.let { selected ->
+                loadNative(client)
                 val metadata = state.value.nativeModels.find { it.model == selected }
-                    ?: error("Metadata native tidak tersedia. Muat ulang atau buat chat konfigurasi provider.")
+                    ?: error("Model tersimpan tidak tersedia dalam metadata native")
                 require(state.value.session?.mode == null || state.value.session?.mode in state.value.nativeModes) { "Mode native belum tersedia" }
                 NativeChat.turnSettings(metadata, state.value.session?.effort, state.value.session?.mode)
             }

@@ -61,7 +61,10 @@ class Stores(private val context: Context) {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.ENCRYPT_MODE, key())
             Base64.encodeToString(cipher.iv + cipher.doFinal(apiKey.toByteArray()), Base64.NO_WRAP)
         }
-        context.settings.edit { it[base] = valid.baseUrl; it[model] = valid.model; it[secret] = encrypted }
+        context.settings.edit {
+            val retained = valid.withLegacyModel(it[model].orEmpty())
+            it[base] = retained.baseUrl; it[model] = retained.model; it[secret] = encrypted
+        }
     }
     suspend fun save(session: ChatSession) = withContext(Dispatchers.IO) { sessions.save(session) }
     suspend fun history(): List<ChatSession> = withContext(Dispatchers.IO) { sessions.history() }

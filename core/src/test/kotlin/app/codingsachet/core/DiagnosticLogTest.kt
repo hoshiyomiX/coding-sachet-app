@@ -55,6 +55,38 @@ class DiagnosticLogTest {
             assertTrue(text.contains("repeated=999")); assertTrue(text.contains("next event"))
         } finally { root.deleteRecursively() }
     }
+    @Test fun interruptedTemporaryFilesAreRemovedBeforeSessionRetention() {
+        val root = Files.createTempDirectory("diagnostic-restart").toFile()
+        try {
+            repeat(5) { index ->
+                File(root, "old-$index.log").apply { writeText("committed startup $index"); setLastModified(index.toLong() + 1) }
+                File(root, "old-$index.log.new").writeBytes(ByteArray(2048))
+            }
+            File(root, "interrupted-without-commit.log.new").writeBytes(ByteArray(2048))
+            val log = DiagnosticLog(root, "restart", "new startup", maxBytes = 2048)
+            log.append("after restart"); log.flush()
+            val artifacts = root.listFiles()!!
+            assertTrue(artifacts.none { it.name.endsWith(".new") }, "orphan recorder files must not survive restart")
+            assertEquals(3, artifacts.size)
+            assertTrue(artifacts.sumOf { it.length() } <= 3 * 2048)
+            assertTrue(File(root, "old-4.log").readText().contains("committed startup 4"))
+            assertTrue(log.file.readText().contains("after restart"))
+        } finally { root.deleteRecursively() }
+    }
+    @Test fun temporaryWriteSpaceIsIncludedInTheRecorderByteBudget() {
+        val root = Files.createTempDirectory("diagnostic-budget").toFile()
+        try {
+            File(root, "oldest.log").apply { writeBytes(ByteArray(2048)); setLastModified(1) }
+            File(root, "recent.log").apply { writeBytes(ByteArray(2048)); setLastModified(2) }
+            val log = DiagnosticLog(root, "current", "startup", maxBytes = 2048)
+            repeat(20) { log.append("$it " + "x".repeat(100)) }; log.flush()
+            log.append("next record"); log.flush()
+            assertFalse(File(root, "oldest.log").exists(), "reserve space for the atomic replacement before writing it")
+            assertTrue(File(root, "recent.log").exists())
+            assertTrue(root.listFiles()!!.sumOf { it.length() } <= 3 * 2048)
+            assertTrue(log.file.readText().contains("next record"))
+        } finally { root.deleteRecursively() }
+    }
     @Test fun repeatedLogcatEventsWithDifferentTimestampsAreSummarized() {
         val root = Files.createTempDirectory("diagnostics").toFile()
         try {
