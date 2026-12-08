@@ -8,10 +8,12 @@ fun orderedHistory(history: List<ChatSession>, archived: Boolean = false): List<
     .filter { it.archived == archived }
     .sortedWith(compareByDescending<ChatSession> { it.pinned }.thenByDescending { it.lastActivityAt }.thenBy { it.id })
 
+val ChatSession.requiresHistoryRecovery: Boolean get() = pendingRevert != null || pendingResend != null
+
 fun editUnavailableReason(session: ChatSession, index: Int): String? {
     val message = session.messages.getOrNull(index) ?: return "Pesan tidak tersedia"
     return when {
-        session.pendingRevert != null -> "Pulihkan operasi revert terlebih dahulu"
+        session.requiresHistoryRecovery -> "Pulihkan riwayat native terlebih dahulu"
         session.archived -> "Pulihkan chat dari arsip terlebih dahulu"
         message.role != "user" -> "Hanya prompt pengguna yang dapat diedit"
         message.partial || !message.turnCompleted -> "Turn belum selesai dan terverifikasi"
@@ -23,14 +25,14 @@ fun editUnavailableReason(session: ChatSession, index: Int): String? {
 fun sendUnavailableReason(session: ChatSession?, busy: Boolean): String? = when {
     busy -> "Tunggu task selesai"
     session == null -> "Buat proyek atau buka chat dahulu"
-    session.pendingRevert != null -> "Pulihkan riwayat native sebelum mengirim"
+    session.requiresHistoryRecovery -> "Pulihkan riwayat native sebelum mengirim"
     session.archived -> "Pulihkan chat dari arsip sebelum mengirim"
     else -> null
 }
 
 fun nativeActionUnavailableReason(session: ChatSession, method: String, methods: Set<String>, busy: Boolean): String? = when {
     busy -> "Tunggu task selesai"
-    session.pendingRevert != null -> "Pulihkan riwayat native terlebih dahulu"
+    session.requiresHistoryRecovery -> "Pulihkan riwayat native terlebih dahulu"
     session.threadId == null -> "Thread native tersedia setelah pesan pertama"
     method !in methods -> "Muat kemampuan native; aksi dinonaktifkan jika runtime tidak mendukung"
     else -> null

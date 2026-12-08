@@ -28,6 +28,12 @@ Failed resend retains the prefix and recoverable edited draft. No automatic
 retry. Copy uses only received, displayed, sanitized text and a bounded clipboard
 payload; hidden data and secrets are excluded. No model request for copy.
 
+Keep a separate durable resend marker until a verified terminal turn or a
+definitive rejection is committed. After timeout/restart, compare the native
+prefix and at most one replacement turn, verifying its ID and exact prompt;
+recover only user/assistant text. Active, mismatched or additional native turns
+keep sending blocked. Recovery never repeats revert or sends another prompt.
+
 Sidebar: new chat, native title search, pinned, recent, archive, projects,
 settings. Rows show title/project/activity and expose lifecycle actions. Active
 chat exposes the same actions plus native compact, files, changes and status.

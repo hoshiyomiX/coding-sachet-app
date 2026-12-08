@@ -81,7 +81,7 @@ class Rpc:
 
     def turns(self, thread):
         result = self.call('thread/turns/list', {'threadId': thread, 'limit': 100,
-                                               'sortDirection': 'asc'})
+                                               'sortDirection': 'asc', 'itemsView': 'notLoaded'})
         assert result.get('nextCursor') is None
         return [turn['id'] for turn in result['data']]
 
@@ -173,6 +173,21 @@ requires_openai_auth = false
             payload = json.dumps(received[-1].get('input', []))
             assert 'SACHET_EDITED_PROMPT' in payload
             assert 'SACHET_REMOVED_PROMPT' not in payload, 'removed prompt leaked into resend context'
+            # Recover the accepted replacement from durable native history on a fresh process.
+            rpc.close()
+            rpc = Rpc(args, env, stderr)
+            rpc.initialize()
+            assert rpc.turns(thread) == [first, replacement]
+            recovered = rpc.call('thread/turns/list', {'threadId': thread, 'limit': 1,
+                                                     'sortDirection': 'desc', 'itemsView': 'full'})['data']
+            assert len(recovered) == 1 and recovered[0]['id'] == replacement
+            assert recovered[0]['status'] == 'completed' and recovered[0]['itemsView'] == 'full'
+            user = [item for item in recovered[0]['items'] if item['type'] == 'userMessage']
+            assert len(user) == 1
+            assert all(part['type'] == 'text' for part in user[0]['content'])
+            assert ''.join(part['text'] for part in user[0]['content']) == 'SACHET_EDITED_PROMPT'
+            assert any(item['type'] == 'agentMessage' and item['text'] for item in recovered[0]['items'])
+            assert len(received) == 3, 'recovery issued an unexpected provider request'
             rpc.call('thread/name/set', {'threadId': thread, 'name': 'Sachet lifecycle acceptance'})
             found = rpc.call('thread/list', {'searchTerm': 'Sachet lifecycle acceptance', 'archived': False, 'limit': 100})
             assert thread in [item['id'] for item in found['data']]
@@ -186,7 +201,8 @@ requires_openai_auth = false
             assert thread not in [item['id'] for item in remaining['data']]
             assert marker.read_text() == 'workspace remains current'
             record.update(revert_same_thread=True, resend_context_excludes_removed_prompt=True,
-                          native_lifecycle=True, workspace_preserved=True, responses_requests=len(received))
+                          resend_recovery_after_restart=True, native_lifecycle=True,
+                          workspace_preserved=True, responses_requests=len(received))
             (work / 'result.json').write_text(json.dumps(record, indent=2))
             print('PASS', json.dumps(record))
             print('Evidence:', work / 'result.json')

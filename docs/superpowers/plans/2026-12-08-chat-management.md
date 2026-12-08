@@ -33,7 +33,7 @@
 
 **Files:** Models.kt, SessionStore.kt, new ChatHistory.kt and ChatHistoryTest.kt under core.
 
-**Interfaces:** Produces ChatSession title/pinned/archived/lastActivityAt/draft/pendingRevert metadata; Message nativeTurnId/nativeThreadId/turnCompleted; chatTitle, orderedHistory, editUnavailableReason and clipboardText policies. Consumed by tasks 2–3.
+**Interfaces:** Produces ChatSession title/pinned/archived/lastActivityAt/draft/pendingRevert/pendingResend metadata; Message nativeTurnId/nativeThreadId/turnCompleted; chatTitle, orderedHistory, editUnavailableReason and clipboardText policies. Consumed by tasks 2–3.
 
 - [x] Write tests for legacy JSON, stable pin/activity ordering, archive groups, verified edit eligibility and bounded UTF-8 copy without splitting Unicode.
 - [x] Run `./gradlew :core:test --offline --console=plain`; expected FAIL for absent interfaces.
@@ -75,5 +75,5 @@
 - [x] Exercise actual native rename/search/archive/unarchive/delete/revert and same-thread resend with local Responses fixture; no user credentials. Document unavailable native operations precisely.
 - [x] Run `python3 -m unittest discover -s tools -p 'test_*.py'` with local SDK/AAPT2; expected PASS.
 - [x] Run `./gradlew :core:test :app:assembleRelease --offline --console=plain -Pandroid.aapt2FromMavenOverride=$PWD/.runtime/audit-build-tools/aapt2`; expected PASS.
-- [ ] Review whole change with a fresh reviewer, resolve important findings with failing regressions then green suite, document actual evidence and remaining device limitations.
+- [x] Review whole change with a fresh reviewer, resolve important findings with failing regressions then green suite, document actual evidence and remaining device limitations.
 - [x] Commit `test: verify native chat management and document validation`.

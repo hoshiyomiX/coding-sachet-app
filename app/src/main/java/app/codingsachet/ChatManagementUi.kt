@@ -28,7 +28,7 @@ import java.util.Date
         engine.run { archiveSession(session.id, !session.archived); close() }
     }
     NativeAction("Hapus chat…", if (session.threadId != null) reason("thread/delete")
-        else if (state.busy || session.pendingRevert != null) "Selesaikan operasi chat terlebih dahulu" else null, delete)
+        else if (state.busy || session.requiresHistoryRecovery) "Selesaikan operasi chat terlebih dahulu" else null, delete)
     QuietControl("Muat kemampuan native", !state.busy && state.runtimeReady) { engine.run { discoverNative() } }
 }
 

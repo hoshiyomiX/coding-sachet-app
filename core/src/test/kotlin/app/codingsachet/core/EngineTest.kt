@@ -66,6 +66,7 @@ class TestHost : EngineHost {
     override val availableBytes = Long.MAX_VALUE
     val saved = linkedMapOf<String, ChatSession>()
     val processes = mutableListOf<ScriptedProcess>()
+    val launchedProjects = mutableListOf<File>()
     var launchEntered: CountDownLatch? = null
     var launchRelease: CountDownLatch? = null
     var holdTurn = false
@@ -100,6 +101,7 @@ class TestHost : EngineHost {
     override fun stopService() { foreground = false; workEvents += false }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
         launchEntered?.countDown(); check(launchRelease?.await(5, TimeUnit.SECONDS) != false)
+        launchedProjects += project
         return ScriptedProcess().also { it.reply = reply; it.holdRevert = holdRevert; it.nativeMetadata = nativeMetadata; it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
     }
 }
@@ -245,7 +247,10 @@ class EngineTest {
         for (method in listOf("thread/start", "thread/resume", "turn/start")) {
             val clock = TestCoroutineScheduler(); val dispatcher = UnconfinedTestDispatcher(clock)
             fixture(dispatcher = dispatcher) { engine, host, _ ->
-                if (method == "thread/resume") engine.select(ChatSession("existing-thread", "demo", threadId = "thread-1"))
+                if (method == "thread/resume") {
+                    val existing = ChatSession("existing-thread", "demo", threadId = "thread-1")
+                    host.saved[existing.id] = existing; engine.select(existing)
+                }
                 host.holdMethod = method
                 val sending = launch(dispatcher) { engine.send("one prompt") }
                 waitForCondition { host.processes.firstOrNull()?.requests?.any { it["method"]?.jsonPrimitive?.content == method } == true }
@@ -272,7 +277,7 @@ class EngineTest {
         val store = SessionStore(File(dir, "sessions")); host.store = store
         val text = "漢".repeat(2_400_000)
         val session = ChatSession("large-workspace", "demo", messages = listOf(Message("assistant", text)))
-        store.save(session); engine.select(session); engine.send("next")
+        store.save(session); host.saved[session.id] = session; engine.select(session); engine.send("next")
         host.processes.single().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
         waitForCondition(60_000) { !engine.state.value.busy }
         val saved = store.history().single()
@@ -338,7 +343,8 @@ class EngineTest {
         assertNull(host.saved[engine.state.value.session!!.id]!!.threadId)
     }
     @Test fun unusableResumeClearsThreadWithoutReplayingPrompt() = fixture { engine, host, _ ->
-        engine.select(ChatSession("old-session", "demo", threadId = "unusable")); host.resumeError = true
+        val old = ChatSession("old-session", "demo", threadId = "unusable")
+        host.saved[old.id] = old; engine.select(old); host.resumeError = true
         engine.send("one prompt")
         assertNull(engine.state.value.session!!.threadId)
         assertNull(host.saved["old-session"]!!.threadId)
@@ -349,8 +355,10 @@ class EngineTest {
         host.holdTurn = true; val sending = launch { engine.send("hello") }
         waitForCondition { host.processes.firstOrNull()?.requests?.any { it["method"]?.jsonPrimitive?.content == "turn/start" } == true }
         val process = host.processes.single()
-        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
-        waitForCondition { engine.state.value.session!!.messages.lastOrNull()?.partial == false }
+        process.emit("""{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}""")
+        process.emit("""{"method":"error","params":{}}""")
+        waitForCondition { engine.state.value.info.startsWith("Engine melaporkan error") }
+        assertTrue(engine.state.value.session!!.messages.last().partial, "early completion waits for verified acceptance")
         assertTrue(engine.state.value.busy)
         val request = process.requests.last { it["method"]?.jsonPrimitive?.content == "turn/start" }
         process.emit("""{"id":${request["id"]},"result":{"turn":{"id":"turn-1"}}}""")
