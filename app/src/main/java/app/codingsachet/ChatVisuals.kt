@@ -17,7 +17,7 @@ import androidx.compose.ui.unit.*
 
 data class ChatColors(val page: Color, val surface: Color, val raised: Color, val ink: Color, val muted: Color, val border: Color)
 val DarkChatColors = ChatColors(Color(0xFF161616), Color(0xFF202020), Color(0xFF2B2B2B), Color(0xFFF8F8F8), Color(0xFFADADAD), Color.White.copy(alpha = .10f))
-val LightChatColors = ChatColors(Color(0xFFF8F8F8), Color(0xFFF0F0F0), Color.White, Color(0xFF0D0D0D), Color(0xFF747474), Color.Black.copy(alpha = .10f))
+val LightChatColors = ChatColors(Color(0xFFF8F8F8), Color(0xFFF0F0F0), Color.White, Color(0xFF0D0D0D), Color(0xFF626262), Color.Black.copy(alpha = .14f))
 val LocalChatColors = staticCompositionLocalOf { DarkChatColors }
 val Page: Color @Composable get() = LocalChatColors.current.page
 val Panel: Color @Composable get() = LocalChatColors.current.surface
@@ -25,7 +25,8 @@ val Elevated: Color @Composable get() = LocalChatColors.current.raised
 val Ink: Color @Composable get() = LocalChatColors.current.ink
 val Muted: Color @Composable get() = LocalChatColors.current.muted
 val Border: Color @Composable get() = LocalChatColors.current.border
-val Accent = Color(0xFF4099FF)
+val Accent = Color(0xFF1762C4)
+val ErrorInk: Color @Composable get() = if (LocalChatColors.current == LightChatColors) Color(0xFFB3261E) else Color(0xFFFFB4AB)
 
 /** Vector strokes, independent of system emoji fonts. Visuals fit a 48 dp touch target. */
 @Composable fun IconControl(icon: String, label: String, enabled: Boolean = true, primary: Boolean = false, onClick: () -> Unit) {
@@ -51,6 +52,7 @@ val Accent = Color(0xFF4099FF)
 
 @Composable fun QuietControl(text: String, enabled: Boolean = true, selected: Boolean = false, modifier: Modifier = Modifier, maxLines: Int = 2, onClick: () -> Unit) {
     Box(modifier.heightIn(min = 48.dp).alpha(if (enabled) 1f else .4f)
+        .semantics { this.selected = selected }
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(horizontal = 8.dp, vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
         BasicText(text, maxLines = maxLines, overflow = TextOverflow.Ellipsis, style = TextStyle(color = if (selected) Ink else Muted, fontSize = 13.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal))
     }

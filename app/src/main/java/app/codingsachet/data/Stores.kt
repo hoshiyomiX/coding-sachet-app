@@ -10,6 +10,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import app.codingsachet.core.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.KeyStore
@@ -23,6 +24,12 @@ class Stores(private val context: Context) {
     private val base = stringPreferencesKey("baseUrl")
     private val model = stringPreferencesKey("model")
     private val secret = stringPreferencesKey("encryptedKey")
+    private val appearance = stringPreferencesKey("appearance")
+    val appearanceFlow = context.settings.data.map { it[appearance] ?: "system" }
+    suspend fun saveAppearance(value: String) {
+        require(value in setOf("system", "light", "dark"))
+        context.settings.edit { it[appearance] = value }
+    }
     private val sessions = SessionStore(File(context.filesDir, "sessions"),
         readFile = { file -> AtomicFile(file).openRead().use { it.readBytes() } },
         writeFile = { target, bytes ->

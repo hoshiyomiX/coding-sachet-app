@@ -9,6 +9,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.input.*
@@ -62,14 +63,12 @@ import kotlinx.coroutines.launch
                     if (message.role == "user") Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
                         SelectionContainer(Modifier.fillMaxWidth(.88f).background(Elevated, RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 12.dp)) { Label(shown, size = 15) }
                         val reason = if (state.busy) "Tunggu task selesai" else editUnavailableReason(state.session!!, index)
-                            ?: if (!state.nativeThreadMethods.containsAll(setOf("thread/revert", "thread/turns/list"))) "Muat kemampuan native untuk Edit" else null
                         Row {
                             CopyAction(shown)
-                            QuietControl("Edit", reason == null) {
+                            QuietControl("Edit", reason == null, modifier = Modifier.semantics { contentDescription = reason ?: "Edit prompt dan kirim ulang" }) {
                                 previousDraft = prompt; editing = index; prompt = shown
                             }
                         }
-                        reason?.let { Label(it, color = Muted, size = 11) }
                     } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         MarkdownMessage(shown)
                         if (message.partial && message.text.isEmpty()) Label("Sedang bekerja…", color = Muted, size = 13)
@@ -95,6 +94,7 @@ import kotlinx.coroutines.launch
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
+        if (state.error != null) Box(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) { ErrorNotice(state.error, engine::clearError) }
         if (state.session?.requiresHistoryRecovery == true) Card {
             Label("Riwayat native perlu diselaraskan", size = 15)
             Label(if (state.session?.pendingResend != null) "Resend mungkin sudah diterima. Periksa riwayat sebelum mengirim lagi; draft edit tetap tersimpan."
@@ -108,10 +108,13 @@ import kotlinx.coroutines.launch
                 engine.run { saveDraft(previousDraft) }
             }
         } }
-        Composer(engine, state, prompt, { prompt = it.take(32_000) }, {
+        Composer(engine, state, prompt, {
+            prompt = it.take(32_000)
+            if (editing == null) state.session?.let { session -> engine.updateDraft(session.id, prompt) }
+        }, {
             if (editing != null) confirmEdit = true else {
                 val text = prompt
-                engine.run { saveDraft(text); send(text) }
+                engine.run { flushDraft(); send(text) }
             }
         }, budget)
     }
@@ -193,21 +196,24 @@ private fun inlineText(text: String): AnnotatedString = buildAnnotatedString {
     var menu by remember { mutableStateOf<String?>(null) }
     val session = state.session
     val model = state.nativeModels.find { it.model == session?.selectedModel }
-    Column(Modifier.widthIn(max = 712.dp).fillMaxWidth().heightIn(max = budget.composer.dp).padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
+    LaunchedEffect(menu) { if (menu == "Model" && !state.busy && state.runtimeReady) engine.run { discoverNative() } }
+    Column(Modifier.widthIn(max = 712.dp).fillMaxWidth().heightIn(max = budget.composer.dp).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
         if (prompt.trimStart().startsWith("/")) Label("Slash command belum tersedia. Compact ada di menu percakapan.", color = Muted, size = 11)
         if (prompt.contains("@")) Label("@file belum tersedia; isi file tidak disisipkan otomatis.", color = Muted, size = 11)
         sendUnavailableReason(session, false)?.let { Label(it, color = Muted, size = 11) }
         Column(Modifier.weight(1f, fill = false).fillMaxWidth().background(Elevated, RoundedCornerShape(24.dp)).border(1.dp, Border, RoundedCornerShape(24.dp)).padding(start = 14.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
-            BasicTextField(prompt, onText, enabled = !state.busy, modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = budget.input.dp).padding(end = 6.dp),
+            BasicTextField(prompt, onText, enabled = !state.busy, modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp, max = (budget.input - 48).coerceAtLeast(24f).dp).padding(end = 6.dp).semantics { contentDescription = "Pesan" },
                 textStyle = TextStyle(color = Ink, fontSize = 16.sp, lineHeight = 24.sp), cursorBrush = SolidColor(Ink),
                 decorationBox = { inner -> Box { if (prompt.isEmpty()) Label("Kirim pesan ke Coding Sachet", color = Muted, size = 16); inner() } })
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                QuietControl(model?.label ?: session?.selectedModel ?: state.provider.model, !state.busy && session?.requiresHistoryRecovery != true, modifier = Modifier.weight(1f)) { menu = "Model" }
-                QuietControl(session?.effort ?: "Effort default", !state.busy && session?.requiresHistoryRecovery != true && model?.efforts?.isNotEmpty() == true) { menu = "Effort" }
-                QuietControl(if (session?.mode == "plan") "Plan" else "Build", !state.busy && session?.requiresHistoryRecovery != true && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) { menu = "Mode" }
+                QuietControl(model?.label ?: session?.selectedModel ?: state.provider.model.ifBlank { "Pilih model" }, !state.busy && session?.requiresHistoryRecovery != true, modifier = Modifier.weight(1f)) { menu = "Model" }
                 IconControl(if (state.busy) "stop" else "send", if (state.busy) "Hentikan task" else "Kirim pesan", state.busy || (prompt.isNotBlank() && state.runtimeReady && sendUnavailableReason(session, false) == null && !prompt.trimStart().startsWith("/")), primary = true) {
                     if (state.busy) engine.run { stop() } else send()
                 }
+            }
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                QuietControl(session?.effort ?: "Effort default", !state.busy && session?.requiresHistoryRecovery != true && model?.efforts?.isNotEmpty() == true) { menu = "Effort" }
+                QuietControl(if (session?.mode == "plan") "Plan" else "Build", !state.busy && session?.requiresHistoryRecovery != true && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) { menu = "Mode" }
             }
         }
     }
@@ -216,12 +222,12 @@ private fun inlineText(text: String): AnnotatedString = buildAnnotatedString {
             Row(verticalAlignment = Alignment.CenterVertically) { Label(title, Modifier.weight(1f), size = 18); IconControl("close", "Tutup menu") { menu = null } }
             when (title) {
                 "Model" -> {
-                    QuietControl("Muat kemampuan native", !state.busy) { engine.run { discoverNative() } }
-                    Label(state.nativeInfo, color = Muted, size = 12)
+                    if (state.busy) Label("Memuat model…", color = Muted, size = 13)
+                    ErrorNotice(state.error, engine::clearError)
                     state.nativeModels.forEach { candidate -> QuietControl(candidate.label, !state.busy, selected = candidate.model == model?.model) {
                         engine.run { selectNative(candidate.model, candidate.defaultEffort?.takeIf { it in candidate.efforts }, session?.mode) }; menu = null
                     } }
-                    QuietControl("Chat baru · konfigurasi provider", !state.busy) { engine.run { selectNative(null, null, null) }; menu = null }
+                    if (!state.busy && state.nativeModels.isEmpty() && state.error == null) Label("Daftar model kosong.", color = Muted)
                 }
                 "Effort" -> model?.efforts?.forEach { effort -> QuietControl(effort, selected = effort == session?.effort) { engine.run { selectNative(model.model, effort, session?.mode) }; menu = null } }
                 "Mode" -> listOf("plan" to "Plan", "default" to "Build").forEach { (mode, name) -> QuietControl(name, selected = session?.mode == mode) { engine.run { selectNative(model!!.model, session?.effort, mode) }; menu = null } }

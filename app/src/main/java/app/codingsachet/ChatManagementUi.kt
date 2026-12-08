@@ -27,39 +27,36 @@ import java.util.Date
         reason(if (session.archived) "thread/unarchive" else "thread/archive")) {
         engine.run { archiveSession(session.id, !session.archived); close() }
     }
-    NativeAction("Hapus chat…", if (session.threadId != null) reason("thread/delete")
-        else if (state.busy || session.requiresHistoryRecovery) "Selesaikan operasi chat terlebih dahulu" else null, delete)
-    QuietControl("Muat kemampuan native", !state.busy && state.runtimeReady) { engine.run { discoverNative() } }
+    if (session.id == state.session?.id) NativeAction("Ringkas konteks", reason("thread/compact/start")) {
+        engine.run { compactNative(); close() }
+    }
+    Divider()
+    val deleteReason = if (session.threadId != null) reason("thread/delete")
+        else if (state.busy || session.requiresHistoryRecovery) "Selesaikan operasi chat terlebih dahulu" else null
+    Action("Hapus chat…", deleteReason == null, destructive = true, onClick = delete)
+    deleteReason?.let { Label(it, color = Muted, size = 12) }
 }
 
-@Composable internal fun ChatHistoryBrowser(engine: Engine, state: AppState,
+@Composable internal fun ChatHistoryBrowser(engine: Engine, state: AppState, archived: Boolean,
     open: (ChatSession) -> Unit, menu: (ChatSession) -> Unit) {
-    var archived by remember { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
     var term by remember { mutableStateOf("") }
     QuietControl("Cari percakapan", selected = searching) { searching = !searching }
-    Row {
-        QuietControl("Riwayat", selected = !archived) { archived = false }
-        QuietControl("Arsip", selected = archived) { archived = true }
-    }
     if (searching) {
         Field("Cari judul native", term, { term = it.take(200) }, enabled = !state.busy)
         Label("Mencari chat yang tersimpan di APK ini melalui Codex.", color = Muted, size = 11)
-        if ("thread/list" !in state.nativeThreadMethods) {
-            Label("Hubungkan runtime untuk pencarian native.", color = Muted, size = 11)
-            QuietControl("Muat kemampuan native", !state.busy && state.runtimeReady && state.session != null) { engine.run { discoverNative() } }
-        }
-        QuietControl("Cari", !state.busy && term.isNotBlank() && "thread/list" in state.nativeThreadMethods) {
+        QuietControl("Cari", !state.busy && term.isNotBlank() && state.runtimeReady && state.session != null) {
             engine.run { searchThreads(term, archived) }
         }
+        ErrorNotice(state.error, engine::clearError)
         if (state.searchArchived == archived && state.searchTerm.isNotBlank()) {
             Label("Hasil untuk “${state.searchTerm}”", color = Muted, size = 12)
-            state.searchResults.forEach { HistoryRow(engine, state, it, open, menu) }
+            state.searchResults.filter { it.project != "connection-check" }.forEach { HistoryRow(engine, state, it, open, menu) }
             if (state.searchResults.isEmpty()) Label("Tidak ada chat tersimpan yang cocok.", color = Muted, size = 12)
             if (state.searchCursor != null) QuietControl("Muat hasil berikutnya", !state.busy) { engine.run { searchThreads(state.searchTerm, archived, more = true) } }
         }
     } else {
-        val history = orderedHistory(state.history, archived)
+        val history = orderedHistory(state.history.filter { it.project != "connection-check" }, archived)
         if (!archived && history.any { it.pinned }) {
             Label("Disematkan", color = Muted, size = 12)
             history.filter { it.pinned }.forEach { HistoryRow(engine, state, it, open, menu) }

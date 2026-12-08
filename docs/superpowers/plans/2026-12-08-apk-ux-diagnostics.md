@@ -53,18 +53,18 @@
 **Files:** MainActivity.kt, new AppNavigation.kt, SettingsScreen.kt, ProviderScreen.kt, DiagnosticsScreen.kt; ChatManagementUi.kt, ChatVisuals.kt, ChatScreen.kt, Stores.kt; focused policy tests.
 **Interfaces:** Consume task 1/2 engine and diagnostics APIs; persist theme and drafts; implement overlay-first Back and fixed drawer footer.
 
-- [ ] Write failing behavior regressions for Back precedence, stale draft/session protection and passive provider catalogue state where logic is nontrivial.
-- [ ] Run targeted regressions; expect FAIL before policy implementation.
-- [ ] Implement approved drawer, project picker, five settings pages, passive auto-loaded catalogue, isolated Test, grouped lifecycle menu and contextual errors. Remove manual native discovery and topbar information line; wrap composer controls and improve contrast/semantics.
-- [ ] Run full core suite and debug Kotlin compilation; expect zero failures and successful compile.
-- [ ] Commit UI changes and record evidence.
+- [x] Write failing behavior regressions for Back precedence, stale draft/session protection and passive provider catalogue state where logic is nontrivial.
+- [x] Run targeted regressions; expect FAIL before policy implementation.
+- [x] Implement approved drawer, project picker, five settings pages, passive auto-loaded catalogue, isolated Test, grouped lifecycle menu and contextual errors. Remove manual native discovery and topbar information line; wrap composer controls and improve contrast/semantics.
+- [x] Run full core suite and debug Kotlin compilation; expect zero failures and successful compile.
+- [x] Commit UI changes and record evidence.
 
 ### Task 4: Acceptance and whole-branch review
 
 **Files:** tools native probe where needed, docs/VALIDATION.md and this checklist.
 **Interfaces:** Consume final branch and evidence; produce concrete review package and honest device acceptance checklist.
 
-- [ ] Run core tests, 14 existing Python tooling tests, debug compilation and minified release assembly.
-- [ ] Probe actual Codex with model-optional config and same-thread revert/recovery; verify no new native regression.
+- [x] Run core tests, 14 existing Python tooling tests, debug compilation and minified release assembly.
+- [x] Probe actual Codex with model-optional config and same-thread revert/recovery; verify no new native regression.
 - [ ] Obtain one independent whole-branch review, including Review Focus above; address Critical/Important findings RED→GREEN and rerun the affected suite.
 - [ ] Record counts, native/build evidence and physical-device limitations; commit final fixes. Keep branch/worktree for the user; no automatic merge/push.

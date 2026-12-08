@@ -1,5 +1,25 @@
 # Validation record
 
+## Navigasi APK, Provider dan Logcat — 8 Desember 2026
+
+- **117 tes core, 4 tes ProviderApi dan 14 tes tooling Python lulus**, tanpa failure/error/skip. `:core:test :app:testDebugUnitTest :app:compileDebugKotlin :app:assembleRelease --offline` berhasil dalam 4 menit 35 detik (80 task, 54 dieksekusi), termasuk R8/resource shrinking. APK fixture unsigned berukuran 2.851.226 byte, tanpa assets runtime distribusi; hasil ini membuktikan build, bukan acceptance perangkat.
+- Regresi core mencakup idle Ready, status error native dengan debug teredaksi, konfigurasi tanpa model, permintaan native tanpa cache kemampuan, isolasi uji Provider, draft per sesi, pilihan proyek, urutan Back, hasil katalog yang terlambat, dan batas rekaman Logcat.
+- `tools/chat_management_probe.py --model-optional` lulus terhadap Codex 0.174.0 aarch64 nyata di PRoot. Config dan `thread/start` tidak menetapkan model; runtime memilih default `gpt-6.2-sol`. `model/list` dan `collaborationMode/list` dimuat otomatis. Revert/resend pada thread yang sama, penghapusan konteks prompt lama, pemulihan setelah restart, lifecycle dan pelestarian workspace tetap lulus, dengan tiga request fixture Responses lokal.
+- Logcat dimulai dari Application sebelum engine, membaca buffer main/crash untuk UID/PID dan awal sesi sendiri. Kebijakan penerimaan menyimpan metadata event yang diizinkan, tipe exception dan frame stack; body percakapan, key, header otorisasi, output tool dan pesan pihak ketiga tidak disimpan. Header awal dan bagian terbaru dibatasi 2 MiB per sesi, tiga sesi, dengan penanda truncation/repetition. Recording baru dinyatakan setelah event awal diterima; izin/timeout/EOF/storage failure menampilkan kegagalan.
+- Perubahan ini memakai dependency runtime yang sudah ada; dependency tes Kotlin/JUnit ditambahkan untuk menguji ProviderApi dengan OkHttp produksi dan batas HTTP terkontrol. Tidak ada kredensial pengguna atau endpoint produksi yang dipakai.
+
+Acceptance perangkat yang masih diperlukan untuk perubahan ini:
+
+1. Buka APK dingin, pastikan sesi Logcat berisi header dan `app_start` sebelum aktivitas engine. Rotate, pindah halaman, background dan buka kembali: sesi proses tetap sama. Kill lalu buka kembali: sesi baru muncul dan maksimum tiga file dipertahankan.
+2. Reproduksi bug dengan URL/key uji dan marker prompt/output rahasia. Simpan/bagikan `.log` dari Diagnostik: metadata metode/kode/durasi dan stack relevan tersedia, marker/key/body aplikasi lain tidak ada. Uji penolakan izin/pembaca berhenti/storage penuh; UI tidak boleh mengklaim sedang merekam.
+3. Uji drawer dengan riwayat panjang: Arsip/Pengaturan tetap terjangkau, proyek `connection-check` tidak ditampilkan dan file lamanya tetap ada. Memilih proyek berulang tidak membuat chat baru. Back menutup dialog/drawer, lalu subhalaman Settings atau Berkas/Perubahan, sebelum keluar dari chat.
+4. Uji 360/390/412 dp, tablet, font besar, TalkBack dan IME. Header panjang terpotong dengan wajar, composer dan tombol Kirim/Stop dapat dijangkau, kontrol minimal 48 dp, pilihan bertanda terpilih dan tema bertahan setelah restart.
+5. Ketik draft lalu buka Pengaturan/Berkas/chat lain, rotate dan tutup/buka proses; draft tersimpan pada chat yang tepat. Regresi revert/resend dan pemulihan riwayat tetap wajib lulus.
+6. Provider hanya menampilkan Base URL, key, Uji/Simpan dan daftar model pasif lengkap tanpa pencarian/pilihan. Katalog otomatis mengikuti kredensial terbaru. Uji nilai yang belum disimpan tidak mengubah provider tersimpan, thread, transcript, runtime atau workspace. Tanpa model chat yang diketahui, Responses dilaporkan belum diuji.
+7. Idle/Stop/disconnect normal menampilkan Ready; aktivitas nyata menampilkan Menghubungkan/Memproses/Streaming dan kegagalan tampil merah di konteks tindakan. Native tidak didukung harus dicoba dan mengembalikan debug metode/kode, tanpa tombol pemuatan kemampuan atau emulasi.
+
+Build/JVM/probe Termux tidak membuktikan izin Logcat UID APK, render layout, IME/Back/TalkBack, process death Android atau kompatibilitas provider produksi. Tidak ada instalasi, signing distribusi, merge atau push untuk tugas ini. Batas kernel sandbox PRoot di bawah tetap berlaku.
+
 ## Pengelolaan chat — 8 Desember 2026
 
 - **103 tes core lulus**, tanpa failure/error/skip, sesudah perbaikan review. Regresi mencakup migrasi metadata, pin/arsip/pengurutan, batas clipboard UTF-8, identitas turn native, lifecycle, pagination pencarian, serta revert/resend dan pemulihannya ketika RPC atau penyimpanan gagal.
@@ -112,14 +132,14 @@ Ini membuktikan kendala akses kernel/proc pada lingkungan ini; penyebab pencaria
 ## Acceptance APK yang masih diperlukan
 
 1. Pasang APK ARM64 pada perangkat bersih, jalankan instalasi runtime, ulangi dengan storage rendah/instalasi terputus.
-2. Simpan URL/key/model, tutup proses, buka kembali; key dapat dipakai namun tidak muncul di log/backup/config TOML.
-3. Test Responses sukses/gagal/offline; verifikasi dot tidak hijau hanya karena handshake/katalog sukses.
+2. Simpan URL/key, pilih model per chat, tutup proses, buka kembali; key dapat dipakai namun tidak muncul di log/backup/config TOML.
+3. Test Responses sukses/gagal/offline; Ready saat idle berarti aplikasi siap menerima tindakan, sedangkan keberhasilan katalog dan Responses dilaporkan terpisah di Provider.
 4. Task menambah, mengubah dan menghapus file; cek preview, approval, Stop dan snapshot. Ubah file setelah task: restore wajib menolak konflik.
 5. Background/rotate/kill aplikasi selama streaming; riwayat parsial bertahan, tidak ada retry otomatis atau dua task paralel.
 6. Uji sandbox dengan command sederhana sebelum proyek nyata. Jika kernel menolak, tampilkan kegagalan; jangan menambahkan fallback tanpa sandbox secara diam-diam.
 7. Uji Stop saat pemasangan/launch/import/snapshot/turn-start, lalu ganti chat; tidak ada proses atau turn lama yang melanjutkan task baru. Ulangi task setelah bridge lama idle dan periksa wake lock aktif/idle pada perangkat.
 8. Isi batas riwayat/snapshot, hapus chat melalui konfirmasi, lalu bersihkan snapshot tak terpakai. Chat lain, snapshot yang masih dirujuk, `.git`, symlink target, dan file proyek harus tetap utuh. Sesi rusak harus membatalkan cleanup, bukan menghilangkan referensinya.
-9. Ubah judul chat, sematkan, arsipkan, tutup dan buka ulang APK. Sematan dan arsip bertahan; perubahan judul/sematan tidak mempromosikan waktu aktivitas. Pulihkan arsip, cari judul melalui runtime, lalu buka hasil pada proyek yang benar. Aksi native tanpa dukungan runtime harus nonaktif dengan alasan.
+9. Ubah judul chat, sematkan, arsipkan, tutup dan buka ulang APK. Sematan dan arsip bertahan; perubahan judul/sematan tidak mempromosikan waktu aktivitas. Pulihkan arsip, cari judul melalui runtime, lalu buka hasil pada proyek yang benar. Aksi native tanpa dukungan runtime mengembalikan error merah dengan debug metode/kode; idle, identitas turn, konfirmasi dan pemulihan tetap menjadi prasyarat.
 10. Salin prompt, jawaban, blok kode, dan detail tool yang dibuka. Clipboard harus sesuai teks yang ditampilkan, tanpa key provider atau output tersembunyi. Teks kosong atau di atas 128 KiB UTF-8 tidak boleh disalin; uji teks Unicode dekat batas tersebut.
 11. Edit prompt pada chat dengan beberapa turn selesai. Batal edit/konfirmasi tidak mengubah riwayat. Setelah konfirmasi revert, turn terpilih dan semua sesudahnya hilang, prompt revisi menjadi turn baru pada thread yang sama, dan file workspace tetap pada kondisi saat ini. Pesan lama tanpa ID native tidak dapat diedit.
 12. Putuskan koneksi atau matikan proses saat revert dan saat resend sudah diterima tetapi respons `turn/start` belum diterima. Setelah restart pengiriman harus diblokir sampai pemulihan native. Prefix dan draft edit dipertahankan; turn resend hanya dipulihkan setelah ID, prompt, dan status terminal terverifikasi. Pemulihan tidak mengulang revert atau mengirim prompt otomatis. Ulangi dengan kegagalan penyimpanan lokal, termasuk penulisan completion.

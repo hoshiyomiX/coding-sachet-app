@@ -101,6 +101,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rootfs', type=pathlib.Path, required=True)
     parser.add_argument('--work', type=pathlib.Path, default=pathlib.Path('.runtime/chat-management-probe'))
+    parser.add_argument('--model-optional', action='store_true', help='Omit model in config and thread/start; use the native default')
     options = parser.parse_args()
     rootfs = options.rootfs.resolve()
     assert (rootfs / 'usr/local/bin/codex').is_file(), 'Codex rootfs missing'
@@ -122,8 +123,8 @@ def main():
 
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), CaptureFixture)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    (home / 'config.toml').write_text(f'''model = "gpt-5.1-codex"
-model_provider = "fixture"
+    model_config = '' if options.model_optional else 'model = "gpt-5.1-codex"\n'
+    (home / 'config.toml').write_text(model_config + f'''model_provider = "fixture"
 [model_providers.fixture]
 name = "Local fixture"
 base_url = "http://127.0.0.1:{server.server_port}"
@@ -147,8 +148,17 @@ requires_openai_auth = false
         with (work / 'stderr.log').open('w') as stderr:
             rpc = Rpc(args, env, stderr)
             record['runtime'] = rpc.initialize()['userAgent']
-            thread = rpc.call('thread/start', {'cwd': '/workspace', 'model': 'gpt-5.1-codex',
-                                              'sandbox': 'read-only', 'approvalPolicy': 'never'})['thread']['id']
+            model_metadata = rpc.call('model/list', {'limit': 100})
+            assert isinstance(model_metadata.get('data'), list)
+            mode_metadata = rpc.call('collaborationMode/list', {})
+            assert isinstance(mode_metadata.get('data'), list)
+            start_params = {'cwd': '/workspace', 'sandbox': 'read-only', 'approvalPolicy': 'never'}
+            if not options.model_optional:
+                start_params['model'] = 'gpt-5.1-codex'
+            started = rpc.call('thread/start', start_params)
+            thread = started['thread']['id']
+            record['model_optional'] = options.model_optional
+            record['native_default_model'] = started.get('model')
             first = rpc.turn(thread, 'SACHET_FIRST_PROMPT')
             second = rpc.turn(thread, 'SACHET_REMOVED_PROMPT')
             assert rpc.turns(thread) == [first, second]
