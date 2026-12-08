@@ -95,9 +95,10 @@ import kotlinx.coroutines.launch
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
-        if (state.session?.pendingRevert != null) Card {
+        if (state.session?.requiresHistoryRecovery == true) Card {
             Label("Riwayat native perlu diselaraskan", size = 15)
-            Label("Revert mungkin sudah selesai. Pulihkan riwayat sebelum mengirim; draft edit tetap tersimpan.", color = Muted, size = 12)
+            Label(if (state.session?.pendingResend != null) "Resend mungkin sudah diterima. Periksa riwayat sebelum mengirim lagi; draft edit tetap tersimpan."
+                else "Revert mungkin sudah selesai. Pulihkan riwayat sebelum mengirim; draft edit tetap tersimpan.", color = Muted, size = 12)
             QuietControl("Pulihkan riwayat native", !state.busy && state.runtimeReady) { engine.run { recoverRevert() }; editing = null }
         }
         editing?.let { index -> Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -201,9 +202,9 @@ private fun inlineText(text: String): AnnotatedString = buildAnnotatedString {
                 textStyle = TextStyle(color = Ink, fontSize = 16.sp, lineHeight = 24.sp), cursorBrush = SolidColor(Ink),
                 decorationBox = { inner -> Box { if (prompt.isEmpty()) Label("Kirim pesan ke Coding Sachet", color = Muted, size = 16); inner() } })
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                QuietControl(model?.label ?: session?.selectedModel ?: state.provider.model, !state.busy, modifier = Modifier.weight(1f)) { menu = "Model" }
-                QuietControl(session?.effort ?: "Effort default", !state.busy && model?.efforts?.isNotEmpty() == true) { menu = "Effort" }
-                QuietControl(if (session?.mode == "plan") "Plan" else "Build", !state.busy && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) { menu = "Mode" }
+                QuietControl(model?.label ?: session?.selectedModel ?: state.provider.model, !state.busy && session?.requiresHistoryRecovery != true, modifier = Modifier.weight(1f)) { menu = "Model" }
+                QuietControl(session?.effort ?: "Effort default", !state.busy && session?.requiresHistoryRecovery != true && model?.efforts?.isNotEmpty() == true) { menu = "Effort" }
+                QuietControl(if (session?.mode == "plan") "Plan" else "Build", !state.busy && session?.requiresHistoryRecovery != true && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) { menu = "Mode" }
                 IconControl(if (state.busy) "stop" else "send", if (state.busy) "Hentikan task" else "Kirim pesan", state.busy || (prompt.isNotBlank() && state.runtimeReady && sendUnavailableReason(session, false) == null && !prompt.trimStart().startsWith("/")), primary = true) {
                     if (state.busy) engine.run { stop() } else send()
                 }

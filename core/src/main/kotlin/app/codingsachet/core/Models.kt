@@ -34,6 +34,9 @@ enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
 /** Persisted before the native operation, so an interrupted RPC never permits a blind resend. */
 @Serializable data class PendingRevert(val threadId: String, val beforeTurnId: String, val messageIndex: Int,
     val originalTurnIds: List<String> = emptyList())
+/** Survives an uncertain resend, including process death before turn/start returns its ID. */
+@Serializable data class PendingResend(val threadId: String, val prefixTurnIds: List<String>, val messageIndex: Int,
+    val prompt: String, val acceptedTurnId: String? = null)
 @Serializable data class ChatSession(
     val id: String, val project: String, val threadId: String? = null,
     val messages: List<Message> = emptyList(), val interrupted: Boolean = false,
@@ -42,6 +45,7 @@ enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
     val selectedModel: String? = null, val effort: String? = null, val mode: String? = null,
     val title: String? = null, val pinned: Boolean = false, val archived: Boolean = false,
     val lastActivityAt: Long = 0, val draft: String = "", val pendingRevert: PendingRevert? = null,
+    val pendingResend: PendingResend? = null,
 )
 data class Activity(val kind: String, val detail: String)
 data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String)
