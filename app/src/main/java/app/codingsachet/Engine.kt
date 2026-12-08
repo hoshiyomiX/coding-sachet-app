@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import app.codingsachet.core.*
 import app.codingsachet.data.*
 import app.codingsachet.runtime.*
+import app.codingsachet.diagnostics.AppDiagnostics
 import java.io.File
 
 private class AndroidEngineHost(private val context: Context) : EngineHost {
@@ -19,6 +20,7 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override suspend fun provider() = stores.provider()
     override suspend fun saveProvider(provider: Provider, key: String) = stores.saveProvider(provider, key)
     override suspend fun models(provider: Provider, key: String) = ProviderApi().models(provider, key)
+    override suspend fun checkProvider(provider: Provider, key: String, model: String?) = ProviderApi().check(provider, key, model)
     override suspend fun save(session: ChatSession) = stores.save(session)
     override suspend fun history() = stores.history()
     override suspend fun deleteSession(id: String) = stores.deleteSession(id)
@@ -27,6 +29,8 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override fun launch(project: File, provider: Provider, key: String, command: List<String>) = runtime.launch(project, provider, key, command)
     override fun foreground(active: Boolean) { context.startForegroundService(Intent(context, RuntimeService::class.java).setAction(if (active) "ACTIVE" else "IDLE")) }
     override fun stopService() { context.stopService(Intent(context, RuntimeService::class.java)) }
+    override fun diagnostic(event: String, method: String?, code: Int?, durationMs: Long?) = AppDiagnostics.event(event, method = method, code = code, durationMs = durationMs)
+    override fun diagnosticError(error: Throwable) = AppDiagnostics.error(error)
 }
 
 class Engine private constructor(context: Context) : EngineController(AndroidEngineHost(context),

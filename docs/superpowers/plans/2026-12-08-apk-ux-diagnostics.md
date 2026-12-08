@@ -42,11 +42,11 @@
 **Files:** new core DiagnosticLog.kt and tests; new app diagnostics AppDiagnostics.kt; Application/Manifest/build revision metadata; engine/RPC event hooks.
 **Interfaces:** Consume safe structured event sink; produce `DiagnosticLog` bounded redacted records and Android `AppDiagnostics` session state/list/read/export.
 
-- [ ] Write failing tests for own-UID/PID filtering, timestamp boundary, payload suppression, redaction, stack preservation, repeated-event summary, startup/tail retention and three-file rotation.
-- [ ] Run targeted diagnostics tests; expect FAIL until policy exists.
-- [ ] Implement recorder with startup handshake, main/crash Logcat process, real exit/error state and explicit file export; emit only metadata events from application/engine.
-- [ ] Run full core suite and debug Kotlin compilation; expect all tests and compilation pass.
-- [ ] Commit diagnostics changes and record evidence.
+- [x] Write failing tests for own-UID/PID filtering, timestamp boundary, payload suppression, redaction, stack preservation, repeated-event summary, startup/tail retention and three-file rotation.
+- [x] Run targeted diagnostics tests; expect FAIL until policy exists.
+- [x] Implement recorder with startup handshake, main/crash Logcat process, real exit/error state and explicit file export; emit only metadata events from application/engine.
+- [x] Run full core suite and debug Kotlin compilation; expect all tests and compilation pass.
+- [x] Commit diagnostics changes and record evidence.
 
 ### Task 3: Navigation and Settings
 
