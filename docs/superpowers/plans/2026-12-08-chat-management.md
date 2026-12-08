@@ -35,11 +35,11 @@
 
 **Interfaces:** Produces ChatSession title/pinned/archived/lastActivityAt/draft/pendingRevert metadata; Message nativeTurnId/nativeThreadId/turnCompleted; chatTitle, orderedHistory, editUnavailableReason and clipboardText policies. Consumed by tasks 2–3.
 
-- [ ] Write tests for legacy JSON, stable pin/activity ordering, archive groups, verified edit eligibility and bounded UTF-8 copy without splitting Unicode.
-- [ ] Run `./gradlew :core:test --offline --console=plain`; expected FAIL for absent interfaces.
-- [ ] Implement metadata defaults and history/copy policies; preserve old storage limits.
-- [ ] Run the same command; expected PASS.
-- [ ] Commit `feat: persist chat metadata and verified turn identities`.
+- [x] Write tests for legacy JSON, stable pin/activity ordering, archive groups, verified edit eligibility and bounded UTF-8 copy without splitting Unicode.
+- [x] Run `./gradlew :core:test --offline --console=plain`; expected FAIL for absent interfaces.
+- [x] Implement metadata defaults and history/copy policies; preserve old storage limits.
+- [x] Run the same command; expected PASS.
+- [x] Commit `feat: persist chat metadata and verified turn identities`.
 
 ### Task 2: Native lifecycle and revert transaction
 
@@ -47,12 +47,12 @@
 
 **Interfaces:** Consumes task 1 metadata. Produces native method support state; renameSession(id,title), pinSession(id,pinned), archiveSession(id,archived), searchThreads(term,archived,more), editAndResend(messageIndex,text,confirmed), recoverRevert(), saveDraft(text). Existing deleteSession gains native-first semantics. UI consumes these suspend methods.
 
-- [ ] Write real-engine tests against ScriptedProcess for missing capability, native failure, lifecycle cache updates, confirmed native-first delete, search pagination and turn identity persistence including completion-before-response.
-- [ ] Write revert tests for same-thread prefix, invalid/legacy/busy rejection, failed revert, failed local commit, failed resend, restart and ambiguous RPC outcome; assert workspace unchanged and no duplicate turn/start.
-- [ ] Run `./gradlew :core:test --offline --console=plain`; expected FAIL for missing APIs.
-- [ ] Implement nonmutating native capability checks, serialized lifecycle mutations, verified turn association and durable revert recovery.
-- [ ] Run the same command; expected PASS.
-- [ ] Commit `feat: add native thread lifecycle and recoverable revert resend`.
+- [x] Write real-engine tests against ScriptedProcess for missing capability, native failure, lifecycle cache updates, confirmed native-first delete, search pagination and turn identity persistence including completion-before-response.
+- [x] Write revert tests for same-thread prefix, invalid/legacy/busy rejection, failed revert, failed local commit, failed resend, restart and ambiguous RPC outcome; assert workspace unchanged and no duplicate turn/start.
+- [x] Run `./gradlew :core:test --offline --console=plain`; expected FAIL for missing APIs.
+- [x] Implement nonmutating native capability checks, serialized lifecycle mutations, verified turn association and durable revert recovery.
+- [x] Run the same command; expected PASS.
+- [x] Commit `feat: add native thread lifecycle and recoverable revert resend`.
 
 ### Task 3: Sidebar and message controls
 
@@ -60,11 +60,11 @@
 
 **Interfaces:** Consumes tasks 1–2; no native protocol logic in Compose.
 
-- [ ] Add policy regressions for archive sending/recovery blocking and displayed text conversion.
-- [ ] Run `./gradlew :core:test --offline --console=plain`; expected FAIL for newly specified behavior.
-- [ ] Wire sidebar groups/search/actions and active-chat menu; title/project/time rows; composer edit/cancel/confirmation/draft/recovery; visible copy with feedback and bound; compact menu and busy Stop.
-- [ ] Run `./gradlew :core:test :app:compileDebugKotlin --offline --console=plain -Pandroid.aapt2FromMavenOverride=$PWD/.runtime/audit-build-tools/aapt2`; expected PASS.
-- [ ] Commit `feat: expose chat history actions and edit resend controls`.
+- [x] Add policy regressions for archive sending/recovery blocking and displayed text conversion.
+- [x] Run `./gradlew :core:test --offline --console=plain`; expected FAIL for newly specified behavior.
+- [x] Wire sidebar groups/search/actions and active-chat menu; title/project/time rows; composer edit/cancel/confirmation/draft/recovery; visible copy with feedback and bound; compact menu and busy Stop.
+- [x] Run `./gradlew :core:test :app:compileDebugKotlin --offline --console=plain -Pandroid.aapt2FromMavenOverride=$PWD/.runtime/audit-build-tools/aapt2`; expected PASS.
+- [x] Commit `feat: expose chat history actions and edit resend controls`.
 
 ### Task 4: Runtime evidence and final review
 
@@ -72,8 +72,8 @@
 
 **Interfaces:** Consumes production RPC contracts and existing isolated PRoot fixture.
 
-- [ ] Exercise actual native rename/search/archive/unarchive/delete/revert and same-thread resend with local Responses fixture; no user credentials. Document unavailable native operations precisely.
-- [ ] Run `python3 -m unittest discover -s tools -p 'test_*.py'` with local SDK/AAPT2; expected PASS.
-- [ ] Run `./gradlew :core:test :app:assembleRelease --offline --console=plain -Pandroid.aapt2FromMavenOverride=$PWD/.runtime/audit-build-tools/aapt2`; expected PASS.
+- [x] Exercise actual native rename/search/archive/unarchive/delete/revert and same-thread resend with local Responses fixture; no user credentials. Document unavailable native operations precisely.
+- [x] Run `python3 -m unittest discover -s tools -p 'test_*.py'` with local SDK/AAPT2; expected PASS.
+- [x] Run `./gradlew :core:test :app:assembleRelease --offline --console=plain -Pandroid.aapt2FromMavenOverride=$PWD/.runtime/audit-build-tools/aapt2`; expected PASS.
 - [ ] Review whole change with a fresh reviewer, resolve important findings with failing regressions then green suite, document actual evidence and remaining device limitations.
-- [ ] Commit `test: verify native chat management and document validation`.
+- [x] Commit `test: verify native chat management and document validation`.
