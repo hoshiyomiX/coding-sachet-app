@@ -15,6 +15,7 @@ private class ThreadServer {
     var onRevert: (() -> Unit)? = null
     var next = 0
     var searchPages = false
+    private val loaded = mutableSetOf<ScriptedProcess>()
     fun reply(process: ScriptedProcess, request: JsonObject): JsonObject? {
         val method = request["method"]!!.jsonPrimitive.content
         val params = request["params"] as? JsonObject ?: return null
@@ -24,6 +25,7 @@ private class ThreadServer {
             return error(if (supported) "Invalid request: missing field `threadId`" else "unknown variant `$method`")
         if (method == failure) return error("fixture rejected $method")
         return when (method) {
+            "thread/start", "thread/resume" -> { loaded += process; null }
             "turn/start" -> {
                 val id = "turn-${++next}"; turns += id
                 if (earlyCompletion) process.emit("""{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"$id","status":"completed"}}}""")
@@ -31,6 +33,7 @@ private class ThreadServer {
             }
             "thread/turns/list" -> result(buildJsonObject { putJsonArray("data") { turns.forEach { addJsonObject { put("id", it); put("status", "completed") } } }; put("nextCursor", JsonNull) }.toString())
             "thread/revert" -> {
+                if (process !in loaded) return error("thread not found: thread-1")
                 val at = turns.indexOf(params["beforeTurnId"]!!.jsonPrimitive.content)
                 if (at < 0) error("turn not found") else {
                     turns.subList(at, turns.size).clear(); onRevert?.invoke()
@@ -122,6 +125,15 @@ class ChatManagementTest {
         assertEquals("current workspace", file.readText())
         assertTrue(host.processes.flatMap { it.requests }.none { it["method"]?.jsonPrimitive?.content == "thread/fork" })
     }
+    @Test fun revertResumesUnloadedThreadBeforeRemovingHistory() = fixture { engine, host, server, _ ->
+        complete(engine, host, server, "first"); engine.disconnect()
+        engine.editAndResend(0, "replacement", true)
+        assertEquals(listOf("turn-2"), server.turns)
+        val methods = host.processes.last().requests.filter { it["params"]?.jsonObject?.get("threadId") != null }
+            .map { it["method"]!!.jsonPrimitive.content }
+        assertTrue(methods.indexOf("thread/resume") in 0 until methods.indexOf("thread/revert"))
+        assertEquals("thread-1", engine.state.value.session!!.threadId)
+    }
     @Test fun rejectedRevertKeepsTranscriptAndFailedResendKeepsEditedDraft() = fixture { engine, host, server, _ ->
         complete(engine, host, server, "first"); val old = engine.state.value.session!!
         assertFails { engine.editAndResend(0, "edit", false) }
@@ -131,6 +143,18 @@ class ChatManagementTest {
         val session = engine.state.value.session!!
         assertTrue(session.messages.isEmpty(), "a rejected resend must retain only the reverted prefix")
         assertEquals("edit", session.draft); assertNull(session.pendingRevert)
+    }
+    @Test fun acceptedResendKeepsDraftUntilNativeTurnSucceeds() = fixture { engine, host, server, _ ->
+        complete(engine, host, server, "first"); complete(engine, host, server, "second")
+        engine.editAndResend(2, "edited", true)
+        assertEquals("edited", host.saved.getValue(engine.state.value.session!!.id).draft)
+        host.processes.last().emit("""{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-3","status":"failed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        val failed = host.saved.getValue(engine.state.value.session!!.id)
+        assertEquals("edited", failed.draft)
+        assertEquals(listOf("first", "edited"), failed.messages.filter { it.role == "user" }.map { it.text })
+        complete(engine, host, server, "manual retry")
+        assertEquals("", engine.state.value.session!!.draft)
     }
     @Test fun failedLocalWriteAfterRevertBlocksSendAndRecoveryDoesNotRepeatRevert() = fixture { engine, host, server, _ ->
         complete(engine, host, server, "first"); val id = engine.state.value.session!!.id
@@ -177,5 +201,28 @@ class ChatManagementTest {
         assertEquals("uncertain", engine.state.value.session!!.draft)
         assertNull(engine.state.value.session!!.pendingRevert)
         assertEquals(1, server.turns.size)
+    }
+    @Test fun recoveryBlocksContextChangesAndArchivedChatsCannotSend() = fixture { engine, host, server, _ ->
+        complete(engine, host, server, "first")
+        val session = engine.state.value.session!!
+        engine.select(session.copy(archived = true)); assertFails { engine.send("blocked") }
+        engine.select(session.copy(pendingRevert = PendingRevert("thread-1", "turn-1", 0, listOf("turn-1"))))
+        assertFails { engine.compactNative() }
+        assertFails { engine.saveProvider(Provider(model = "changed"), "new-key") }
+        assertFails { engine.restore() }
+        assertEquals("thread-1", engine.state.value.session!!.threadId)
+    }
+    @Test fun savedDraftCannotOverwriteConcurrentSend() = fixture { engine, host, _, _ ->
+        host.saveEntered = CompletableDeferred(); host.saveRelease = CompletableDeferred()
+        val save = launch { engine.saveDraft("draft") }
+        host.saveEntered!!.await()
+        try {
+            assertTrue(engine.state.value.busy)
+            assertFails { engine.send("must wait") }
+        } finally { host.saveRelease!!.complete(Unit); save.join() }
+        assertEquals("draft", engine.state.value.session!!.draft)
+    }
+    @Test fun displayedContentExcludesKnownProviderKey() = fixture { engine, _, _, _ ->
+        assertEquals("copy [redacted] safely", engine.visibleText("copy test-key safely"))
     }
 }

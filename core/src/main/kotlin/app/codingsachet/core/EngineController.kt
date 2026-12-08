@@ -82,6 +82,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     fun networkLost() { mutable.update { it.copy(providerLink = LinkState.DISCONNECTED, info = "Jaringan offline. Tidak ada retry task otomatis.") } }
     fun clearError() { mutable.update { it.copy(error = null) } }
+    fun visibleText(text: String): String = if (apiKey.isEmpty()) text else text.replace(apiKey, "[redacted]")
     private fun safeError(e: Throwable): String = (e.message ?: "Operasi gagal").replace(apiKey.takeIf { it.isNotEmpty() } ?: "\u0000", "[redacted]").take(800)
     fun run(action: suspend EngineController.() -> Unit) { scope.launch {
         try { action() } catch (e: CancellationException) { throw e }
@@ -98,6 +99,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     suspend fun saveProvider(provider: Provider, key: String) = idleMutation {
+        check(state.value.session?.pendingRevert == null) { "Pulihkan operasi revert sebelum mengganti konfigurasi" }
         host.saveProvider(provider, key); apiKey = key
         // A thread's endpoint/model is immutable here; changing configuration starts a new thread.
         val current = state.value.session?.copy(threadId = null)
@@ -139,6 +141,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         mutable.update { it.copy(userInput = null) }
     }
     suspend fun compactNative() = idleMutation {
+        check(state.value.session?.pendingRevert == null) { "Pulihkan operasi revert sebelum compact" }
         ensureConnected()
         val thread = state.value.session?.threadId ?: error("Thread belum tersedia")
         rpc!!.request("thread/resume", buildJsonObject { put("threadId", thread); put("cwd", "/workspace") })
@@ -256,10 +259,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         val next = result["nextCursor"]?.jsonPrimitive?.contentOrNull?.takeIf { searchCursors.add(it) }
         mutable.update { it.copy(searchResults = ((if (continued) it.searchResults else emptyList()) + matches).distinctBy { s -> s.id }, searchCursor = next) }
     }
-    suspend fun saveDraft(text: String) {
+    suspend fun saveDraft(text: String) = idleMutation(disconnectFirst = false) {
         require(text.length <= 32_000)
-        check(!state.value.busy) { "Tunggu task selesai" }
-        val session = state.value.session ?: return
+        val session = state.value.session ?: return@idleMutation
         if (session.draft != text) storeSession(session.copy(draft = text))
     }
     suspend fun editAndResend(messageIndex: Int, text: String, confirmed: Boolean) {
@@ -271,6 +273,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             check(editUnavailableReason(session, messageIndex) == null) { editUnavailableReason(session, messageIndex).orEmpty() }
             val client = threadClient(session, "thread/revert")
             check("thread/turns/list" in state.value.nativeThreadMethods) { "Verifikasi riwayat native tidak tersedia" }
+            // Revert requires a loaded thread even though turns/list can read unloaded history.
+            client.request("thread/resume", buildJsonObject {
+                put("threadId", session.threadId); put("cwd", "/workspace")
+                put("sandbox", "workspace-write"); put("approvalPolicy", "on-request")
+            })
             val ids = NativeThreads.turnIds(client, session.threadId!!)
             val target = session.messages[messageIndex].nativeTurnId!!
             check(target in ids) { "Turn terpilih tidak ditemukan di native" }
@@ -499,7 +506,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             mutable.update { it.copy(session = it.session?.copy(threadId = thread)) }
             turnId = result.jsonObject["turn"]!!.jsonObject["id"]!!.jsonPrimitive.content
             associateTurn(thread, turnId!!, completedTurnId == turnId)
-            mutable.update { it.copy(session = it.session?.copy(draft = "")) }; persist()
+            mutable.update { it.copy(session = it.session?.copy(draft = if (resendPrefix != null && completedTurnId != turnId) text else "")) }; persist()
             turnStartPending = false
             if (turnCompleted) { operation = null; taskSessionId = null; taskSnapshotId = null; mutable.update { it.copy(busy = false) }; host.foreground(false); return@coroutineScope }
             if (!state.value.busy) return@coroutineScope
@@ -544,6 +551,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun restore() = idleMutation {
         val session = state.value.session ?: error("Buat proyek dahulu")
+        check(session.pendingRevert == null) { "Pulihkan operasi revert sebelum restore workspace" }
         withContext(Dispatchers.IO) {
             val snapshot = session.snapshot ?: error("Snapshot tidak ada")
             val baseline = session.afterHashes ?: if (session.baselineStored) workspace.loadBaseline(session.project, snapshot)
@@ -640,7 +648,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 checkpoint?.cancelAndJoin(); checkpoint = null
                 mutable.update { s -> s.copy(approvals = emptyList(),
                     providerLink = if (s.providerLink == LinkState.STREAMING) LinkState.CONNECTED else if (failed) LinkState.DISCONNECTED else s.providerLink,
-                    session = s.session?.copy(interrupted = status != "completed", messages = s.session.messages.map { it.copy(partial = false) }),
+                    session = s.session?.copy(interrupted = status != "completed", draft = if (status == "completed") "" else s.session.draft,
+                        messages = s.session.messages.map { it.copy(partial = false) }),
                     error = if (failed) "Task gagal. ${turn?.get("error")?.toString()?.let { raw -> if(apiKey.isEmpty()) raw else raw.replace(apiKey, "[redacted]") }?.take(600).orEmpty()}" else s.error,
                     info = "Task $status. Stop tidak membatalkan perubahan file.") }; persist()
                 turnCompleted = true
