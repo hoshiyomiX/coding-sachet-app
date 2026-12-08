@@ -29,13 +29,18 @@ import java.net.URI
     }
 }
 enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
-@Serializable data class Message(val role: String, val text: String, val partial: Boolean = false)
+@Serializable data class Message(val role: String, val text: String, val partial: Boolean = false,
+    val nativeTurnId: String? = null, val nativeThreadId: String? = null, val turnCompleted: Boolean = false)
+/** Persisted before the native operation, so an interrupted RPC never permits a blind resend. */
+@Serializable data class PendingRevert(val threadId: String, val beforeTurnId: String, val messageIndex: Int)
 @Serializable data class ChatSession(
     val id: String, val project: String, val threadId: String? = null,
     val messages: List<Message> = emptyList(), val interrupted: Boolean = false,
     val snapshot: String? = null, val afterHashes: Map<String, String?>? = null,
     val baselineStored: Boolean = false,
     val selectedModel: String? = null, val effort: String? = null, val mode: String? = null,
+    val title: String? = null, val pinned: Boolean = false, val archived: Boolean = false,
+    val lastActivityAt: Long = 0, val draft: String = "", val pendingRevert: PendingRevert? = null,
 )
 data class Activity(val kind: String, val detail: String)
 data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String)
