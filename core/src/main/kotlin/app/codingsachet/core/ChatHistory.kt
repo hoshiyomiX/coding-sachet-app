@@ -8,7 +8,7 @@ fun orderedHistory(history: List<ChatSession>, archived: Boolean = false): List<
     .filter { it.archived == archived }
     .sortedWith(compareByDescending<ChatSession> { it.pinned }.thenByDescending { it.lastActivityAt }.thenBy { it.id })
 
-val ChatSession.requiresHistoryRecovery: Boolean get() = pendingRevert != null || pendingResend != null
+val ChatSession.requiresHistoryRecovery: Boolean get() = pendingRevert != null || pendingResend != null || pendingCompaction != null
 
 fun editUnavailableReason(session: ChatSession, index: Int): String? {
     val message = session.messages.getOrNull(index) ?: return "Pesan tidak tersedia"

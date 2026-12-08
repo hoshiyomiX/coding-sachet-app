@@ -49,6 +49,8 @@ enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
     val title: String? = null, val pinned: Boolean = false, val archived: Boolean = false,
     val lastActivityAt: Long = 0, val draft: String = "", val pendingRevert: PendingRevert? = null,
     val pendingResend: PendingResend? = null,
+    val pendingCompaction: PendingCompaction? = null,
+    val compaction: CompactionState = CompactionState(), val contextUsage: ContextUsage? = null,
 )
 data class Activity(val kind: String, val detail: String)
 data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String)

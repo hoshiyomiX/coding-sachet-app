@@ -84,6 +84,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var draftDirty = false
     private var draftGeneration = 0L
     private val draftFlushLock = Mutex()
+    private var compactSessionId: String? = null
+    private var compactAcknowledged = false
+    private var compactTerminal: String? = null
     init {
         scope.launch {
             try {
@@ -123,7 +126,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         host.saveProvider(valid, key); apiKey = key
         host.diagnostic("provider_save")
         // A thread's endpoint/model is immutable here; changing configuration starts a new thread.
-        val current = state.value.session?.let { if (valid != previous) it.copy(threadId = null) else it }
+        val current = state.value.session?.let { if (valid != previous) it.copy(threadId = null, contextUsage = null) else it }
         mutable.update { it.copy(provider = valid, configured = true, providerLink = LinkState.UNKNOWN, session = current, info = "Tersimpan. Provider belum diverifikasi melalui Responses.") }
         persist()
     }
@@ -160,7 +163,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         require(metadata != null) { "Model native tidak tersedia" }
         require(effort == null || effort in metadata.efforts)
         require(mode == null || mode in state.value.nativeModes)
-        mutable.update { it.copy(session = it.session?.copy(selectedModel = model, effort = effort, mode = mode)) }; persist()
+        mutable.update { it.copy(session = it.session?.copy(selectedModel = model, effort = effort, mode = mode, contextUsage = null)) }; persist()
     }
     suspend fun answerNative(values: Map<String, String>) {
         val input = state.value.userInput ?: return
@@ -168,13 +171,68 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         rpc?.answer(input.id, NativeChat.answers(values)) ?: error("Bridge terputus")
         mutable.update { it.copy(userInput = null) }
     }
-    suspend fun compactNative() = idleMutation {
+    suspend fun compactNative() = coroutineScope {
+        check(!state.value.busy && !shuttingDown) { "Tunggu task selesai" }
         check(state.value.session?.requiresHistoryRecovery != true) { "Pulihkan riwayat native sebelum compact" }
-        ensureConnected()
-        val thread = state.value.session?.threadId ?: error("Thread belum tersedia")
-        rpc!!.request("thread/resume", buildJsonObject { put("threadId", thread); put("cwd", "/workspace") })
-        rpc!!.request("thread/compact/start", buildJsonObject { put("threadId", thread) })
-        mutable.update { it.copy(info = "Permintaan compact dikirim ke Codex; tidak ada prompt emulasi.") }
+        flushDraft(); disconnect()
+        val session = state.value.session ?: error("Chat tidak tersedia")
+        val thread = session.threadId ?: error("Thread belum tersedia")
+        operation = currentCoroutineContext()[Job]
+        mutable.update { it.copy(busy = true, error = null) }
+        try {
+            ensureConnected()
+            val client = rpc ?: error("Bridge terputus")
+            client.request("thread/resume", buildJsonObject { put("threadId", thread); put("cwd", "/workspace") })
+            val original = NativeThreads.turnIds(client, thread)
+            storeSession(session.copy(pendingCompaction = PendingCompaction(thread, original),
+                compaction = CompactionState("requested")))
+            compactSessionId = session.id; compactAcknowledged = false; compactTerminal = null
+            try { client.request("thread/compact/start", buildJsonObject { put("threadId", thread) }) }
+            catch (e: RpcFailure) {
+                if (e.code != null) storeSession(state.value.session!!.copy(pendingCompaction = null, compaction = CompactionState("failed")))
+                throw e
+            }
+            eventLock.withLock { compactAcknowledged = true; finishCompaction() }
+            if (state.value.busy) {
+                operation = null
+                watchdog = scope.launch { delay(15 * 60 * 1000L); if (compactSessionId == session.id) {
+                    mutable.update { it.copy(error = "Compact belum dapat dipastikan selesai; pulihkan status native.") }; disconnect()
+                } }
+            }
+        } catch (e: Exception) {
+            disconnect(); throw e
+        }
+    }
+    private suspend fun finishCompaction() {
+        val status = compactTerminal ?: return
+        if (!compactAcknowledged) return
+        val session = state.value.session ?: return
+        storeSession(session.copy(pendingCompaction = null, contextUsage = null,
+            compaction = session.compaction.copy(phase = if (status == "completed") "completed" else "failed")))
+        watchdog?.cancel(); compactSessionId = null; operation = null
+        mutable.update { it.copy(busy = false, error = if (status == "completed") it.error else "Compact native $status. Riwayat terlihat tetap disimpan.") }
+        host.foreground(false)
+    }
+    suspend fun recoverCompaction() = idleMutation {
+        val session = state.value.session ?: error("Chat tidak tersedia")
+        val pending = session.pendingCompaction ?: return@idleMutation
+        check(session.threadId == pending.threadId) { "Thread compact berubah" }
+        val client = threadClient(session, "thread/turns/list")
+        val ids = NativeThreads.turnIds(client, pending.threadId)
+        check(ids.take(pending.originalTurnIds.size) == pending.originalTurnIds && ids.size in pending.originalTurnIds.size..pending.originalTurnIds.size + 1) { "Riwayat compact tidak dapat diverifikasi" }
+        val phase = if (ids == pending.originalTurnIds) "notStarted" else {
+            val result = client.request("thread/turns/list", buildJsonObject {
+                put("threadId", pending.threadId); put("limit", 1); put("sortDirection", "desc"); put("itemsView", "full")
+            }).jsonObject
+            val turn = (result["data"] as? JsonArray)?.map { it.jsonObject }?.singleOrNull { it["id"]?.jsonPrimitive?.contentOrNull == ids.last() }
+                ?: error("Turn compact tidak ditemukan")
+            check(pending.turnId == null || pending.turnId == ids.last()) { "ID turn compact berubah" }
+            check((turn["items"] as? JsonArray).orEmpty().any { it.jsonObject["type"]?.jsonPrimitive?.contentOrNull == "contextCompaction" }) { "Turn native bukan compact yang dapat diverifikasi" }
+            val status = turn["status"]?.jsonPrimitive?.contentOrNull
+            check(status in setOf("completed", "failed", "interrupted")) { "Compact masih aktif" }
+            if (status == "completed") "completed" else "failed"
+        }
+        storeSession(session.copy(pendingCompaction = null, contextUsage = null, compaction = session.compaction.copy(phase = phase)))
     }
     suspend fun install() = idleMutation {
         installing = true
@@ -531,6 +589,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 mutable.update { it.copy(busy = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet(), nativeThreadMethods = emptySet()) }
                 taskSessionId = null; taskSnapshotId = null; closingOperation = null; host.stopService(); shuttingDown = false
                 taskThreadId = null; acceptedTurnId = null; pendingTurnEvents.clear(); pendingEventChars = 0
+                compactSessionId = null; compactAcknowledged = false; compactTerminal = null
             }
         } }
     }
@@ -551,6 +610,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         flushDraft()
         disconnectOtherProject()
         check(state.value.session?.pendingRevert == null) { "Pulihkan operasi revert sebelum mengirim" }
+        check(state.value.session?.pendingCompaction == null) { "Pulihkan status compact sebelum mengirim" }
         check(state.value.session?.pendingResend == null || (resendPrefix?.id == state.value.session?.id &&
             resendPrefix?.pendingResend == state.value.session?.pendingResend)) { "Pulihkan riwayat resend sebelum mengirim" }
         check(state.value.session?.archived != true) { "Pulihkan chat dari arsip sebelum mengirim" }
@@ -689,10 +749,39 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     private suspend fun onEvent(client: RpcClient, event: JsonObject) = eventLock.withLock { processEvent(client, event) }
+    private suspend fun manualCompactionEvent(method: String, params: JsonObject): Boolean {
+        val session = state.value.session ?: return false
+        val pending = session.pendingCompaction ?: return false
+        if (compactSessionId != session.id || !state.value.busy) return method.startsWith("item/") || method.startsWith("turn/")
+        if (!method.startsWith("item/") && !method.startsWith("turn/")) return false
+        if (params["threadId"]?.jsonPrimitive?.contentOrNull != pending.threadId) return true
+        val turn = params["turnId"]?.jsonPrimitive?.contentOrNull
+            ?: (params["turn"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull ?: return true
+        if (turn in pending.originalTurnIds || (pending.turnId != null && turn != pending.turnId)) return true
+        val item = params["item"] as? JsonObject
+        if (method in setOf("item/started", "item/completed") && item?.get("type")?.jsonPrimitive?.contentOrNull == "contextCompaction") {
+            val id = item["id"]?.jsonPrimitive?.contentOrNull ?: return true
+            if (pending.itemId != null && id != pending.itemId) return true
+            storeSession(session.copy(pendingCompaction = pending.copy(turnId = turn, itemId = id),
+                compaction = CompactionState(if (method == "item/completed") "completed" else "running", false, turn, id)))
+        } else if (method == "turn/completed" && pending.turnId == turn) {
+            val status = (params["turn"] as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull ?: return true
+            if (status != "completed" || session.compaction.phase == "completed") {
+                compactTerminal = status; finishCompaction()
+            }
+        }
+        return true
+    }
     private suspend fun processEvent(client: RpcClient, event: JsonObject) {
         if (rpc !== client) return
         val method = event["method"]?.jsonPrimitive?.content ?: return
         val params = event["params"] as? JsonObject ?: buildJsonObject {}
+        if (manualCompactionEvent(method, params)) { event["id"]?.let { client.reject(it) }; return }
+        if (method == "thread/tokenUsage/updated") {
+            val usage = contextUsage(params) ?: return
+            if (usage.threadId != state.value.session?.threadId || usage.turnId != acceptedTurnId || !state.value.busy) return
+            mutable.update { it.copy(session = it.session?.copy(contextUsage = usage)) }; checkpoint(client); return
+        }
         if (method.startsWith("item/") || method.startsWith("turn/")) {
             val session = state.value.session
             val eventThread = params["threadId"]?.jsonPrimitive?.contentOrNull
@@ -751,6 +840,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             }
             "item/started", "item/completed" -> {
                 val item = params["item"] as? JsonObject
+                if (item?.get("type")?.jsonPrimitive?.contentOrNull == "contextCompaction") {
+                    mutable.update { it.copy(session = it.session?.copy(contextUsage = null, compaction = CompactionState(
+                        if (method == "item/completed") "completed" else "running", true, acceptedTurnId, item["id"]?.jsonPrimitive?.contentOrNull))) }
+                    checkpoint(client); return
+                }
                 if (item != null) {
                     val sanitized = if (apiKey.isEmpty()) item else Json.parseToJsonElement(item.toString().replace(apiKey, "[redacted]")).jsonObject
                     mutable.update { it.copy(tools = NativeChat.item(it.tools, sanitized)) }

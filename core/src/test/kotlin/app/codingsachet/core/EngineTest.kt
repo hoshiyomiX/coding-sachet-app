@@ -40,6 +40,7 @@ class ScriptedProcess : Process() {
                 "collaborationMode/list" -> if (nativeMetadata) """{"data":[{"mode":"plan"},{"mode":"default"}]}""" else "{}"
                 "thread/start" -> """{"thread":{"id":"thread-1"}}"""
                 "turn/start" -> """{"turn":{"id":"turn-1"}}"""
+                "thread/turns/list" -> """{"data":[],"nextCursor":null}"""
                 else -> "{}"
             }
             if (method == "initialize" && initializeError) emit("""{"id":${obj["id"]},"error":{"message":"initialization failed"}}""")

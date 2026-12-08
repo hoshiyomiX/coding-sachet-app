@@ -44,6 +44,10 @@ class UiBehaviorTest {
             engine.renameSession(session.id, "Still supported")
             engine.archiveSession(session.id, true); engine.archiveSession(session.id, false)
             engine.compactNative()
+            val compactProcess = host.processes.last()
+            compactProcess.emit("""{"method":"item/completed","params":{"threadId":"thread-1","turnId":"compact-meta","item":{"id":"compacted","type":"contextCompaction"}}}""")
+            compactProcess.emit("""{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"compact-meta","status":"completed"}}}""")
+            waitForCondition { !engine.state.value.busy }
             assertEquals("Still supported", host.saved.getValue(session.id).title)
             assertFailsWith<RpcFailure> { engine.discoverNative() }
             assertEquals(session.messages, engine.state.value.session!!.messages)

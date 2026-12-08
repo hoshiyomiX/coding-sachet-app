@@ -95,11 +95,18 @@ import kotlinx.coroutines.launch
             }
         }
         if (state.error != null) Box(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) { ErrorNotice(state.error, engine::clearError) }
+        state.session?.let { session ->
+            if (session.compaction.phase != "idle") Label("Compact ${if (session.compaction.automatic) "otomatis" else "native"} · ${session.compaction.phase}", color = Muted, size = 12)
+            session.contextUsage?.let { usage -> Label("Request terakhir ${usage.lastTokens} token · total sesi ${usage.totalTokens}" +
+                (usage.modelWindow?.let { " · jendela model $it" } ?: "") + " · bukan ukuran konteks saat ini", color = Muted, size = 11) }
+        }
         if (state.session?.requiresHistoryRecovery == true) Card {
             Label("Riwayat native perlu diselaraskan", size = 15)
             Label(if (state.session?.pendingResend != null) "Resend mungkin sudah diterima. Periksa riwayat sebelum mengirim lagi; draft edit tetap tersimpan."
                 else "Revert mungkin sudah selesai. Pulihkan riwayat sebelum mengirim; draft edit tetap tersimpan.", color = Muted, size = 12)
-            QuietControl("Pulihkan riwayat native", !state.busy && state.runtimeReady) { engine.run { recoverRevert() }; editing = null }
+            QuietControl("Pulihkan status native", !state.busy && state.runtimeReady) { engine.run {
+                if (this.state.value.session?.pendingCompaction != null) recoverCompaction() else recoverRevert()
+            }; editing = null }
         }
         editing?.let { index -> Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Label("Edit prompt · ${messages.drop(index).count { it.role == "user" }} turn akan diganti", Modifier.weight(1f), color = Muted, size = 12)
