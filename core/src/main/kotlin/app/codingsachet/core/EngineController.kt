@@ -18,6 +18,9 @@ data class AppState(
     val nativeModels: List<NativeModel> = emptyList(), val nativeModes: Set<String> = emptySet(),
     val nativeInfo: String = "Hubungkan bridge untuk memuat kemampuan native.",
     val tools: List<NativeTool> = emptyList(), val userInput: NativeInput? = null,
+    val nativeThreadMethods: Set<String> = emptySet(),
+    val searchResults: List<ChatSession> = emptyList(), val searchCursor: String? = null,
+    val searchTerm: String = "", val searchArchived: Boolean = false,
 )
 
 interface EngineHost {
@@ -58,6 +61,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var persistenceFailed = false
     private var turnStartPending = false
     private var turnCompleted = false
+    private var completedTurnId: String? = null
+    private var taskMessageIndex: Int? = null
+    private var resendPrefix: ChatSession? = null
+    private val searchCursors = mutableSetOf<String>()
     private var taskSessionId: String? = null
     private var taskSnapshotId: String? = null
     private var closingOperation: Job? = null
@@ -80,9 +87,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         try { action() } catch (e: CancellationException) { throw e }
         catch (e: Exception) { mutable.update { it.copy(error = safeError(e)) } }
     } }
-    private suspend fun idleMutation(action: suspend () -> Unit) = coroutineScope {
+    private suspend fun idleMutation(disconnectFirst: Boolean = true, action: suspend () -> Unit) = coroutineScope {
         check(!state.value.busy && !shuttingDown) { "Satu operasi aktif saja" }
-        disconnect()
+        if (disconnectFirst) disconnect()
         check(!state.value.busy && !shuttingDown) { "Satu operasi aktif saja" }
         val owner = currentCoroutineContext()[Job]; operation = owner
         mutable.update { it.copy(busy = true) }
@@ -174,7 +181,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private suspend fun createChat(project: String) {
         workspace.project(project)
         persistenceFailed = false
-        val session = ChatSession(UUID.randomUUID().toString(), project)
+        val session = ChatSession(UUID.randomUUID().toString(), project, lastActivityAt = System.currentTimeMillis())
         mutable.update { it.copy(session = session, projects = workspace.projects(), activity = emptyList(), tools = emptyList(), userInput = null) }; persist()
     }
     suspend fun select(session: ChatSession) = idleMutation {
@@ -184,13 +191,120 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     suspend fun deleteSession(id: String, confirmed: Boolean) {
         require(confirmed) { "Konfirmasi penghapusan chat diperlukan" }
         idleMutation {
+            val session = findSession(id)
+            check(session.pendingRevert == null) { "Pulihkan revert terlebih dahulu" }
+            session.threadId?.let { thread ->
+                val client = threadClient(session, "thread/delete")
+                client.request("thread/delete", buildJsonObject { put("threadId", thread) })
+            }
             saveLock.withLock {
                 host.deleteSession(id)
                 val history = host.history(); persistenceFailed = false
                 mutable.update { it.copy(history = history, session = if (it.session?.id == id) history.firstOrNull() else it.session,
-                    activity = emptyList(), info = "Chat dihapus. File proyek tetap disimpan.") }
+                    activity = emptyList(), tools = emptyList(), searchResults = emptyList(), info = "Chat dihapus. File proyek tetap disimpan.") }
             }
         }
+    }
+    private fun findSession(id: String): ChatSession = state.value.session?.takeIf { it.id == id }
+        ?: state.value.history.find { it.id == id } ?: error("Chat tidak tersedia")
+    private suspend fun storeSession(session: ChatSession) = saveLock.withLock {
+        SessionCodec.encode(session); host.save(session); persistenceFailed = false
+        val history = host.history()
+        mutable.update { it.copy(session = if (it.session?.id == session.id) session else it.session, history = history,
+            searchResults = it.searchResults.map { old -> if (old.id == session.id) session else old }) }
+    }
+    private suspend fun threadClient(session: ChatSession, method: String): RpcClient {
+        check(session.threadId != null) { "Thread native belum tersedia" }
+        ensureConnected(session.project)
+        check(method in state.value.nativeThreadMethods) { "Runtime tidak mendukung $method" }
+        return rpc ?: error("Bridge terputus")
+    }
+    suspend fun pinSession(id: String, pinned: Boolean) = idleMutation(disconnectFirst = false) {
+        storeSession(findSession(id).copy(pinned = pinned))
+    }
+    suspend fun renameSession(id: String, title: String) = idleMutation {
+        require(title.isNotBlank() && title.trim().length <= 200) { "Judul dibatasi 1–200 karakter" }
+        val session = findSession(id); check(session.pendingRevert == null) { "Pulihkan revert terlebih dahulu" }
+        threadClient(session, "thread/name/set").request("thread/name/set", buildJsonObject {
+            put("threadId", session.threadId); put("name", title.trim())
+        })
+        storeSession(session.copy(title = title.trim()))
+    }
+    suspend fun archiveSession(id: String, archived: Boolean) = idleMutation {
+        val session = findSession(id); check(session.pendingRevert == null) { "Pulihkan revert terlebih dahulu" }
+        val method = if (archived) "thread/archive" else "thread/unarchive"
+        threadClient(session, method).request(method, buildJsonObject { put("threadId", session.threadId) })
+        storeSession(session.copy(archived = archived))
+    }
+    suspend fun searchThreads(term: String, archived: Boolean = false, more: Boolean = false) = idleMutation {
+        require(term.trim().length in 1..200) { "Isi pencarian 1–200 karakter" }
+        val continued = more && term.trim() == state.value.searchTerm && archived == state.value.searchArchived
+        val cursor = if (continued) state.value.searchCursor ?: return@idleMutation else null
+        if (!continued) {
+            searchCursors.clear()
+            mutable.update { it.copy(searchTerm = term.trim(), searchArchived = archived, searchResults = emptyList(), searchCursor = null) }
+        }
+        ensureConnected(); check("thread/list" in state.value.nativeThreadMethods) { "Pencarian native tidak tersedia" }
+        val result = rpc!!.request("thread/list", buildJsonObject {
+            put("searchTerm", term.trim()); put("archived", archived); put("limit", 50)
+            put("sortKey", "updated_at"); put("sortDirection", "desc"); cursor?.let { put("cursor", it) }
+        }).jsonObject
+        val threads = result["data"] as? JsonArray ?: error("Hasil pencarian native tidak valid")
+        val local = state.value.history.associateBy { it.threadId }
+        // Only known APK sessions have a verified local project mount. Never import arbitrary /workspace threads.
+        val matches = threads.mapNotNull { item -> local[item.jsonObject["id"]?.jsonPrimitive?.contentOrNull] }
+        val next = result["nextCursor"]?.jsonPrimitive?.contentOrNull?.takeIf { searchCursors.add(it) }
+        mutable.update { it.copy(searchResults = ((if (continued) it.searchResults else emptyList()) + matches).distinctBy { s -> s.id }, searchCursor = next) }
+    }
+    suspend fun saveDraft(text: String) {
+        require(text.length <= 32_000)
+        check(!state.value.busy) { "Tunggu task selesai" }
+        val session = state.value.session ?: return
+        if (session.draft != text) storeSession(session.copy(draft = text))
+    }
+    suspend fun editAndResend(messageIndex: Int, text: String, confirmed: Boolean) {
+        require(confirmed) { "Konfirmasi revert diperlukan" }; validatePrompt(text)
+        var prefix: ChatSession? = null
+        idleMutation {
+            val session = state.value.session ?: error("Chat tidak tersedia")
+            check(state.value.approvals.isEmpty() && state.value.userInput == null) { "Selesaikan permintaan native dahulu" }
+            check(editUnavailableReason(session, messageIndex) == null) { editUnavailableReason(session, messageIndex).orEmpty() }
+            val client = threadClient(session, "thread/revert")
+            check("thread/turns/list" in state.value.nativeThreadMethods) { "Verifikasi riwayat native tidak tersedia" }
+            val ids = NativeThreads.turnIds(client, session.threadId!!)
+            val target = session.messages[messageIndex].nativeTurnId!!
+            check(target in ids) { "Turn terpilih tidak ditemukan di native" }
+            val pending = session.copy(draft = text, pendingRevert = PendingRevert(session.threadId, target, messageIndex, ids))
+            storeSession(pending)
+            try {
+                val result = client.request("thread/revert", buildJsonObject { put("threadId", session.threadId); put("beforeTurnId", target) }).jsonObject
+                check(result["thread"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull == session.threadId) { "Respons revert tidak dapat diverifikasi; pulihkan sebelum mengirim" }
+            } catch (e: RpcFailure) {
+                // A received rejection is definitive. Timeout/transport loss stays pending for reconciliation.
+                if (e.code != null) storeSession(pending.copy(pendingRevert = null))
+                throw e
+            }
+            prefix = pending.copy(messages = session.messages.take(messageIndex), pendingRevert = null, interrupted = false)
+            storeSession(prefix!!)
+            mutable.update { it.copy(tools = emptyList(), activity = emptyList(), info = "Riwayat di-revert. File workspace tetap pada kondisi sekarang.") }
+        }
+        resendPrefix = prefix
+        try { send(text) } finally { resendPrefix = null }
+    }
+    suspend fun recoverRevert() = idleMutation {
+        val session = state.value.session ?: error("Chat tidak tersedia")
+        val pending = session.pendingRevert ?: return@idleMutation
+        check(session.threadId == pending.threadId) { "Thread berubah; pemulihan diblokir" }
+        val client = threadClient(session, "thread/turns/list")
+        val native = NativeThreads.turnIds(client, pending.threadId)
+        val cut = pending.originalTurnIds.indexOf(pending.beforeTurnId)
+        check(cut >= 0) { "Penanda revert tidak lengkap" }
+        val reverted = native == pending.originalTurnIds.take(cut)
+        check(reverted || native == pending.originalTurnIds) { "Riwayat native berubah; pemulihan tidak dapat diverifikasi" }
+        check(session.messages.getOrNull(pending.messageIndex)?.nativeTurnId == pending.beforeTurnId) { "Pesan revert tidak cocok" }
+        storeSession(session.copy(messages = if (reverted) session.messages.take(pending.messageIndex) else session.messages,
+            pendingRevert = null, interrupted = false))
+        mutable.update { it.copy(info = "Riwayat diselaraskan. Draft tersedia; kirim ulang secara manual.", tools = emptyList(), activity = emptyList()) }
     }
     suspend fun cleanupSnapshots(confirmed: Boolean) {
         require(confirmed) { "Konfirmasi cleanup snapshot diperlukan" }
@@ -234,10 +348,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         catch (e: Exception) { disconnect(); throw e }
         finally { if (operation === job && !shuttingDown) { operation = null; mutable.update { it.copy(busy = false) }; if (rpc != null) host.foreground(false) } }
     }
-    private suspend fun ensureConnected() = connectionLock.withLock {
+    private suspend fun ensureConnected(projectOverride: String? = null) = connectionLock.withLock {
         if (rpc != null && state.value.bridge == LinkState.CONNECTED) return@withLock
         check(host.ready) { "Pasang runtime terlebih dahulu" }
-        val project = state.value.session?.project ?: error("Buat proyek dahulu")
+        val project = projectOverride ?: state.value.session?.project ?: error("Buat proyek dahulu")
         val provider = state.value.provider; provider.config()
         host.foreground(true)
         mutable.update { it.copy(bridge = LinkState.CHECKING, providerLink = LinkState.UNKNOWN) }
@@ -281,6 +395,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         // The connecting operation owns initialization failure cleanup. Reader
         // failures may still initiate shutdown, but must not compete with it.
         client.initialize(); mutable.update { it.copy(bridge = LinkState.CONNECTED, lastEvent = System.currentTimeMillis()) }
+        val methods = NativeThreads.capabilities(client)
+        if (rpc === client) mutable.update { it.copy(nativeThreadMethods = methods) }
         if (state.value.session?.selectedModel != null) loadNative(client)
     }
     suspend fun disconnect() {
@@ -303,7 +419,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             } catch (e: Exception) {
                 mutable.update { it.copy(error = safeError(e)) }
             } finally {
-                mutable.update { it.copy(busy = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet()) }
+                mutable.update { it.copy(busy = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet(), nativeThreadMethods = emptySet()) }
                 taskSessionId = null; taskSnapshotId = null; closingOperation = null; host.stopService(); shuttingDown = false
             }
         } }
@@ -315,15 +431,20 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             finishSnapshot(); persist()
         }
     }
-    suspend fun send(text: String, verification: Boolean = false) = coroutineScope {
+    private fun validatePrompt(text: String) {
         require(!text.trimStart().startsWith("/")) { "Slash CLI tidak diteruskan sebagai prompt. Gunakan aksi native yang tersedia." }
         require(text.isNotBlank() && text.length <= 32_000) { "Prompt dibatasi 32.000 karakter" }
+    }
+    suspend fun send(text: String, verification: Boolean = false) = coroutineScope {
+        validatePrompt(text)
         check(!state.value.busy && !shuttingDown) { "Satu task aktif saja" }
+        check(state.value.session?.pendingRevert == null) { "Pulihkan operasi revert sebelum mengirim" }
+        check(state.value.session?.archived != true) { "Pulihkan chat dari arsip sebelum mengirim" }
         check(state.value.session?.messages.orEmpty().sumOf { it.text.length } < 5_000_000) { "Riwayat sesi penuh. Buat chat baru." }
         check(host.availableBytes > 150L * 1024 * 1024) { "Storage tidak cukup untuk memulai task" }
         operation = currentCoroutineContext()[Job]
         persistenceFailed = false
-        turnStartPending = true; turnCompleted = false
+        turnStartPending = true; turnCompleted = false; completedTurnId = null; turnId = null; taskMessageIndex = null
         taskSessionId = state.value.session?.id
         taskSnapshotId = null
         mutable.update { it.copy(busy = true, error = null, activity = emptyList(), tools = emptyList(), userInput = null, providerLink = LinkState.CHECKING) }
@@ -337,8 +458,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             }
             host.foreground(true)
             var session = state.value.session ?: error("Buat proyek dahulu")
+            taskMessageIndex = session.messages.size
             val snap = withContext(Dispatchers.IO) { workspace.snapshot(session.project) }
             session = session.copy(snapshot = snap, afterHashes = null, baselineStored = false, interrupted = true,
+                lastActivityAt = System.currentTimeMillis(), draft = if (resendPrefix != null) text else session.draft,
                 messages = session.messages + Message("user", text) + Message("assistant", "", partial = true))
             check(SessionCodec.fitsStream(session)) { "Sesi hampir penuh; buat chat baru" }
             mutable.update { it.copy(session = session) }; taskSnapshotId = snap; persist(); streamChars = 0
@@ -373,11 +496,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 putJsonArray("input") { addJsonObject { put("type", "text"); put("text", text); putJsonArray("text_elements") {} } }
             })
             if (rpc !== client || state.value.session?.id != session.id) return@coroutineScope
-            mutable.update { it.copy(session = it.session?.copy(threadId = thread)) }; persist()
+            mutable.update { it.copy(session = it.session?.copy(threadId = thread)) }
+            turnId = result.jsonObject["turn"]!!.jsonObject["id"]!!.jsonPrimitive.content
+            associateTurn(thread, turnId!!, completedTurnId == turnId)
+            mutable.update { it.copy(session = it.session?.copy(draft = "")) }; persist()
             turnStartPending = false
             if (turnCompleted) { operation = null; taskSessionId = null; taskSnapshotId = null; mutable.update { it.copy(busy = false) }; host.foreground(false); return@coroutineScope }
             if (!state.value.busy) return@coroutineScope
-            turnId = result.jsonObject["turn"]!!.jsonObject["id"]!!.jsonPrimitive.content
             watchdog?.cancel(); watchdog = scope.launch {
                 delay(15 * 60 * 1000L)
                 if (state.value.busy) { mutable.update { it.copy(error = "Batas task 15 menit tercapai; bridge ditutup. Periksa Changes.") }; disconnect() }
@@ -386,6 +511,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             if (operation === currentCoroutineContext()[Job] && !shuttingDown) disconnect()
             throw e
         } catch (e: Exception) {
+            if (resendPrefix != null && turnId == null && e is RpcFailure && e.code != null) {
+                mutable.update { it.copy(session = resendPrefix!!.copy(draft = text)) }
+                persist()
+            }
             mutable.update { it.copy(error = safeError(e), providerLink = LinkState.DISCONNECTED) }
             disconnect()
         }
@@ -423,10 +552,34 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
         mutable.update { it.copy(info = "Snapshot dipulihkan", session = session.copy(threadId = null, snapshot = null, afterHashes = null, baselineStored = false)) }; persist()
     }
+    private fun associateTurn(thread: String, turn: String, completed: Boolean) {
+        val index = taskMessageIndex ?: return
+        mutable.update { state ->
+            val session = state.session ?: return@update state
+            if (session.id != taskSessionId || session.threadId != thread) return@update state
+            state.copy(session = session.copy(messages = session.messages.mapIndexed { at, message ->
+                if (at == index || at == index + 1) message.copy(nativeThreadId = thread, nativeTurnId = turn,
+                    turnCompleted = completed || message.turnCompleted) else message
+            }))
+        }
+    }
     private suspend fun onEvent(client: RpcClient, event: JsonObject) {
         if (rpc !== client) return
         val method = event["method"]?.jsonPrimitive?.content ?: return
         val params = event["params"] as? JsonObject ?: buildJsonObject {}
+        if (method.startsWith("item/") || method.startsWith("turn/")) {
+            val session = state.value.session
+            val eventThread = params["threadId"]?.jsonPrimitive?.contentOrNull
+            val eventTurn = params["turnId"]?.jsonPrimitive?.contentOrNull
+                ?: (params["turn"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
+            val previousTurn = eventTurn != null && session?.messages.orEmpty().take(taskMessageIndex ?: 0)
+                .any { it.nativeThreadId == session?.threadId && it.nativeTurnId == eventTurn }
+            if (taskSessionId == null || taskSessionId != session?.id || !state.value.busy ||
+                (eventThread != null && session?.threadId != null && eventThread != session.threadId) ||
+                previousTurn || (eventTurn != null && turnId != null && eventTurn != turnId)) {
+                event["id"]?.let { client.reject(it) }; return
+            }
+        }
         mutable.update { it.copy(lastEvent = System.currentTimeMillis()) }
         if (event["id"] != null) {
             if (method == "item/tool/requestUserInput") {
@@ -439,6 +592,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             return
         }
         when (method) {
+            "turn/started" -> {
+                val id = (params["turn"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull ?: return
+                turnId = id
+                state.value.session?.threadId?.let { associateTurn(it, id, false) }; persist(refreshHistory = false)
+            }
             "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta" -> {
                 val id = params["itemId"]?.jsonPrimitive?.content ?: return
                 val delta = params["delta"]?.jsonPrimitive?.content.orEmpty().let { if (apiKey.isEmpty()) it else it.replace(apiKey, "[redacted]") }
@@ -450,7 +608,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 if (streamChars > 2_000_000) { mutable.update { it.copy(error = "Output melampaui 2 juta karakter; task dihentikan") }; scope.launch { if (rpc === client) disconnect() }; return }
                 val previous = state.value.session ?: return
                 val messages = previous.messages.toMutableList()
-                if (messages.lastOrNull()?.role == "assistant") messages[messages.lastIndex] = messages.last().copy(text = messages.last().text + delta)
+                if (messages.lastOrNull()?.role == "assistant") messages[messages.lastIndex] = messages.last().copy(
+                    text = (messages.last().text + delta).let { if (apiKey.isEmpty()) it else it.replace(apiKey, "[redacted]") })
                 val candidate = previous.copy(messages = messages)
                 if (!SessionCodec.fitsStream(candidate)) { connectionFailure(client, IllegalStateException("Sesi hampir penuh; buat chat baru")); return }
                 mutable.update { s ->
@@ -470,9 +629,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     error = if (status == "failed" || status == "declined") "Tool $kind $status. Periksa dukungan sandbox/runtime sebelum melanjutkan." else it.error) }
             }
             "turn/completed" -> {
-                turnId = null; watchdog?.cancel(); finishSnapshot()
+                watchdog?.cancel(); finishSnapshot()
                 val turn = params["turn"] as? JsonObject
                 val status = turn?.get("status")?.jsonPrimitive?.content ?: "unknown"
+                val id = turn?.get("id")?.jsonPrimitive?.contentOrNull
+                completedTurnId = id?.takeIf { status == "completed" }
+                if (id != null) state.value.session?.threadId?.let { associateTurn(it, id, status == "completed") }
+                turnId = null
                 val failed = status == "failed"
                 checkpoint?.cancelAndJoin(); checkpoint = null
                 mutable.update { s -> s.copy(approvals = emptyList(),

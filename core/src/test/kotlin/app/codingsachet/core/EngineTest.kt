@@ -15,8 +15,10 @@ class ScriptedProcess : Process() {
     private val server = PipedOutputStream(stdout)
     val requests = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
     var nativeMetadata = false
+    var reply: ((ScriptedProcess, JsonObject) -> JsonObject?)? = null
     @Volatile var destroyed = false
     var holdTurn = false
+    var holdRevert = false
     var resumeError = false
     var initializeError = false
     var holdMethod: String? = null
@@ -28,7 +30,11 @@ class ScriptedProcess : Process() {
             val obj = Json.parseToJsonElement(toString("UTF-8").trim()).jsonObject; reset()
             requests += obj
             val method = obj["method"]?.jsonPrimitive?.content ?: return
-            if (obj["id"] == null || method == holdMethod || (method == "turn/start" && holdTurn)) return
+            if (obj["id"] == null || method == holdMethod || (method == "turn/start" && holdTurn) ||
+                (method == "thread/revert" && obj["params"]?.jsonObject?.get("beforeTurnId") != null && holdRevert)) return
+            reply?.invoke(this@ScriptedProcess, obj)?.let { response ->
+                emit(JsonObject(response + ("id" to obj.getValue("id"))).toString()); return
+            }
             val result = when (method) {
                 "model/list" -> if (nativeMetadata) """{"data":[{"model":"native","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}""" else "{}"
                 "collaborationMode/list" -> if (nativeMetadata) """{"data":[{"mode":"plan"},{"mode":"default"}]}""" else "{}"
@@ -55,6 +61,7 @@ class ScriptedProcess : Process() {
 
 class TestHost : EngineHost {
     var nativeMetadata = false
+    var reply: ((ScriptedProcess, JsonObject) -> JsonObject?)? = null
     override val ready = true
     override val availableBytes = Long.MAX_VALUE
     val saved = linkedMapOf<String, ChatSession>()
@@ -62,6 +69,7 @@ class TestHost : EngineHost {
     var launchEntered: CountDownLatch? = null
     var launchRelease: CountDownLatch? = null
     var holdTurn = false
+    var holdRevert = false
     var failSave = false
     var resumeError = false
     var initializeError = false
@@ -89,7 +97,7 @@ class TestHost : EngineHost {
     override fun stopService() { foreground = false; workEvents += false }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
         launchEntered?.countDown(); check(launchRelease?.await(5, TimeUnit.SECONDS) != false)
-        return ScriptedProcess().also { it.nativeMetadata = nativeMetadata; it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
+        return ScriptedProcess().also { it.reply = reply; it.holdRevert = holdRevert; it.nativeMetadata = nativeMetadata; it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
     }
 }
 
