@@ -10,9 +10,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 interface LineTransport { suspend fun send(line: String); suspend fun close() }
-class RpcFailure(message: String, val code: Int? = null) : Exception(message)
+class RpcFailure(message: String, val code: Int? = null, val method: String? = null) : Exception(message)
 
-class RpcClient(private val transport: LineTransport, private val timeoutMs: Long = 30_000) {
+class RpcClient(private val transport: LineTransport, private val timeoutMs: Long = 30_000,
+    private val diagnostic: (String, String, Int?, Long) -> Unit = { _, _, _, _ -> }) {
     private val next = AtomicLong()
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JsonElement>>()
     private val sendLock = Mutex()
@@ -24,10 +25,17 @@ class RpcClient(private val transport: LineTransport, private val timeoutMs: Lon
         val id = next.incrementAndGet().toString()
         val waiter = CompletableDeferred<JsonElement>()
         pending[id] = waiter
+        val started = System.nanoTime()
+        diagnostic("rpc_start", method, null, 0)
         try {
             write(buildJsonObject { put("id", id); put("method", method); put("params", params) })
-            return withTimeoutOrNull(timeoutMs) { waiter.await() }
+            val result = withTimeoutOrNull(timeoutMs) { waiter.await() }
                 ?: throw RpcFailure("RPC $method timeout setelah ${timeoutMs / 1000.0} detik")
+            diagnostic("rpc_end", method, null, (System.nanoTime() - started) / 1_000_000)
+            return result
+        } catch (e: RpcFailure) {
+            diagnostic("rpc_error", method, e.code, (System.nanoTime() - started) / 1_000_000)
+            throw RpcFailure("${e.message}\nmethod=$method code=${e.code ?: "transport"} stage=native runtime=Codex-0.174.0", e.code, method)
         } finally { pending.remove(id) }
     }
     suspend fun notify(method: String) = write(buildJsonObject { put("method", method) })

@@ -34,7 +34,6 @@ fun nativeActionUnavailableReason(session: ChatSession, method: String, methods:
     busy -> "Tunggu task selesai"
     session.requiresHistoryRecovery -> "Pulihkan riwayat native terlebih dahulu"
     session.threadId == null -> "Thread native tersedia setelah pesan pertama"
-    method !in methods -> "Muat kemampuan native; aksi dinonaktifkan jika runtime tidak mendukung"
     else -> null
 }
 

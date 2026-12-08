@@ -25,6 +25,9 @@ private class ThreadServer {
         val params = request["params"] as? JsonObject ?: return null
         fun result(text: String) = buildJsonObject { put("result", Json.parseToJsonElement(text)) }
         fun error(text: String) = buildJsonObject { putJsonObject("error") { put("code", -32600); put("message", text) } }
+        if (!supported && method in NativeThreads.METHODS) return buildJsonObject {
+            putJsonObject("error") { put("code", -32601); put("message", "Method not found: $method") }
+        }
         if (method in NativeThreads.METHODS && params["threadId"] == null && method != "thread/list")
             return error(if (supported) "Invalid request: missing field `threadId`" else "unknown variant `$method`")
         if (method == failure) return error("fixture rejected $method")

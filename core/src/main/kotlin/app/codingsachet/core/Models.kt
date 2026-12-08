@@ -13,9 +13,8 @@ import java.net.URI
     val modelsUrl get() = validated().baseUrl + "/models"
     fun config(): String {
         val p = validated()
-        require(model.matches(Regex("[a-zA-Z0-9_./:+-]{1,200}"))) { "Pilih atau isi model yang valid" }
-        return """
-            model = "$model"
+        require(model.isEmpty() || model.matches(Regex("[a-zA-Z0-9_./:+-]{1,200}"))) { "Model tidak valid" }
+        return (if (model.isNotEmpty()) "model = \"$model\"\n" else "") + """
             model_provider = "sachet"
             approval_policy = "on-request"
             sandbox_mode = "read-only"
@@ -28,6 +27,7 @@ import java.net.URI
         """.trimIndent()
     }
 }
+data class ProviderCheck(val models: List<String>, val responsesVerified: Boolean?, val detail: String)
 enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
 @Serializable data class Message(val role: String, val text: String, val partial: Boolean = false,
     val nativeTurnId: String? = null, val nativeThreadId: String? = null, val turnCompleted: Boolean = false)

@@ -7,6 +7,9 @@ plugins {
 val runtimeAbi = providers.gradleProperty("runtimeAbi").getOrElse("arm64-v8a")
 require(runtimeAbi in setOf("arm64-v8a", "x86_64")) { "Unsupported runtime ABI: $runtimeAbi" }
 val buildNumber = providers.gradleProperty("buildNumber").getOrElse("1").toInt()
+val buildRevision = providers.environmentVariable("GITHUB_SHA").orElse(providers.exec {
+    commandLine("git", "rev-parse", "--short=12", "HEAD")
+}.standardOutput.asText.map { it.trim() }).get()
 require(buildNumber in 1..2_000_000_000)
 val releaseSigning = listOf("ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD")
     .associateWith { providers.environmentVariable(it).orNull }
@@ -25,6 +28,7 @@ android {
         versionCode = buildNumber
         versionName = "0.1.0-dev.$buildNumber"
         buildConfigField("String", "RUNTIME_ABI", "\"$runtimeAbi\"")
+        buildConfigField("String", "BUILD_REVISION", "\"${buildRevision.take(40).filter { it.isLetterOrDigit() }}\"")
     }
     splits { abi { isEnable = true; reset(); include(runtimeAbi); isUniversalApk = false } }
     buildTypes.getByName("release") {
@@ -65,4 +69,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation(kotlin("test"))
 }
