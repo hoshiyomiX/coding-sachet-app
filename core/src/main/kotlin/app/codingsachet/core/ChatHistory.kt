@@ -20,6 +20,22 @@ fun editUnavailableReason(session: ChatSession, index: Int): String? {
     }
 }
 
+fun sendUnavailableReason(session: ChatSession?, busy: Boolean): String? = when {
+    busy -> "Tunggu task selesai"
+    session == null -> "Buat proyek atau buka chat dahulu"
+    session.pendingRevert != null -> "Pulihkan riwayat native sebelum mengirim"
+    session.archived -> "Pulihkan chat dari arsip sebelum mengirim"
+    else -> null
+}
+
+fun nativeActionUnavailableReason(session: ChatSession, method: String, methods: Set<String>, busy: Boolean): String? = when {
+    busy -> "Tunggu task selesai"
+    session.pendingRevert != null -> "Pulihkan riwayat native terlebih dahulu"
+    session.threadId == null -> "Thread native tersedia setelah pesan pertama"
+    method !in methods -> "Muat kemampuan native; aksi dinonaktifkan jika runtime tidak mendukung"
+    else -> null
+}
+
 /** Same plain text the Markdown renderer displays, without fence labels or inline delimiters. */
 fun displayedMessageText(text: String): String = markdownBlocks(text).joinToString("\n\n") {
     if (it.kind == "code") it.text else it.text.replace(Regex("`([^`]+)`"), "$1")

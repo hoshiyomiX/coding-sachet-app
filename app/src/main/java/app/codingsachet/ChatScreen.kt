@@ -9,7 +9,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.input.*
@@ -23,7 +22,13 @@ import kotlinx.coroutines.launch
 }
 
 @Composable private fun ChatSessionView(engine: Engine, state: AppState, modifier: Modifier) {
-    var prompt by remember { mutableStateOf("") }
+    var prompt by remember { mutableStateOf(state.session?.draft.orEmpty()) }
+    var editing by remember { mutableStateOf<Int?>(null) }
+    var previousDraft by remember { mutableStateOf("") }
+    var confirmEdit by remember { mutableStateOf(false) }
+    LaunchedEffect(state.session?.draft, editing) {
+        if (editing == null) prompt = state.session?.draft.orEmpty()
+    }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val messages = state.session?.messages.orEmpty()
@@ -44,7 +49,7 @@ import kotlinx.coroutines.launch
     val budget = composerBudget(maxHeight.value)
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.weight(1f).widthIn(max = 712.dp).fillMaxWidth()) {
-            if (messages.isEmpty()) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                if (messages.isEmpty()) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Label("Apa yang ingin kamu buat?", size = 28)
                 Spacer(Modifier.height(12.dp))
                 Label("Mulai dari ide, telusuri kode, atau susun rencana.", color = Muted)
@@ -53,11 +58,22 @@ import kotlinx.coroutines.launch
                 if (state.session?.interrupted == true && !state.busy) item { Label("Task terputus. Periksa Changes sebelum melanjutkan.", color = Muted, size = 12) }
                 itemsIndexed(messages) { index, message ->
                     if (index == toolInsertionIndex(messages.map { it.role }) && state.tools.isNotEmpty()) ToolGroup(state.tools)
-                    if (message.role == "user") Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        SelectionContainer(Modifier.fillMaxWidth(.88f).background(Elevated, RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 12.dp)) { Label(message.text, size = 15) }
+                    val shown = engine.visibleText(message.text)
+                    if (message.role == "user") Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                        SelectionContainer(Modifier.fillMaxWidth(.88f).background(Elevated, RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 12.dp)) { Label(shown, size = 15) }
+                        val reason = if (state.busy) "Tunggu task selesai" else editUnavailableReason(state.session!!, index)
+                            ?: if (!state.nativeThreadMethods.containsAll(setOf("thread/revert", "thread/turns/list"))) "Muat kemampuan native untuk Edit" else null
+                        Row {
+                            CopyAction(shown)
+                            QuietControl("Edit", reason == null) {
+                                previousDraft = prompt; editing = index; prompt = shown
+                            }
+                        }
+                        reason?.let { Label(it, color = Muted, size = 11) }
                     } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        MarkdownMessage(message.text)
+                        MarkdownMessage(shown)
                         if (message.partial && message.text.isEmpty()) Label("Sedang bekerja…", color = Muted, size = 13)
+                        CopyAction(displayedMessageText(shown))
                     }
                 }
                 if (toolInsertionIndex(messages.map { it.role }) == messages.size && state.tools.isNotEmpty()) item { ToolGroup(state.tools) }
@@ -79,19 +95,49 @@ import kotlinx.coroutines.launch
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
-        Composer(engine, state, prompt, { prompt = it }, { val text = prompt; engine.run { send(text) }; prompt = "" }, budget)
+        if (state.session?.pendingRevert != null) Card {
+            Label("Riwayat native perlu diselaraskan", size = 15)
+            Label("Revert mungkin sudah selesai. Pulihkan riwayat sebelum mengirim; draft edit tetap tersimpan.", color = Muted, size = 12)
+            QuietControl("Pulihkan riwayat native", !state.busy && state.runtimeReady) { engine.run { recoverRevert() }; editing = null }
+        }
+        editing?.let { index -> Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Label("Edit prompt · ${messages.drop(index).count { it.role == "user" }} turn akan diganti", Modifier.weight(1f), color = Muted, size = 12)
+            QuietControl("Batal edit", !state.busy) {
+                editing = null; prompt = previousDraft
+                engine.run { saveDraft(previousDraft) }
+            }
+        } }
+        Composer(engine, state, prompt, { prompt = it.take(32_000) }, {
+            if (editing != null) confirmEdit = true else {
+                val text = prompt
+                engine.run { saveDraft(text); send(text) }
+            }
+        }, budget)
     }
     }
+    if (confirmEdit) Dialog(onDismissRequest = { confirmEdit = false }) { Card {
+        Label("Revert dan kirim ulang?", size = 18)
+        Label(engine.visibleText(messages.getOrNull(editing ?: -1)?.text.orEmpty()).take(120), color = Muted, size = 12)
+        Label("Prompt ini dan seluruh turn setelahnya akan dihapus dari percakapan yang sama. File workspace tidak akan dikembalikan.")
+        QuietControl("Revert & kirim ulang", !state.busy && editing != null && prompt.isNotBlank(), selected = true) {
+            val index = editing!!; val text = prompt; val originalTurn = messages.getOrNull(index)?.nativeTurnId
+            confirmEdit = false
+            engine.run {
+                try { editAndResend(index, text, confirmed = true) }
+                finally { if (this.state.value.session?.messages?.getOrNull(index)?.nativeTurnId != originalTurn) editing = null }
+            }
+        }
+        QuietControl("Batal") { confirmEdit = false }
+    } }
 }
 
 @Composable private fun MarkdownMessage(text: String) {
-    val clipboard = LocalClipboardManager.current
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         markdownBlocks(text).forEach { block ->
             if (block.kind == "code") Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(12.dp)).border(1.dp, Border, RoundedCornerShape(12.dp))) {
                 Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Label(block.language.ifBlank { "code" }, Modifier.weight(1f), color = Muted, size = 12)
-                    QuietControl("Salin") { clipboard.setText(AnnotatedString(block.text)) }
+                    CopyAction(block.text)
                 }
                 SelectionContainer(Modifier.horizontalScroll(rememberScrollState()).padding(12.dp)) { Label(block.text, mono = true, size = 13) }
             } else SelectionContainer {
@@ -122,6 +168,7 @@ private fun inlineText(text: String): AnnotatedString = buildAnnotatedString {
             if (open) {
                 Label(listOfNotNull(tool.exitCode?.let { "Exit $it" }, tool.durationMs?.let { "$it ms" }).joinToString(" · "), color = Muted, size = 11)
                 SelectionContainer(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(bottom = 12.dp)) { Label(tool.output.ifBlank { "Tidak ada output native." }, mono = true, size = 12) }
+                CopyAction(tool.output)
             }
         } }
     }
@@ -146,17 +193,18 @@ private fun inlineText(text: String): AnnotatedString = buildAnnotatedString {
     val session = state.session
     val model = state.nativeModels.find { it.model == session?.selectedModel }
     Column(Modifier.widthIn(max = 712.dp).fillMaxWidth().heightIn(max = budget.composer.dp).padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
-        if (prompt.startsWith("/")) QuietControl("Compact thread · aksi native", !state.busy && session?.threadId != null) { engine.run { compactNative() }; onText("") }
+        if (prompt.trimStart().startsWith("/")) Label("Slash command belum tersedia. Compact ada di menu percakapan.", color = Muted, size = 11)
         if (prompt.contains("@")) Label("@file belum tersedia; isi file tidak disisipkan otomatis.", color = Muted, size = 11)
+        sendUnavailableReason(session, false)?.let { Label(it, color = Muted, size = 11) }
         Column(Modifier.weight(1f, fill = false).fillMaxWidth().background(Elevated, RoundedCornerShape(24.dp)).border(1.dp, Border, RoundedCornerShape(24.dp)).padding(start = 14.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
-            BasicTextField(prompt, onText, modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = budget.input.dp).padding(end = 6.dp),
+            BasicTextField(prompt, onText, enabled = !state.busy, modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = budget.input.dp).padding(end = 6.dp),
                 textStyle = TextStyle(color = Ink, fontSize = 16.sp, lineHeight = 24.sp), cursorBrush = SolidColor(Ink),
                 decorationBox = { inner -> Box { if (prompt.isEmpty()) Label("Kirim pesan ke Coding Sachet", color = Muted, size = 16); inner() } })
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 QuietControl(model?.label ?: session?.selectedModel ?: state.provider.model, !state.busy, modifier = Modifier.weight(1f)) { menu = "Model" }
-                QuietControl(session?.effort ?: "Effort", !state.busy && model != null) { menu = "Effort" }
+                QuietControl(session?.effort ?: "Effort default", !state.busy && model?.efforts?.isNotEmpty() == true) { menu = "Effort" }
                 QuietControl(if (session?.mode == "plan") "Plan" else "Build", !state.busy && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) { menu = "Mode" }
-                IconControl(if (state.busy) "stop" else "send", if (state.busy) "Hentikan task" else "Kirim pesan", state.busy || (prompt.isNotBlank() && state.runtimeReady && session != null && !prompt.trimStart().startsWith("/")), primary = true) {
+                IconControl(if (state.busy) "stop" else "send", if (state.busy) "Hentikan task" else "Kirim pesan", state.busy || (prompt.isNotBlank() && state.runtimeReady && sendUnavailableReason(session, false) == null && !prompt.trimStart().startsWith("/")), primary = true) {
                     if (state.busy) engine.run { stop() } else send()
                 }
             }

@@ -5,6 +5,17 @@ import kotlinx.serialization.json.Json
 import kotlin.test.*
 
 class ChatHistoryTest {
+    @Test fun messageControlsExplainNativeGatingAndRecovery() {
+        val local = ChatSession("session", "project")
+        assertNotNull(nativeActionUnavailableReason(local, "thread/name/set", emptySet(), false))
+        assertNotNull(sendUnavailableReason(local.copy(archived = true), false))
+        val native = local.copy(threadId = "thread")
+        assertNull(nativeActionUnavailableReason(native, "thread/name/set", setOf("thread/name/set"), false))
+        assertNotNull(nativeActionUnavailableReason(native, "thread/name/set", setOf("thread/name/set"), true))
+        val pending = native.copy(pendingRevert = PendingRevert("thread", "turn", 0))
+        assertNotNull(sendUnavailableReason(pending, false))
+        assertNotNull(nativeActionUnavailableReason(pending, "thread/name/set", setOf("thread/name/set"), false))
+    }
     @Test fun legacySessionsRemainReadableAndCannotGuessTurnIdentity() {
         val session = Json.decodeFromString<ChatSession>("""{"id":"old","project":"demo","threadId":"t","messages":[{"role":"user","text":"hello"}]}""")
         assertEquals("hello", chatTitle(session))

@@ -97,6 +97,8 @@ class MainActivity : ComponentActivity() {
     var changes by remember { mutableStateOf("") }
     var restoreConfirm by remember { mutableStateOf(false) }
     var deleteConfirm by remember { mutableStateOf<ChatSession?>(null) }
+    var renameTarget by remember { mutableStateOf<ChatSession?>(null) }
+    var renamedTitle by remember { mutableStateOf("") }
     var cleanupConfirm by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val importZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -122,9 +124,9 @@ class MainActivity : ComponentActivity() {
             else -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconControl("menu", "Buka navigasi") { drawer = true }
-                    Column(Modifier.weight(1f)) { Label("Coding Sachet", size = 16); Label(state.session?.project ?: "Pilih proyek", color = Muted, size = 11) }
+                    Column(Modifier.weight(1f)) { Label(state.session?.let { engine.visibleText(chatTitle(it)) } ?: "Coding Sachet", size = 16); Label(state.session?.project ?: "Pilih proyek", color = Muted, size = 11) }
                     StatusDot(state) { detail = true }
-                    IconControl("plus", "Chat baru", !state.busy && state.session != null) { engine.run { newChat(state.session!!.project) } }
+                    IconControl("plus", "Chat baru", !state.busy && state.session != null) { engine.run { newChat(state.session!!.project); screen = "Chat" } }
                     IconControl("more", "Menu percakapan") { overflow = true }
                 }
                 if (screen != "Chat") QuietControl("Kembali ke chat") { screen = "Chat" }
@@ -156,44 +158,57 @@ class MainActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .6f)).clickable { drawer = false })
             Column(Modifier.fillMaxHeight().widthIn(max = 320.dp).background(Panel).padding(18.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Label("Coding Sachet", size = 20)
-                QuietControl("Settings", !state.busy) { settings = true; drawer = false }
+                QuietControl("Chat baru", !state.busy && state.session != null) { engine.run { newChat(state.session!!.project); screen = "Chat"; drawer = false } }
+                ChatHistoryBrowser(engine, state, open = { session -> engine.run { select(session); screen = "Chat"; drawer = false } }, menu = { historyMenu = it })
+                Label("Proyek", color = Muted)
                 Field("Proyek baru / nama tujuan impor ZIP", projectName, { projectName = it }, enabled = !state.busy)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Action("Buat", !state.busy) { engine.run { newProject(projectName); drawer = false } }
                     Action("Impor ZIP", !state.busy && projectName.isNotBlank()) { importZip.launch(arrayOf("application/zip", "application/octet-stream")); drawer = false }
                 }
-                Label("Proyek", color = Muted)
                 Action("Setup coding tools", state.runtimeReady && !state.busy && state.session != null) { engine.run { setupTools(); drawer = false } }
                 Label("Setup tools mengunduh paket Ubuntu (git, curl, Python, ripgrep, patch).", color = Muted, size = 11)
-                state.projects.forEach { project -> Action(project, !state.busy) { engine.run { newChat(project); drawer = false } } }
-                Label("Riwayat percakapan", color = Muted)
-                state.history.forEach { session ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        QuietControl(session.messages.firstOrNull()?.text?.take(60) ?: "${session.project} · Chat baru", !state.busy, selected = session.id == state.session?.id, modifier = Modifier.weight(1f)) { engine.run { select(session); drawer = false } }
-                        IconControl("more", "Opsi chat ${session.project}", !state.busy) { historyMenu = session }
-                    }
-                }
+                state.projects.forEach { project -> Action(project, !state.busy) { engine.run { newChat(project); screen = "Chat"; drawer = false } } }
+                QuietControl("Pengaturan", !state.busy) { settings = true; drawer = false }
                 Action("Bersihkan snapshot tak terpakai…", !state.busy) { cleanupConfirm = true }
                 Action("Tutup") { drawer = false }
             }
         }
     }
-    if (overflow) Dialog(onDismissRequest = { overflow = false }) { Card {
+    if (overflow) Dialog(onDismissRequest = { overflow = false }) { Column(Modifier.heightIn(max = 560.dp).background(Panel, RoundedCornerShape(14.dp)).padding(14.dp).verticalScroll(rememberScrollState())) {
         listOf("Chat", "Files", "Changes").forEach { target -> QuietControl(target, !state.busy || target == "Chat") { screen = target; overflow = false } }
+        state.session?.let { session ->
+            ChatLifecycleActions(engine, state, session,
+                rename = { renameTarget = session; renamedTitle = engine.visibleText(chatTitle(session)); overflow = false },
+                delete = { deleteConfirm = session; overflow = false }, close = { overflow = false })
+            QuietControl("Compact context", !state.busy && session.threadId != null && session.pendingRevert == null && !session.archived) { engine.run { compactNative(); overflow = false } }
+        }
         QuietControl("Koneksi dan aktivitas") { detail = true; overflow = false }
         QuietControl(if (dark) "Tema terang" else "Tema gelap") { toggleTheme(); overflow = false }
     } }
-    historyMenu?.let { session -> Dialog(onDismissRequest = { historyMenu = null }) { Card {
-        Label(session.project)
-        QuietControl("Hapus chat…", !state.busy) { deleteConfirm = session; historyMenu = null }
+    historyMenu?.let { selected ->
+        val session = state.history.find { it.id == selected.id } ?: selected
+        Dialog(onDismissRequest = { historyMenu = null }) { Column(Modifier.heightIn(max = 560.dp).background(Panel, RoundedCornerShape(14.dp)).padding(14.dp).verticalScroll(rememberScrollState())) {
+        Label(engine.visibleText(chatTitle(session)), size = 18)
+        Label(session.project, color = Muted, size = 12)
+        ChatLifecycleActions(engine, state, session,
+            rename = { renameTarget = session; renamedTitle = engine.visibleText(chatTitle(session)); historyMenu = null },
+            delete = { deleteConfirm = session; historyMenu = null }, close = { historyMenu = null })
         QuietControl("Batal") { historyMenu = null }
+    } } }
+    renameTarget?.let { session -> Dialog(onDismissRequest = { renameTarget = null }) { Card {
+        Label("Ubah judul", size = 18)
+        Field("Judul chat", renamedTitle, { renamedTitle = it.take(200) }, enabled = !state.busy)
+        QuietControl("Simpan", !state.busy && renamedTitle.isNotBlank()) { engine.run { renameSession(session.id, renamedTitle); renameTarget = null } }
+        QuietControl("Batal", !state.busy) { renameTarget = null }
     } } }
     if (detail) Dialog(onDismissRequest = { detail = false }) { Card {
         Label("Koneksi", size = 18)
         Label("Engine: Codex CLI 0.174.0\nBridge: ${state.bridge}\nProvider: ${state.providerLink}\nEndpoint: ${state.provider.baseUrl}\nStream: ${if(state.providerLink == LinkState.STREAMING) "aktif" else "idle"}\nEvent terakhir: ${state.lastEvent?.let { DateFormat.getTimeInstance().format(Date(it)) } ?: "belum ada"}", mono = true, size = 12)
         Label("Hijau hanya sesudah delta Responses diterima. Error tool/test tidak otomatis berarti jaringan putus.", color = Muted, size = 12)
         Action("Reconnect", !state.busy) { engine.run { disconnect(); connect() } }
-        Action("Disconnect") { engine.run { disconnect() } }
+        if (state.busy) Action("Stop") { engine.run { stop() } }
+        else Action("Disconnect") { engine.run { disconnect() } }
         state.activity.takeLast(8).forEach { Label("${it.kind}: ${it.detail}", mono = true, size = 11) }
         Action("Tutup") { detail = false }
     } }
@@ -209,7 +224,7 @@ class MainActivity : ComponentActivity() {
         Action("Batal") { restoreConfirm = false }
     } }
     deleteConfirm?.let { session -> Dialog(onDismissRequest = { deleteConfirm = null }) { Card {
-        Label("Hapus chat ${session.project}?")
+        Label("Hapus “${engine.visibleText(chatTitle(session))}”?")
         Label("Riwayat chat ini dihapus permanen. File proyek tetap disimpan. Snapshot dapat dibersihkan secara terpisah.", color = Muted)
         Action("Hapus chat", !state.busy, accent = true) { deleteConfirm = null; engine.run { deleteSession(session.id, confirmed = true) } }
         Action("Batal") { deleteConfirm = null }

@@ -78,12 +78,15 @@ class TestHost : EngineHost {
     var closeEntered: CountDownLatch? = null
     var closeRelease: CountDownLatch? = null
     var saves = 0
+    var saveEntered: CompletableDeferred<Unit>? = null
+    var saveRelease: CompletableDeferred<Unit>? = null
     var foreground = false
     val workEvents = mutableListOf<Boolean>()
     override suspend fun provider() = Provider(model = "test") to "test-key"
     override suspend fun saveProvider(provider: Provider, key: String) = Unit
     override suspend fun models(provider: Provider, key: String) = listOf("test")
     override suspend fun save(session: ChatSession) {
+        saveEntered?.complete(Unit); saveRelease?.await()
         if (failSave) throw IOException("disk full")
         store?.save(session)
         require(Json.encodeToString(ChatSession.serializer(), session).toByteArray().size <= 8 * 1024 * 1024)
