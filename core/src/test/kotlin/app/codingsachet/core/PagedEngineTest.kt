@@ -7,12 +7,16 @@ import kotlin.test.*
 
 class SqlHost(private val delegate: TestHost, private val repo: SqlSessionRepository) : EngineHost by delegate {
     override suspend fun save(session: ChatSession) { repo.save(session) }
-    override suspend fun commit(session: ChatSession, truncateAt: Int?): ChatSession = repo.save(session, truncateAt)
+    override suspend fun commit(session: ChatSession, truncateAt: Int?, tools: List<NativeTool>): ChatSession = repo.save(session, truncateAt, tools)
     override suspend fun history() = repo.history()
     override suspend fun loadSession(id: String, before: Int?) = repo.load(id, before)
     override suspend fun messageAt(id: String, index: Int) = repo.messageAt(id, index)
     override suspend fun deleteSession(id: String) { repo.delete(id) }
     override suspend fun snapshotReferences() = repo.snapshotReferences()
+    override suspend fun toolCounts(id: String) = repo.toolCounts(id)
+    override suspend fun toolSummary(id: String, thread: String, turn: String) = repo.toolSummary(id, thread, turn)
+    override suspend fun toolPage(id: String, thread: String, turn: String, before: Int?) = repo.toolPage(id, thread, turn, before)
+    override suspend fun tool(id: String, thread: String, turn: String, item: String) = repo.tool(id, thread, turn, item)
 }
 
 class PagedEngineTest {
@@ -82,5 +86,23 @@ class PagedEngineTest {
         assertEquals("recoverable", recovered.draft)
         assertEquals("visible-109", recovered.messages.last().text)
         assertTrue(transport.processes.flatMap { it.requests }.none { it["method"]?.jsonPrimitive?.content in setOf("thread/revert", "turn/start") })
+    }
+    @Test fun toolBurstSurvivesCompletionAndReloadWithoutTheLiveHundredItemLimit() = fixture { engine, transport, repo ->
+        engine.send("tools")
+        val process = transport.processes.last()
+        repeat(120) { index -> process.emit(buildJsonObject {
+            put("method", "item/completed"); putJsonObject("params") {
+                put("threadId", "native-thread"); put("turnId", "replacement")
+                putJsonObject("item") { put("id", "tool-$index"); put("type", "commandExecution"); put("command", "visible-command"); put("status", "completed") }
+            }
+        }.toString()) }
+        process.emit("""{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"replacement","status":"completed"}}}""")
+        waitForCondition(15_000) { !engine.state.value.busy }
+        assertEquals(120, repo.toolCounts("long")["replacement"])
+        assertTrue(engine.state.value.tools.size <= 100)
+        engine.disconnect(); engine.select(repo.history().single())
+        assertEquals(120, engine.state.value.toolCounts["replacement"])
+        assertEquals(50, engine.toolPage("native-thread", "replacement").items.size)
+        assertEquals(120, engine.toolPage("native-thread", "replacement").summary.completed)
     }
 }

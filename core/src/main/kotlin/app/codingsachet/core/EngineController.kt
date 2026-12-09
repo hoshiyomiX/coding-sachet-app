@@ -18,6 +18,7 @@ data class AppState(
     val nativeModels: List<NativeModel> = emptyList(), val nativeModes: Set<String> = emptySet(),
     val nativeInfo: String = "Hubungkan bridge untuk memuat kemampuan native.",
     val tools: List<NativeTool> = emptyList(), val userInput: NativeInput? = null,
+    val toolCounts: Map<String, Int> = emptyMap(),
     val nativeThreadMethods: Set<String> = emptySet(),
     val searchResults: List<ChatSession> = emptyList(), val searchCursor: String? = null,
     val searchTerm: String = "", val searchArchived: Boolean = false,
@@ -34,12 +35,16 @@ interface EngineHost {
     suspend fun checkProvider(provider: Provider, key: String, model: String?): ProviderCheck =
         ProviderCheck(models(provider, key), null, "Katalog diterima. Responses belum diuji.")
     suspend fun save(session: ChatSession)
-    suspend fun commit(session: ChatSession, truncateAt: Int? = null): ChatSession { save(session); return session }
+    suspend fun commit(session: ChatSession, truncateAt: Int? = null, tools: List<NativeTool> = emptyList()): ChatSession { save(session); return session }
     suspend fun history(): List<ChatSession>
     suspend fun loadSession(id: String, before: Int? = null): ChatSession? = history().find { it.id == id }?.let {
         if (before == null) it else it.copy(messages = it.messages.take(before), totalMessages = it.messages.size)
     }
     suspend fun messageAt(id: String, index: Int): Message? = loadSession(id)?.let { it.messages.getOrNull(index - it.messageOffset) }
+    suspend fun toolCounts(id: String): Map<String, Int> = emptyMap()
+    suspend fun toolSummary(id: String, thread: String, turn: String): ToolSummary = ToolSummary()
+    suspend fun toolPage(id: String, thread: String, turn: String, before: Int? = null): ToolPage = ToolPage()
+    suspend fun tool(id: String, thread: String, turn: String, item: String): NativeTool? = null
     suspend fun deleteSession(id: String)
     suspend fun snapshotReferences(): Set<String>
     suspend fun install(progress: (String) -> Unit)
@@ -92,6 +97,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var compactSessionId: String? = null
     private var compactAcknowledged = false
     private var compactTerminal: String? = null
+    private val dirtyTools = linkedMapOf<String, NativeTool>()
     init {
         scope.launch {
             try {
@@ -100,9 +106,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     if (session.messages.any { it.partial } || session.interrupted) session.copy(interrupted = true) else session
                 }
                 val current = history.firstOrNull { it.project != "connection-check" }?.let { host.loadSession(it.id) }
+                val counts = current?.let { host.toolCounts(it.id) }.orEmpty()
                 mutable.update { it.copy(loading = false, configured = key.isNotEmpty(), provider = provider,
                     projects = workspace.projects(), history = history, session = current,
-                    selectedProject = current?.project, runtimeReady = host.ready) }
+                    selectedProject = current?.project, toolCounts = counts, runtimeReady = host.ready) }
             } catch (e: Exception) { mutable.update { it.copy(loading = false, error = "Pemuatan pengaturan/riwayat gagal. ${safeError(e)}") } }
         }
     }
@@ -282,6 +289,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         persistenceFailed = false
         mutable.update { it.copy(session = session, selectedProject = project, activity = emptyList(), tools = emptyList(), userInput = null) }
         updateHistory(history)
+        refreshToolCounts()
     }
     private suspend fun createChat(project: String) {
         workspace.project(project)
@@ -295,6 +303,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         workspace.project(latest.project); persistenceFailed = false
         mutable.update { it.copy(session = latest, selectedProject = latest.project, activity = emptyList(), tools = emptyList(), userInput = null) }
         updateHistory(history)
+        refreshToolCounts()
     }
     suspend fun deleteSession(id: String, confirmed: Boolean) {
         require(confirmed) { "Konfirmasi penghapusan chat diperlukan" }
@@ -324,9 +333,34 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private fun findSession(id: String): ChatSession = state.value.session?.takeIf { it.id == id }
         ?: state.value.history.find { it.id == id } ?: error("Chat tidak tersedia")
     private suspend fun storeSession(session: ChatSession, truncateAt: Int? = null): ChatSession = saveLock.withLock {
-        val saved = host.commit(session, truncateAt); persistenceFailed = false
+        val tools = if (taskSessionId == session.id) dirtyTools.toMap() else emptyMap()
+        val saved = host.commit(session, truncateAt, tools.values.toList()); persistenceFailed = false
+        tools.forEach { (key, value) -> if (dirtyTools[key] == value) dirtyTools.remove(key) }
         updateHistory(host.history(), saved)
+        refreshToolCounts()
         saved
+    }
+    private suspend fun refreshToolCounts() {
+        val id = state.value.session?.id
+        val counts = id?.let { host.toolCounts(it) }.orEmpty()
+        if (state.value.session?.id == id) mutable.update { it.copy(toolCounts = counts) }
+    }
+    suspend fun toolPage(thread: String, turn: String, before: Int? = null): ToolPage {
+        val id = state.value.session?.id ?: return ToolPage()
+        val saved = host.toolPage(id, thread, turn, before)
+        if (saved.total > 0) return saved
+        val live = state.value.tools.filter { it.threadId == thread && it.turnId == turn }
+        return ToolPage(live, toolSummary(live))
+    }
+    suspend fun toolSummary(thread: String, turn: String): ToolSummary {
+        val id = state.value.session?.id ?: return ToolSummary()
+        val saved = host.toolSummary(id, thread, turn)
+        return if (saved.total > 0) saved else toolSummary(state.value.tools.filter { it.threadId == thread && it.turnId == turn })
+    }
+    private suspend fun recordTool(tool: NativeTool, client: RpcClient) {
+        val key = "${tool.threadId}/${tool.turnId}/${tool.id}"
+        dirtyTools[key] = tool
+        if (dirtyTools.size >= 50) persist(refreshHistory = false) else checkpoint(client)
     }
     private fun mergeStorage(snapshot: ChatSession, saved: ChatSession) {
         if (saved.storageRevision == 0L) return
@@ -532,12 +566,17 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     private suspend fun persist(refreshHistory: Boolean = true) = saveLock.withLock {
         if (persistenceFailed) return@withLock
-        try { state.value.session?.let { snapshot -> mergeStorage(snapshot, host.commit(snapshot)) } }
+        try { state.value.session?.let { snapshot ->
+            val tools = dirtyTools.toMap()
+            mergeStorage(snapshot, host.commit(snapshot, tools = tools.values.toList()))
+            tools.forEach { (key, value) -> if (dirtyTools[key] == value) dirtyTools.remove(key) }
+        } }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { persistenceFailed = true; throw e }
         if (refreshHistory) {
             updateHistory(host.history())
         }
+        refreshToolCounts()
     }
     private fun connectionFailure(client: RpcClient, error: Throwable) {
         scope.launch {
@@ -642,6 +681,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             } finally {
                 mutable.update { it.copy(busy = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet(), nativeThreadMethods = emptySet()) }
                 taskSessionId = null; taskSnapshotId = null; closingOperation = null; host.stopService(); shuttingDown = false
+                dirtyTools.clear()
                 taskThreadId = null; acceptedTurnId = null; pendingTurnEvents.clear(); pendingEventChars = 0
                 compactSessionId = null; compactAcknowledged = false; compactTerminal = null
             }
@@ -880,8 +920,12 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             }
             "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta" -> {
                 val id = params["itemId"]?.jsonPrimitive?.content ?: return
-                val delta = params["delta"]?.jsonPrimitive?.content.orEmpty().let { if (apiKey.isEmpty()) it else it.replace(apiKey, "[redacted]") }
-                mutable.update { it.copy(tools = NativeChat.delta(it.tools, id, delta).map { tool -> tool.copy(output = if (apiKey.isEmpty()) tool.output else tool.output.replace(apiKey, "[redacted]")) }) }
+                val session = state.value.session ?: return
+                var tools = state.value.tools
+                if (tools.none { it.id == id }) host.tool(session.id, taskThreadId.orEmpty(), acceptedTurnId.orEmpty(), id)?.let { tools = (tools + it).takeLast(100) }
+                val updated = NativeChat.delta(tools, id, params["delta"]?.jsonPrimitive?.content.orEmpty(), apiKey)
+                mutable.update { it.copy(tools = updated) }
+                updated.find { it.id == id }?.let { recordTool(it, client) }
             }
             "item/agentMessage/delta" -> {
                 val delta = params["delta"]?.jsonPrimitive?.content.orEmpty()
@@ -904,8 +948,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     checkpoint(client); return
                 }
                 if (item != null) {
-                    val sanitized = if (apiKey.isEmpty()) item else Json.parseToJsonElement(item.toString().replace(apiKey, "[redacted]")).jsonObject
-                    mutable.update { it.copy(tools = NativeChat.item(it.tools, sanitized)) }
+                    val complete = if (method == "item/completed" && item["status"] == null) JsonObject(item + ("status" to JsonPrimitive(if (item["success"]?.jsonPrimitive?.booleanOrNull == false || item["error"] is JsonObject) "failed" else "completed"))) else item
+                    val previous = state.value.tools
+                    val updated = NativeChat.item(previous, complete, apiKey).map { tool ->
+                        if (tool.id == item["id"]?.jsonPrimitive?.contentOrNull) tool.copy(threadId = taskThreadId.orEmpty(), turnId = acceptedTurnId.orEmpty(), messagePosition = taskMessageIndex ?: -1) else tool
+                    }
+                    mutable.update { it.copy(tools = updated) }
+                    updated.find { it.id == item["id"]?.jsonPrimitive?.contentOrNull }?.let { recordTool(it, client) }
                 }
                 val kind = item?.get("type")?.jsonPrimitive?.content ?: "activity"
                 val status = item?.get("status")?.jsonPrimitive?.content

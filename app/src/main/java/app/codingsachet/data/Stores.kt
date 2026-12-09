@@ -68,9 +68,13 @@ class Stores(private val context: Context) {
         }
     }
     suspend fun save(session: ChatSession) { commit(session) }
-    suspend fun commit(session: ChatSession, truncateAt: Int? = null): ChatSession = withContext(Dispatchers.IO) { sessions.save(session, truncateAt) }
+    suspend fun commit(session: ChatSession, truncateAt: Int? = null, tools: List<NativeTool> = emptyList()): ChatSession = withContext(Dispatchers.IO) { sessions.save(session, truncateAt, tools) }
     suspend fun loadSession(id: String, before: Int? = null): ChatSession? = withContext(Dispatchers.IO) { sessions.load(id, before) }
     suspend fun messageAt(id: String, index: Int): Message? = withContext(Dispatchers.IO) { sessions.messageAt(id, index) }
+    suspend fun toolCounts(id: String) = withContext(Dispatchers.IO) { sessions.toolCounts(id) }
+    suspend fun toolSummary(id: String, thread: String, turn: String) = withContext(Dispatchers.IO) { sessions.toolSummary(id, thread, turn) }
+    suspend fun toolPage(id: String, thread: String, turn: String, before: Int?) = withContext(Dispatchers.IO) { sessions.toolPage(id, thread, turn, before) }
+    suspend fun tool(id: String, thread: String, turn: String, item: String) = withContext(Dispatchers.IO) { sessions.tool(id, thread, turn, item) }
     suspend fun history(): List<ChatSession> = withContext(Dispatchers.IO) { sessions.history() }
     suspend fun deleteSession(id: String) { withContext(Dispatchers.IO) { sessions.delete(id) } }
     suspend fun snapshotReferences(): Set<String> = withContext(Dispatchers.IO) { sessions.snapshotReferences() }

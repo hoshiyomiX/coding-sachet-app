@@ -63,7 +63,10 @@ import kotlinx.coroutines.launch
                 }
                 if (state.session?.interrupted == true && !state.busy) item { Label("Task terputus. Periksa Changes sebelum melanjutkan.", color = Muted, size = 12) }
                 itemsIndexed(messages, key = { index, message -> message.localId.ifEmpty { "message-${state.session?.messageOffset ?: 0}-$index" } }) { index, message ->
-                    if (index == toolInsertionIndex(messages.map { it.role }) && state.tools.isNotEmpty()) ToolGroup(state.tools)
+                    val turn = message.nativeTurnId
+                    val thread = message.nativeThreadId
+                    if (message.role == "assistant" && turn != null && thread != null &&
+                        ((state.toolCounts[turn] ?: 0) > 0 || state.tools.any { it.turnId == turn && it.threadId == thread })) ToolActivity(engine, state, thread, turn)
                     val shown = engine.visibleText(message.text)
                     if (message.role == "user") Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
                         SelectionContainer(Modifier.fillMaxWidth(.88f).background(Elevated, RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 12.dp)) { Label(shown, size = 15) }
@@ -80,7 +83,6 @@ import kotlinx.coroutines.launch
                         CopyAction(displayedMessageText(shown))
                     }
                 }
-                if (toolInsertionIndex(messages.map { it.role }) == messages.size && state.tools.isNotEmpty()) item { ToolGroup(state.tools) }
                 if ((state.session?.messageOffset ?: 0) + messages.size < (state.session?.totalMessages ?: 0)) item(key = "latest") {
                     QuietControl("Buka pesan terbaru", !state.busy && editing == null && state.session?.requiresHistoryRecovery != true) {
                         follow = true; engine.run { loadLatestMessages() }
@@ -178,22 +180,6 @@ private fun inlineText(text: String): AnnotatedString = buildAnnotatedString {
         start = match.range.last + 1
     }
     append(text.substring(start))
-}
-
-@Composable private fun ToolGroup(tools: List<NativeTool>) {
-    var expanded by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().border(1.dp, Border, RoundedCornerShape(12.dp)).padding(horizontal = 10.dp)) {
-        QuietControl("${if (expanded) "▾" else "▸"} Aktivitas · ${tools.size} item · ${tools.last().status}") { expanded = !expanded }
-        if (expanded) tools.forEach { tool -> key(tool.id) {
-            var open by remember { mutableStateOf(false) }
-            QuietControl("${tool.title.take(80)} · ${tool.status}") { open = !open }
-            if (open) {
-                Label(listOfNotNull(tool.exitCode?.let { "Exit $it" }, tool.durationMs?.let { "$it ms" }).joinToString(" · "), color = Muted, size = 11)
-                SelectionContainer(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(bottom = 12.dp)) { Label(tool.output.ifBlank { "Tidak ada output native." }, mono = true, size = 12) }
-                CopyAction(tool.output)
-            }
-        } }
-    }
 }
 
 @Composable private fun NativeQuestions(engine: Engine, input: NativeInput, answers: Map<String, String>, onAnswer: (String, String) -> Unit) {

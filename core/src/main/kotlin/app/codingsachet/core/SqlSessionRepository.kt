@@ -9,12 +9,14 @@ import kotlinx.serialization.json.Json
 class SqlSessionRepository(private val db: SqlDriver) {
     private val json = Json { ignoreUnknownKeys = true }
     init {
-        check(db.query("PRAGMA user_version").single()[0]!!.toInt() in 0..1) { "Versi database riwayat belum didukung" }
+        check(db.query("PRAGMA user_version").single()[0]!!.toInt() in 0..2) { "Versi database riwayat belum didukung" }
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,metadata TEXT NOT NULL,revision INTEGER NOT NULL,count INTEGER NOT NULL,bytes INTEGER NOT NULL,activity INTEGER NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS messages(session TEXT NOT NULL,position INTEGER NOT NULL,local_id TEXT NOT NULL,data TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session,position),UNIQUE(session,local_id),FOREIGN KEY(session) REFERENCES sessions(id) ON DELETE CASCADE)")
         db.execute("CREATE TABLE IF NOT EXISTS migrated(id TEXT PRIMARY KEY)")
-        db.execute("PRAGMA user_version=1")
+        db.execute("CREATE TABLE IF NOT EXISTS tools(seq INTEGER PRIMARY KEY AUTOINCREMENT,session TEXT NOT NULL,thread_id TEXT NOT NULL,turn_id TEXT NOT NULL,item_id TEXT NOT NULL,position INTEGER NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL,bytes INTEGER NOT NULL,UNIQUE(session,thread_id,turn_id,item_id),FOREIGN KEY(session) REFERENCES sessions(id) ON DELETE CASCADE)")
+        db.execute("CREATE INDEX IF NOT EXISTS tools_turn ON tools(session,thread_id,turn_id,seq)")
+        db.execute("PRAGMA user_version=2")
     }
     private fun id(value: String) { require(value.matches(Regex("[a-zA-Z0-9-]{1,100}"))) { "ID sesi tidak valid" } }
     private fun metadata(id: String) = db.query("SELECT metadata,revision,count,bytes FROM sessions WHERE id=?", listOf(id)).singleOrNull()
@@ -42,8 +44,8 @@ class SqlSessionRepository(private val db: SqlDriver) {
         return db.query("SELECT data FROM messages WHERE session=? AND position=?", listOf(id, index.toString())).singleOrNull()
             ?.let { json.decodeFromString<Message>(it[0]!!) }
     }
-    @Synchronized fun save(session: ChatSession, truncateAt: Int? = null): ChatSession = db.transaction {
-        saveRows(session, truncateAt)
+    @Synchronized fun save(session: ChatSession, truncateAt: Int? = null, tools: List<NativeTool> = emptyList()): ChatSession = db.transaction {
+        saveRows(session, truncateAt).also { if (tools.isNotEmpty()) writeTools(session.id, tools) }
     }
     private fun saveRows(session: ChatSession, truncateAt: Int?): ChatSession {
         id(session.id)
@@ -73,7 +75,10 @@ class SqlSessionRepository(private val db: SqlDriver) {
             listOf(session.id, meta, saved.storageRevision.toString(), count.toString(), "0", session.lastActivityAt.toString()))
         else db.execute("UPDATE sessions SET metadata=?,revision=?,count=?,activity=? WHERE id=?",
             listOf(meta, saved.storageRevision.toString(), count.toString(), session.lastActivityAt.toString(), session.id))
-        if (truncateAt != null) db.execute("DELETE FROM messages WHERE session=? AND position>=?", listOf(session.id, truncateAt.toString()))
+        if (truncateAt != null) {
+            db.execute("DELETE FROM messages WHERE session=? AND position>=?", listOf(session.id, truncateAt.toString()))
+            db.execute("DELETE FROM tools WHERE session=? AND position>=?", listOf(session.id, truncateAt.toString()))
+        }
         val oldRows = db.query("SELECT position,data FROM messages WHERE session=? AND position>=? AND position<?", listOf(session.id, session.messageOffset.toString(), end.toString())).associate { it[0]!!.toInt() to it[1]!! }
         messages.forEachIndexed { index, message ->
             val position = session.messageOffset + index
@@ -82,10 +87,54 @@ class SqlSessionRepository(private val db: SqlDriver) {
             if (oldRows[position] != data) db.execute("INSERT OR REPLACE INTO messages(session,position,local_id,data,bytes) VALUES(?,?,?,?,?)",
                 listOf(session.id, position.toString(), message.localId, data, data.toByteArray().size.toString()))
         }
-        val bytes = db.query("SELECT coalesce(sum(bytes),0) FROM messages WHERE session=?", listOf(session.id)).single()[0]!!.toLong() + meta.toByteArray().size
-        require(bytes <= MAX_SESSION_BYTES) { "Riwayat lokal mencapai 256 MiB; ekspor atau buat chat baru" }
-        db.execute("UPDATE sessions SET bytes=? WHERE id=?", listOf(bytes.toString(), session.id))
+        updateBudget(session.id, meta.toByteArray().size)
         return saved
+    }
+    private fun updateBudget(id: String, metadataBytes: Int = metadata(id)!![0]!!.toByteArray().size) {
+        val bytes = db.query("SELECT coalesce(sum(bytes),0) FROM messages WHERE session=?", listOf(id)).single()[0]!!.toLong() +
+            db.query("SELECT coalesce(sum(bytes),0) FROM tools WHERE session=?", listOf(id)).single()[0]!!.toLong() + metadataBytes
+        require(bytes <= MAX_SESSION_BYTES) { "Riwayat lokal mencapai 256 MiB; ekspor atau buat chat baru" }
+        db.execute("UPDATE sessions SET bytes=? WHERE id=?", listOf(bytes.toString(), id))
+    }
+    @Synchronized fun saveTools(id: String, tools: List<NativeTool>) = db.transaction { writeTools(id, tools) }
+    private fun writeTools(id: String, tools: List<NativeTool>) {
+        val count = metadata(id)?.get(2)?.toInt() ?: error("Chat tidak tersedia")
+        tools.forEach { tool ->
+            require(tool.threadId.isNotBlank() && tool.turnId.isNotBlank() && tool.id.isNotBlank() && tool.messagePosition in 0 until count) { "Identitas aktivitas native tidak lengkap" }
+            val data = json.encodeToString(tool.copy(pendingOutput = ""))
+            require(data.toByteArray().size <= 128 * 1024) { "Aktivitas tool terlalu besar" }
+            val key = listOf(id, tool.threadId, tool.turnId, tool.id)
+            val old = db.query("SELECT seq,data FROM tools WHERE session=? AND thread_id=? AND turn_id=? AND item_id=?", key).singleOrNull()
+            if (old == null) db.execute("INSERT INTO tools(session,thread_id,turn_id,item_id,position,status,data,bytes) VALUES(?,?,?,?,?,?,?,?)",
+                key + listOf(tool.messagePosition.toString(), tool.status, data, data.toByteArray().size.toString()))
+            else if (old[1] != data) db.execute("UPDATE tools SET position=?,status=?,data=?,bytes=? WHERE seq=?",
+                listOf(tool.messagePosition.toString(), tool.status, data, data.toByteArray().size.toString(), old[0]))
+        }
+        updateBudget(id)
+    }
+    @Synchronized fun toolCounts(id: String, thread: String? = null): Map<String, Int> =
+        db.query("SELECT turn_id,count(*) FROM tools WHERE session=?" + (if (thread == null) "" else " AND thread_id=?") + " GROUP BY turn_id",
+            listOfNotNull(id, thread)).associate { it[0]!! to it[1]!!.toInt() }
+    @Synchronized fun tool(id: String, thread: String, turn: String, item: String): NativeTool? =
+        db.query("SELECT data FROM tools WHERE session=? AND thread_id=? AND turn_id=? AND item_id=?", listOf(id, thread, turn, item)).singleOrNull()?.let { json.decodeFromString<NativeTool>(it[0]!!) }
+    @Synchronized fun toolSummary(id: String, thread: String, turn: String): ToolSummary {
+        val key = listOf(id, thread, turn)
+        val counts = db.query("SELECT status,count(*) FROM tools WHERE session=? AND thread_id=? AND turn_id=? GROUP BY status", key)
+        var summary = ToolSummary()
+        counts.forEach { row -> val count = row[1]!!.toInt(); summary = when (row[0]) {
+            "completed" -> summary.copy(completed = summary.completed + count)
+            "failed", "declined", "cancelled", "interrupted" -> summary.copy(failed = summary.failed + count)
+            else -> summary.copy(running = summary.running + count)
+        } }
+        return summary
+    }
+    @Synchronized fun toolPage(id: String, thread: String, turn: String, before: Int? = null): ToolPage {
+        val key = listOf(id, thread, turn)
+        val summary = toolSummary(id, thread, turn)
+        val rows = db.query("SELECT seq,data FROM tools WHERE session=? AND thread_id=? AND turn_id=? AND seq<? ORDER BY seq DESC LIMIT 50", key + (before ?: Int.MAX_VALUE).toString())
+        val oldest = rows.lastOrNull()?.get(0)?.toInt()
+        val more = oldest?.takeIf { db.query("SELECT seq FROM tools WHERE session=? AND thread_id=? AND turn_id=? AND seq<? LIMIT 1", key + it.toString()).isNotEmpty() }
+        return ToolPage(rows.asReversed().map { json.decodeFromString<NativeTool>(it[1]!!) }, summary, more)
     }
     @Synchronized fun delete(id: String) = db.transaction {
         id(id); db.execute("DELETE FROM sessions WHERE id=?", listOf(id))

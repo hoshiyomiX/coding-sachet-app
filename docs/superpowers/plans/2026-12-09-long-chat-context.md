@@ -50,9 +50,9 @@
 **Files:** NativeChat.kt, Models.kt/EngineController.kt/repository; new ToolPresentation.kt/tests; new app ToolActivity.kt; ChatScreen.kt.
 **Interfaces:** NativeTool carries native thread/turn/item identity and truncation metadata; repository persists/loads bounded tool pages; `toolSummary(tools)` returns aggregate status counts.
 
-- [ ] Write failing tests for per-turn persistence, mixed status aggregation, MCP/dynamic visible output parsing, truncation and secret splits; approval/questions remain independently accessible.
-- [ ] Implement stable persisted item updates and bounded paged tool UI with single group expansion and direct item details.
-- [ ] Run full core/app tests and debug compilation, commit.
+- [x] Write failing tests for per-turn persistence, mixed status aggregation, MCP/dynamic visible output parsing, truncation and secret splits; approval/questions remain independently accessible.
+- [x] Implement stable persisted item updates and bounded paged tool UI with single group expansion and direct item details.
+- [x] Run full core/app tests and debug compilation, commit.
 
 ### Task 4: CommonMark/GFM replies
 
