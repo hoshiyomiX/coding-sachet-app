@@ -121,6 +121,27 @@ class EngineTest {
         } finally { engine.disconnect(); discovery.cancelAndJoin() }
         assertFalse(engine.state.value.metadataLoading)
     }
+    @Test fun sendingRemainsAvailableDuringMetadataDiscovery() = fixture { engine, host, _ ->
+        host.holdMethod = "model/list"
+        val discovery = launch { engine.discoverNative() }
+        waitForCondition { host.processes.firstOrNull()?.requests?.any { it["method"]?.jsonPrimitive?.content == "model/list" } == true }
+        val sending = async { runCatching { engine.send("send while models load") } }
+        try {
+            waitForCondition { engine.state.value.busy }
+            assertTrue(engine.state.value.metadataLoading)
+        } finally {
+            engine.disconnect()
+            discovery.cancelAndJoin()
+            sending.cancelAndJoin()
+        }
+    }
+    @Test fun discoveryFailureClearsMetadataLoading() = fixture { engine, host, _ ->
+        host.initializeError = true
+        assertFails { engine.discoverNative() }
+        waitForCondition { host.processes.singleOrNull()?.destroyed == true }
+        assertFalse(engine.state.value.metadataLoading)
+        assertFalse(engine.state.value.busy)
+    }
     @Test fun nativeSelectionSurvivesReconnectAndReachesTurnPayload() = fixture { engine, host, _ ->
         host.nativeMetadata = true
         engine.discoverNative()

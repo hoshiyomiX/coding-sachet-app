@@ -99,34 +99,44 @@ import kotlinx.coroutines.launch
                         QuietControl("Izinkan", selected = true) { engine.run { approve(approval, true) } }
                     }
                 } }
+                state.error?.let { error -> item(key = "error") {
+                    Box(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+                        ErrorNotice(error, engine::clearError)
+                    }
+                } }
+                state.session?.let { session ->
+                    if (session.compaction.phase != "idle" || session.contextUsage != null) item(key = "session-status") {
+                        Column(Modifier.padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (session.compaction.phase != "idle") Label("Compact ${if (session.compaction.automatic) "otomatis" else "native"} · ${session.compaction.phase}", color = Muted, size = 12)
+                            session.contextUsage?.let { usage -> Label("Request terakhir ${usage.lastTokens} token · total sesi ${usage.totalTokens}" +
+                                (usage.modelWindow?.let { " · jendela model $it" } ?: "") + " · bukan ukuran konteks saat ini", color = Muted, size = 11) }
+                        }
+                    }
+                }
+                if (state.session?.requiresHistoryRecovery == true) item(key = "recovery") { Card {
+                    Label("Riwayat native perlu diselaraskan", size = 15)
+                    Label(if (state.session?.pendingResend != null) "Resend mungkin sudah diterima. Periksa riwayat sebelum mengirim lagi; draft edit tetap tersimpan."
+                        else if (state.session?.pendingCompaction != null) "Compact mungkin masih aktif atau sudah selesai. Periksa status native sebelum melanjutkan."
+                        else "Revert mungkin sudah selesai. Pulihkan riwayat sebelum mengirim; draft edit tetap tersimpan.", color = Muted, size = 12)
+                    QuietControl("Pulihkan status native", !state.busy && state.runtimeReady) { engine.run {
+                        if (this.state.value.session?.pendingCompaction != null) recoverCompaction() else recoverRevert()
+                    }; editing = null }
+                } }
+                editing?.let { item(key = "composer-edit") {
+                    Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Label("Edit prompt · semua turn sesudahnya akan diganti", Modifier.weight(1f), color = Muted, size = 12)
+                        QuietControl("Batal edit", !state.busy) {
+                            editing = null; prompt = previousDraft
+                            engine.run { saveDraft(previousDraft) }
+                        }
+                    }
+                } }
                 item(key = "end") { Spacer(Modifier.height(1.dp)) }
             }
             if (!follow && list.canScrollForward) Box(Modifier.align(Alignment.BottomCenter).background(Elevated, RoundedCornerShape(24.dp))) {
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
-        if (state.error != null) Box(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) { ErrorNotice(state.error, engine::clearError) }
-        state.session?.let { session ->
-            if (session.compaction.phase != "idle") Label("Compact ${if (session.compaction.automatic) "otomatis" else "native"} · ${session.compaction.phase}", color = Muted, size = 12)
-            session.contextUsage?.let { usage -> Label("Request terakhir ${usage.lastTokens} token · total sesi ${usage.totalTokens}" +
-                (usage.modelWindow?.let { " · jendela model $it" } ?: "") + " · bukan ukuran konteks saat ini", color = Muted, size = 11) }
-        }
-        if (state.session?.requiresHistoryRecovery == true) Card {
-            Label("Riwayat native perlu diselaraskan", size = 15)
-            Label(if (state.session?.pendingResend != null) "Resend mungkin sudah diterima. Periksa riwayat sebelum mengirim lagi; draft edit tetap tersimpan."
-                else if (state.session?.pendingCompaction != null) "Compact mungkin masih aktif atau sudah selesai. Periksa status native sebelum melanjutkan."
-                else "Revert mungkin sudah selesai. Pulihkan riwayat sebelum mengirim; draft edit tetap tersimpan.", color = Muted, size = 12)
-            QuietControl("Pulihkan status native", !state.busy && state.runtimeReady) { engine.run {
-                if (this.state.value.session?.pendingCompaction != null) recoverCompaction() else recoverRevert()
-            }; editing = null }
-        }
-        editing?.let { Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Label("Edit prompt · semua turn sesudahnya akan diganti", Modifier.weight(1f), color = Muted, size = 12)
-            QuietControl("Batal edit", !state.busy) {
-                editing = null; prompt = previousDraft
-                engine.run { saveDraft(previousDraft) }
-            }
-        } }
         Composer(engine, state, prompt, {
             prompt = it.take(32_000)
             if (editing == null) state.session?.let { session -> engine.updateDraft(session.id, prompt) }
@@ -184,7 +194,7 @@ import kotlinx.coroutines.launch
                 decorationBox = { inner -> Box { if (prompt.isEmpty()) Label("Kirim pesan ke Coding Sachet", color = Muted, size = 16); inner() } })
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 QuietControl(model?.label ?: session?.selectedModel ?: state.provider.model.ifBlank { "Pilih model" }, !state.busy && !state.metadataLoading && session?.requiresHistoryRecovery != true, modifier = Modifier.weight(1f)) { menu = "Model" }
-                IconControl(if (state.busy) "stop" else "send", if (state.busy) "Hentikan task" else "Kirim pesan", state.busy || (!state.metadataLoading && prompt.isNotBlank() && state.runtimeReady && sendUnavailableReason(session, false) == null && !prompt.trimStart().startsWith("/")), primary = true) {
+                IconControl(if (state.busy) "stop" else "send", if (state.busy) "Hentikan task" else "Kirim pesan", state.busy || (prompt.isNotBlank() && state.runtimeReady && sendUnavailableReason(session, false) == null && !prompt.trimStart().startsWith("/")), primary = true) {
                     if (state.busy) engine.run { stop() } else send()
                 }
             }

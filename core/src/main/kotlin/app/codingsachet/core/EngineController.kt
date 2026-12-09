@@ -73,6 +73,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private val connectionLock = Mutex()
     private val shutdownLock = Mutex()
     private var operation: Job? = null
+    private var metadataOperation: Job? = null
     private var generation = 0L
     private var shuttingDown = false
     private var checkpoint: Job? = null
@@ -159,19 +160,19 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
         disconnectOtherProject()
         val owner = currentCoroutineContext()[Job]
-        operation = owner
+        metadataOperation = owner
         mutable.update { it.copy(metadataLoading = true) }
         try {
             ensureConnected()
             loadNative(rpc ?: error("Bridge terputus"))
         } catch (e: Exception) {
-            if (operation === owner && !shuttingDown) disconnect()
+            if (metadataOperation === owner && !state.value.busy && !shuttingDown) disconnect()
             throw e
         } finally {
-            if (operation === owner) {
-                operation = null
+            if (metadataOperation === owner) {
+                metadataOperation = null
                 mutable.update { it.copy(metadataLoading = false) }
-                if (rpc != null) host.foreground(false)
+                if (rpc != null && !state.value.busy) host.foreground(false)
             }
         }
     }
@@ -690,10 +691,12 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         withContext(NonCancellable) { shutdownLock.withLock {
             shuttingDown = true; generation++
             val active = operation; closingOperation = active; operation = null
+            val metadata = metadataOperation; metadataOperation = null
             val old = rpc; rpc = null; connectedProject = null
             val readers = processJob; processJob = null
             watchdog?.cancel(); checkpoint?.cancelAndJoin(); checkpoint = null; turnId = null
             if (active != caller) active?.cancel()
+            if (metadata != null && metadata !== caller) metadata.cancel()
             try {
                 old?.close()
                 readers?.cancelAndJoin()
@@ -723,7 +726,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun send(text: String, verification: Boolean = false) = coroutineScope {
         validatePrompt(text)
-        check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu task aktif saja" }
+        check(!state.value.busy && !shuttingDown) { "Satu task aktif saja" }
         flushDraft()
         disconnectOtherProject()
         check(state.value.session?.pendingRevert == null) { "Pulihkan operasi revert sebelum mengirim" }

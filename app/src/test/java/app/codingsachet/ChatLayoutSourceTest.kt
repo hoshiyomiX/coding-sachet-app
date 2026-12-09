@@ -16,4 +16,22 @@ class ChatLayoutSourceTest {
         assertTrue(composer.contains("val promptScroll = rememberScrollState()"))
         assertTrue(composer.contains(".verticalScroll(promptScroll)"))
     }
+
+    @Test fun noticesLiveInTranscriptSoTheyCannotPushComposerOffscreen() {
+        val source = File("src/main/java/app/codingsachet/ChatScreen.kt").readText()
+        val composer = source.indexOf("        Composer(engine, state")
+
+        assertTrue(source.indexOf("state.error?.let { error -> item(key = \"error\")") in 0 until composer)
+        assertTrue(source.indexOf("item(key = \"recovery\")") in 0 until composer)
+        assertTrue(source.indexOf("item(key = \"composer-edit\")") in 0 until composer)
+        assertFalse(source.contains("if (state.error != null) Box(Modifier.widthIn(max = 712.dp)"))
+    }
+
+    @Test fun metadataLoadingDoesNotDisableSendControl() {
+        val source = File("src/main/java/app/codingsachet/ChatScreen.kt").readText()
+        val sendControl = source.substringAfter("IconControl(if (state.busy)")
+            .substringBefore(") {")
+
+        assertFalse(sendControl.contains("metadataLoading"))
+    }
 }
