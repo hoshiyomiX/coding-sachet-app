@@ -35,7 +35,8 @@ interface EngineHost {
     suspend fun checkProvider(provider: Provider, key: String, model: String?): ProviderCheck =
         ProviderCheck(models(provider, key), null, "Katalog diterima. Responses belum diuji.")
     suspend fun save(session: ChatSession)
-    suspend fun commit(session: ChatSession, truncateAt: Int? = null, tools: List<NativeTool> = emptyList()): ChatSession { save(session); return session }
+    suspend fun commit(session: ChatSession, truncateAt: Int? = null, tools: List<NativeTool> = emptyList(),
+        preserveToolsFor: NativeToolTurn? = null): ChatSession { save(session); return session }
     suspend fun history(): List<ChatSession>
     suspend fun loadSession(id: String, before: Int? = null): ChatSession? = history().find { it.id == id }?.let {
         if (before == null) it else it.copy(messages = it.messages.take(before), totalMessages = it.messages.size)
@@ -332,9 +333,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     private fun findSession(id: String): ChatSession = state.value.session?.takeIf { it.id == id }
         ?: state.value.history.find { it.id == id } ?: error("Chat tidak tersedia")
-    private suspend fun storeSession(session: ChatSession, truncateAt: Int? = null): ChatSession = saveLock.withLock {
+    private suspend fun storeSession(session: ChatSession, truncateAt: Int? = null,
+        preserveToolsFor: NativeToolTurn? = null): ChatSession = saveLock.withLock {
         val tools = if (taskSessionId == session.id) dirtyTools.toMap() else emptyMap()
-        val saved = host.commit(session, truncateAt, tools.values.toList()); persistenceFailed = false
+        val saved = host.commit(session, truncateAt, tools.values.toList(), preserveToolsFor); persistenceFailed = false
         tools.forEach { (key, value) -> if (dirtyTools[key] == value) dirtyTools.remove(key) }
         updateHistory(host.history(), saved)
         refreshToolCounts()
@@ -539,8 +541,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 emptyList()
             } else NativeThreads.resendMessages(client, pending, ids.last()).map { it.copy(text = visibleText(it.text)) }
             val prefix = host.loadSession(session.id, pending.messageIndex) ?: error("Chat tidak tersedia")
+            val replacement = recovered.firstOrNull()?.let {
+                check(it.nativeThreadId == pending.threadId && it.nativeTurnId == ids.last()) { "Identitas turn pemulihan tidak cocok" }
+                NativeToolTurn(pending.threadId, it.nativeTurnId!!)
+            }
             storeSession(prefix.copy(messages = prefix.messages + recovered, contextUsage = null,
-                pendingResend = null, draft = pending.prompt, interrupted = recovered.firstOrNull()?.turnCompleted == false), truncateAt = pending.messageIndex)
+                pendingResend = null, draft = pending.prompt, interrupted = recovered.firstOrNull()?.turnCompleted == false),
+                truncateAt = pending.messageIndex, preserveToolsFor = replacement)
             mutable.update { it.copy(info = "Riwayat resend diselaraskan. Draft tersedia; tidak ada pengiriman otomatis.", tools = emptyList(), activity = emptyList()) }
             return@idleMutation
         }

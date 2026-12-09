@@ -22,7 +22,8 @@ class SqlSessionRepository(private val db: SqlDriver) {
     private fun metadata(id: String) = db.query("SELECT metadata,revision,count,bytes FROM sessions WHERE id=?", listOf(id)).singleOrNull()
     private fun decode(text: String) = json.decodeFromString<ChatSession>(text)
 
-    @Synchronized fun history(): List<ChatSession> = db.query("SELECT metadata FROM sessions ORDER BY activity DESC,id").map { decode(it[0]!!) }
+    @Synchronized fun history(): List<ChatSession> = db.query("SELECT id FROM sessions ORDER BY activity DESC,id")
+        .mapNotNull { metadata(it[0]!!)?.firstOrNull()?.let(::decode) }
     @Synchronized fun load(id: String, before: Int? = null): ChatSession? {
         id(id)
         val meta = metadata(id) ?: return null
@@ -35,19 +36,18 @@ class SqlSessionRepository(private val db: SqlDriver) {
             if (used > 0 && used + size > WINDOW_BYTES) false else { used += size; true }
         }
         val start = positions.lastOrNull()?.first()?.toInt() ?: end
-        val messages = db.query("SELECT data FROM messages WHERE session=? AND position>=? AND position<? ORDER BY position", listOf(id, start.toString(), end.toString()))
-            .map { json.decodeFromString<Message>(it[0]!!) }
+        val messages = (start until end).mapNotNull { messageAt(id, it) }
         return session.copy(messages = messages, messageOffset = start)
     }
     @Synchronized fun messageAt(id: String, index: Int): Message? {
         id(id)
-        return db.query("SELECT data FROM messages WHERE session=? AND position=?", listOf(id, index.toString())).singleOrNull()
-            ?.let { json.decodeFromString<Message>(it[0]!!) }
+        return messageText(id, index)?.let { json.decodeFromString<Message>(it) }
     }
-    @Synchronized fun save(session: ChatSession, truncateAt: Int? = null, tools: List<NativeTool> = emptyList()): ChatSession = db.transaction {
-        saveRows(session, truncateAt).also { if (tools.isNotEmpty()) writeTools(session.id, tools) }
+    @Synchronized fun save(session: ChatSession, truncateAt: Int? = null, tools: List<NativeTool> = emptyList(),
+        preserveToolsFor: NativeToolTurn? = null): ChatSession = db.transaction {
+        saveRows(session, truncateAt, preserveToolsFor).also { if (tools.isNotEmpty()) writeTools(session.id, tools) }
     }
-    private fun saveRows(session: ChatSession, truncateAt: Int?): ChatSession {
+    private fun saveRows(session: ChatSession, truncateAt: Int?, preserveToolsFor: NativeToolTurn? = null): ChatSession {
         id(session.id)
         require(session.messageOffset >= 0)
         val old = metadata(session.id)
@@ -58,6 +58,10 @@ class SqlSessionRepository(private val db: SqlDriver) {
         require(session.messageOffset <= oldCount) { "Halaman transcript tidak berurutan" }
         val end = session.messageOffset + session.messages.size
         require(truncateAt == null || truncateAt in 0..oldCount && session.messageOffset <= truncateAt && end >= truncateAt) { "Batas revert tidak valid" }
+        if (preserveToolsFor != null) require(truncateAt != null && session.threadId == preserveToolsFor.threadId &&
+            session.messages.drop(truncateAt - session.messageOffset).any {
+                it.nativeThreadId == preserveToolsFor.threadId && it.nativeTurnId == preserveToolsFor.turnId
+            }) { "Turn tool yang dipertahankan tidak cocok dengan transcript pemulihan" }
         val count = if (truncateAt == null) maxOf(oldCount, end) else maxOf(truncateAt, end)
         val messages = session.messages.mapIndexed { index, message ->
             message.copy(localId = message.localId.ifEmpty {
@@ -77,9 +81,11 @@ class SqlSessionRepository(private val db: SqlDriver) {
             listOf(meta, saved.storageRevision.toString(), count.toString(), session.lastActivityAt.toString(), session.id))
         if (truncateAt != null) {
             db.execute("DELETE FROM messages WHERE session=? AND position>=?", listOf(session.id, truncateAt.toString()))
-            db.execute("DELETE FROM tools WHERE session=? AND position>=?", listOf(session.id, truncateAt.toString()))
+            if (preserveToolsFor == null) db.execute("DELETE FROM tools WHERE session=? AND position>=?", listOf(session.id, truncateAt.toString()))
+            else db.execute("DELETE FROM tools WHERE session=? AND position>=? AND NOT(thread_id=? AND turn_id=? AND position<?)",
+                listOf(session.id, truncateAt.toString(), preserveToolsFor.threadId, preserveToolsFor.turnId, end.toString()))
         }
-        val oldRows = db.query("SELECT position,data FROM messages WHERE session=? AND position>=? AND position<?", listOf(session.id, session.messageOffset.toString(), end.toString())).associate { it[0]!!.toInt() to it[1]!! }
+        val oldRows = (session.messageOffset until end).associateWith { messageText(session.id, it) }
         messages.forEachIndexed { index, message ->
             val position = session.messageOffset + index
             val data = json.encodeToString(message)
@@ -95,6 +101,23 @@ class SqlSessionRepository(private val db: SqlDriver) {
             db.query("SELECT coalesce(sum(bytes),0) FROM tools WHERE session=?", listOf(id)).single()[0]!!.toLong() + metadataBytes
         require(bytes <= MAX_SESSION_BYTES) { "Riwayat lokal mencapai 256 MiB; ekspor atau buat chat baru" }
         db.execute("UPDATE sessions SET bytes=? WHERE id=?", listOf(bytes.toString(), id))
+    }
+    private fun messageText(id: String, index: Int): String? {
+        val length = db.query("SELECT length(data) FROM messages WHERE session=? AND position=?", listOf(id, index.toString()))
+            .singleOrNull()?.firstOrNull()?.toIntOrNull() ?: return null
+        check(length in 1..SessionCodec.MAX_BYTES) { "Ukuran rekaman pesan tidak valid" }
+        return buildString {
+            var offset = 1
+            while (offset <= length) {
+                val chunk = db.query("SELECT substr(data,?,?) FROM messages WHERE session=? AND position=?",
+                    listOf(offset.toString(), MESSAGE_CHUNK_CHARS.toString(), id, index.toString())).singleOrNull()?.firstOrNull()
+                    ?: error("Rekaman pesan tidak lengkap")
+                check(chunk.isNotEmpty()) { "Rekaman pesan tidak lengkap" }
+                append(chunk)
+                // SQLite substr/length count Unicode code points, rather than UTF-16 units.
+                offset += MESSAGE_CHUNK_CHARS
+            }
+        }
     }
     @Synchronized fun saveTools(id: String, tools: List<NativeTool>) = db.transaction { writeTools(id, tools) }
     private fun writeTools(id: String, tools: List<NativeTool>) {
@@ -131,10 +154,12 @@ class SqlSessionRepository(private val db: SqlDriver) {
     @Synchronized fun toolPage(id: String, thread: String, turn: String, before: Int? = null): ToolPage {
         val key = listOf(id, thread, turn)
         val summary = toolSummary(id, thread, turn)
-        val rows = db.query("SELECT seq,data FROM tools WHERE session=? AND thread_id=? AND turn_id=? AND seq<? ORDER BY seq DESC LIMIT 50", key + (before ?: Int.MAX_VALUE).toString())
+        val rows = db.query("SELECT seq FROM tools WHERE session=? AND thread_id=? AND turn_id=? AND seq<? ORDER BY seq DESC LIMIT 50", key + (before ?: Int.MAX_VALUE).toString())
         val oldest = rows.lastOrNull()?.get(0)?.toInt()
         val more = oldest?.takeIf { db.query("SELECT seq FROM tools WHERE session=? AND thread_id=? AND turn_id=? AND seq<? LIMIT 1", key + it.toString()).isNotEmpty() }
-        return ToolPage(rows.asReversed().map { json.decodeFromString<NativeTool>(it[1]!!) }, summary, more)
+        val items = rows.asReversed().mapNotNull { row -> db.query("SELECT data FROM tools WHERE seq=?", listOf(row[0])).singleOrNull()?.firstOrNull()
+            ?.let { json.decodeFromString<NativeTool>(it) } }
+        return ToolPage(items, summary, more)
     }
     @Synchronized fun delete(id: String) = db.transaction {
         id(id); db.execute("DELETE FROM sessions WHERE id=?", listOf(id))
@@ -152,5 +177,6 @@ class SqlSessionRepository(private val db: SqlDriver) {
     companion object {
         const val WINDOW_BYTES = 4 * 1024 * 1024
         const val MAX_SESSION_BYTES = 256L * 1024 * 1024
+        private const val MESSAGE_CHUNK_CHARS = 100_000
     }
 }

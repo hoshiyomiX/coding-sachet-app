@@ -91,4 +91,33 @@ class SqlSessionRepositoryTest {
         assertEquals(100, repo.history().size)
         assertNotNull(repo.load("kept"))
     }
+
+    @Test fun androidSizedCursorWindowsCanReadMigrateAndCompareLargeSerializedMessages() = fixture { _, db, root ->
+        val legacy = SessionStore(root.resolve("legacy-large"))
+        val text = "漢😀é".repeat(350_000)
+        legacy.save(ChatSession("large-row", "demo", messages = listOf(Message("user", text))))
+        val limited = SqlSessionRepository(CursorWindowLimitedDriver(db, 1024 * 1024))
+        limited.migrate(legacy)
+        assertEquals(text, limited.load("large-row")!!.messages.single().text)
+        assertEquals(text, limited.messageAt("large-row", 0)!!.text)
+        limited.save(limited.load("large-row")!!.copy(draft = "safe"))
+        assertEquals("safe", limited.load("large-row")!!.draft)
+    }
+
+    @Test fun largeMetadataAndToolPagesDoNotOverflowTheCursorWindow() = fixture { base, db, _ ->
+        repeat(24) { index -> base.save(ChatSession("metadata-$index", "demo", draft = "m".repeat(50_000))) }
+        val owner = base.save(ChatSession("tools", "demo", threadId = "thread", messages = listOf(Message("assistant", "reply"))))
+        base.saveTools("tools", (0 until 30).map { NativeTool("item-$it", "commandExecution", "cmd", "completed", "o".repeat(50_000),
+            threadId = "thread", turnId = "turn", messagePosition = 0) })
+        val limited = SqlSessionRepository(CursorWindowLimitedDriver(db, 1024 * 1024))
+        assertEquals(25, limited.history().size)
+        assertEquals(30, limited.toolPage(owner.id, "thread", "turn").items.size)
+    }
+}
+
+private class CursorWindowLimitedDriver(private val delegate: SqlDriver, private val maxWindowBytes: Int) : SqlDriver by delegate {
+    override fun query(sql: String, args: List<String?>): List<List<String?>> = delegate.query(sql, args).also { rows ->
+        val bytes = rows.sumOf { row -> row.sumOf { it?.toByteArray()?.size ?: 0 } }
+        check(bytes <= maxWindowBytes) { "Row too big to fit into CursorWindow ($bytes > $maxWindowBytes)" }
+    }
 }

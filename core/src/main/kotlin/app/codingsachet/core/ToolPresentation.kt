@@ -1,5 +1,9 @@
 package app.codingsachet.core
 
+data class NativeToolTurn(val threadId: String, val turnId: String) {
+    init { require(threadId.isNotBlank() && turnId.isNotBlank()) }
+}
+
 data class ToolSummary(val running: Int = 0, val completed: Int = 0, val failed: Int = 0) {
     val total get() = running + completed + failed
     val label get() = listOfNotNull(

@@ -67,4 +67,21 @@ class RichMarkdownTest {
         assertEquals(pages.last(), markdownTextWindow(source, 99))
         assertEquals("", markdownTextWindow("", 0).text)
     }
+    @Test fun oneHugeNestedContainerFallsBackLosslesslyInsteadOfComposingAnUnboundedColumn() {
+        val source = "- bullet\n".repeat(1_000)
+        val document = richMarkdown(source)
+        assertTrue(document.literal)
+        assertEquals(source, document.visibleText)
+    }
+    @Test fun smallerContainersShareTheSameDescendantBudgetOnEveryDisplayPage() {
+        val source = (0 until 30).joinToString("\n\n") { "# Header $it\n\n> quote **$it**" }
+        val document = richMarkdown(source)
+        assertFalse(document.literal)
+        val pages = markdownBlockPages(document.blocks)
+        fun count(block: RichBlock): Int = 1 + block.children.sumOf(::count)
+        assertTrue(pages.size > 1)
+        assertTrue(pages.all { page -> page.sumOf(::count) <= 24 })
+        assertEquals(document.blocks, pages.flatten())
+        assertEquals(document.visibleText, markdownVisibleBlocks(pages.flatten()))
+    }
 }

@@ -28,9 +28,11 @@ import kotlinx.coroutines.withContext
     var page by remember { mutableIntStateOf(0) }
     // Plain-text fallback and long replies use a small viewport without discarding received text.
     val literal = document == null || document.literal
+    val richPages = remember(document) { document?.takeUnless { it.literal }?.let { markdownBlockPages(it.blocks) }.orEmpty() }
     val pages = if (literal) ((text.length + 15_999) / 16_000).coerceAtLeast(1)
-        else ((document!!.blocks.size + 23) / 24).coerceAtLeast(1)
+        else richPages.size.coerceAtLeast(1)
     val shownPage = page.coerceAtMost(pages - 1)
+    val shownBlocks = richPages.getOrNull(shownPage).orEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val copyText: String
         if (literal) {
@@ -38,16 +40,15 @@ import kotlinx.coroutines.withContext
             SelectionContainer { Label(shown, size = 15) }
             copyText = shown
         } else {
-            val blocks = document!!.blocks.drop(shownPage * 24).take(24)
-            blocks.forEach { RichBlockView(it) }
-            copyText = markdownVisibleBlocks(blocks)
+            shownBlocks.forEach { RichBlockView(it) }
+            copyText = markdownVisibleBlocks(shownBlocks)
         }
         if (pages > 1) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             QuietControl("Sebelumnya", shownPage > 0) { page = shownPage - 1 }
             Label("Bagian ${shownPage + 1}/$pages", color = Muted, size = 12)
             QuietControl("Berikutnya", shownPage + 1 < pages) { page = shownPage + 1 }
         }
-        if (literal || document!!.blocks.drop(shownPage * 24).take(24).none { it.hasPagedCode() }) CopyAction(copyText)
+        if (literal || shownBlocks.none { it.hasPagedCode() }) CopyAction(copyText)
     }
 }
 

@@ -104,6 +104,30 @@ private fun RichBlock.plainText(): String = when (kind) {
     else -> spans.joinToString("") { it.text }
 }
 
+private fun RichBlock.checkContainerBudget(): Int {
+    val count = 1 + children.sumOf { it.checkContainerBudget() }
+    if (kind in setOf("quote", "list", "listItem") && count > 24) throw MarkdownBudget()
+    return count
+}
+
+/** Each page counts descendants as well as roots, matching the recursive Compose renderer. */
+fun markdownBlockPages(blocks: List<RichBlock>): List<List<RichBlock>> = buildList {
+    var page = mutableListOf<RichBlock>()
+    var used = 0
+    blocks.forEach { block ->
+        val count = block.checkContainerBudget()
+        require(count <= 24) { "Blok Markdown melebihi batas tampilan" }
+        if (used + count > 24) {
+            add(page.toList())
+            page = mutableListOf()
+            used = 0
+        }
+        page += block
+        used += count
+    }
+    if (page.isNotEmpty() || isEmpty()) add(page.toList())
+}
+
 /** Formatting work is bounded; oversized/malformed structures remain complete plain text. */
 fun richMarkdown(text: String): RichMarkdown {
     fun literal() = RichMarkdown(listOf(RichBlock("literal", text = text)), text, literal = true)
@@ -116,6 +140,7 @@ fun richMarkdown(text: String): RichMarkdown {
     }
     val result = if (tooDeep) literal() else try {
         val blocks = RichConverter().blocks(MarkdownParser.parser.parse(text))
+        blocks.forEach { it.checkContainerBudget() }
         RichMarkdown(blocks, markdownVisibleBlocks(blocks))
     } catch (_: MarkdownBudget) { literal() } catch (_: StackOverflowError) { literal() }
     synchronized(MarkdownParser) {

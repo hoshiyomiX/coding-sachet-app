@@ -68,7 +68,8 @@ class Stores(private val context: Context) {
         }
     }
     suspend fun save(session: ChatSession) { commit(session) }
-    suspend fun commit(session: ChatSession, truncateAt: Int? = null, tools: List<NativeTool> = emptyList()): ChatSession = withContext(Dispatchers.IO) { sessions.save(session, truncateAt, tools) }
+    suspend fun commit(session: ChatSession, truncateAt: Int? = null, tools: List<NativeTool> = emptyList(),
+        preserveToolsFor: NativeToolTurn? = null): ChatSession = withContext(Dispatchers.IO) { sessions.save(session, truncateAt, tools, preserveToolsFor) }
     suspend fun loadSession(id: String, before: Int? = null): ChatSession? = withContext(Dispatchers.IO) { sessions.load(id, before) }
     suspend fun messageAt(id: String, index: Int): Message? = withContext(Dispatchers.IO) { sessions.messageAt(id, index) }
     suspend fun toolCounts(id: String) = withContext(Dispatchers.IO) { sessions.toolCounts(id) }

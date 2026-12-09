@@ -1,6 +1,7 @@
 package app.codingsachet.core
 
 import java.nio.file.Files
+import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import kotlin.test.*
 
@@ -67,6 +68,49 @@ class ToolActivityTest {
             assertEquals(pending, repo.load("chat")!!.pendingResend)
             assertEquals(listOf("kept"), repo.load("chat")!!.messages.map { it.text })
             assertTrue(repo.toolCounts("chat").isEmpty())
+        } } finally { root.deleteRecursively() }
+    }
+
+    @Test fun recoveryRetainsToolsFromTheVerifiedReplacementTurn(): Unit = runBlocking {
+        val root = Files.createTempDirectory("tools-resend-recovery").toFile()
+        try { PythonSqlite(root.resolve("history.db")).use { db ->
+            val repo = SqlSessionRepository(db)
+            repo.save(ChatSession("recovered", "demo", threadId = "native-thread", pendingResend = PendingResend("native-thread",
+                listOf("prefix-turn"), 2, "edited prompt", "replacement-turn"), messages = listOf(
+                Message("user", "prefix", nativeTurnId = "prefix-turn", nativeThreadId = "native-thread", turnCompleted = true),
+                Message("assistant", "prefix answer", nativeTurnId = "prefix-turn", nativeThreadId = "native-thread", turnCompleted = true),
+                Message("user", "edited prompt", nativeTurnId = "replacement-turn", nativeThreadId = "native-thread", turnCompleted = true),
+                Message("assistant", "replacement answer", nativeTurnId = "replacement-turn", nativeThreadId = "native-thread", turnCompleted = true))))
+            repo.saveTools("recovered", listOf(NativeTool("retained-tool", "commandExecution", "command", "completed", "output",
+                threadId = "native-thread", turnId = "replacement-turn", messagePosition = 2)))
+            val transport = TestHost().apply { reply = { _, request ->
+                if (request["method"]?.jsonPrimitive?.content != "thread/turns/list") null
+                else {
+                    val params = request["params"]!!.jsonObject
+                    if (params["sortDirection"]!!.jsonPrimitive.content == "asc") buildJsonObject { putJsonObject("result") {
+                        putJsonArray("data") {
+                            addJsonObject { put("id", "prefix-turn"); put("status", "completed") }
+                            addJsonObject { put("id", "replacement-turn"); put("status", "completed") }
+                        }; put("nextCursor", JsonNull)
+                    } } else buildJsonObject { putJsonObject("result") { putJsonArray("data") { addJsonObject {
+                        put("id", "replacement-turn"); put("status", "completed"); put("itemsView", "full")
+                        putJsonArray("items") {
+                            addJsonObject { put("id", "user"); put("type", "userMessage"); putJsonArray("content") { addJsonObject { put("type", "text"); put("text", "edited prompt") } } }
+                            addJsonObject { put("id", "answer"); put("type", "agentMessage"); put("text", "replacement answer") }
+                        }
+                    } } } }
+                }
+            } }
+            val owner = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val workspace = Workspace(root.resolve("projects"), root.resolve("snapshots")); workspace.project("demo")
+            val engine = EngineController(SqlHost(transport, repo), workspace, owner)
+            try {
+                waitForCondition { !engine.state.value.loading }
+                engine.recoverRevert()
+                assertEquals(1, repo.toolCounts("recovered")["replacement-turn"])
+                assertNull(repo.load("recovered")!!.pendingResend)
+                assertEquals(listOf("edited prompt", "replacement answer"), repo.load("recovered")!!.messages.takeLast(2).map { it.text })
+            } finally { engine.disconnect(); owner.cancel() }
         } } finally { root.deleteRecursively() }
     }
 }

@@ -22,7 +22,8 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override suspend fun models(provider: Provider, key: String) = ProviderApi().models(provider, key)
     override suspend fun checkProvider(provider: Provider, key: String, model: String?) = ProviderApi().check(provider, key, model)
     override suspend fun save(session: ChatSession) = stores.save(session)
-    override suspend fun commit(session: ChatSession, truncateAt: Int?, tools: List<NativeTool>) = stores.commit(session, truncateAt, tools)
+    override suspend fun commit(session: ChatSession, truncateAt: Int?, tools: List<NativeTool>, preserveToolsFor: NativeToolTurn?) =
+        stores.commit(session, truncateAt, tools, preserveToolsFor)
     override suspend fun loadSession(id: String, before: Int?) = stores.loadSession(id, before)
     override suspend fun messageAt(id: String, index: Int) = stores.messageAt(id, index)
     override suspend fun toolCounts(id: String) = stores.toolCounts(id)

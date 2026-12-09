@@ -7,7 +7,8 @@ import kotlin.test.*
 
 class SqlHost(private val delegate: TestHost, private val repo: SqlSessionRepository) : EngineHost by delegate {
     override suspend fun save(session: ChatSession) { repo.save(session) }
-    override suspend fun commit(session: ChatSession, truncateAt: Int?, tools: List<NativeTool>): ChatSession = repo.save(session, truncateAt, tools)
+    override suspend fun commit(session: ChatSession, truncateAt: Int?, tools: List<NativeTool>, preserveToolsFor: NativeToolTurn?): ChatSession =
+        repo.save(session, truncateAt, tools, preserveToolsFor)
     override suspend fun history() = repo.history()
     override suspend fun loadSession(id: String, before: Int?) = repo.load(id, before)
     override suspend fun messageAt(id: String, index: Int) = repo.messageAt(id, index)

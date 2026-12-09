@@ -68,7 +68,7 @@
 **Files:** tools/chat_management_probe.py, new compaction acceptance probe if needed, docs/VALIDATION.md, this plan.
 **Interfaces:** Consume final branch and isolated native/SQLite fixtures; produce concrete build/runtime evidence and device checklist.
 
-- [ ] Run full core/app tests, existing 14 Python tooling tests, debug compilation and minified release assembly.
-- [ ] Force actual native auto/manual compaction with test-only configuration; verify same thread, visible history and workspace safety, event ownership and no APK prompt replay.
-- [ ] Obtain one independent whole-branch review with the Review Focus above; fix confirmed Critical/Important findings RED→GREEN in one pass and rerun required checks.
-- [ ] Record honest counts/limits and commit final evidence. Keep branch/worktree; no automatic integration.
+- [x] Run full core/app tests, existing 14 Python tooling tests, debug compilation and minified release assembly.
+- [x] Force actual native auto/manual compaction with test-only configuration; verify same thread, visible history and workspace safety, event ownership and no APK prompt replay.
+- [x] Obtain one independent whole-branch review with the Review Focus above; fix confirmed Critical/Important findings RED→GREEN in one pass and rerun required checks.
+- [x] Record honest counts/limits and commit final evidence. Keep branch/worktree; no automatic integration.
