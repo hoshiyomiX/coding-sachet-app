@@ -63,7 +63,7 @@ class ScriptedProcess : Process() {
 class TestHost : EngineHost {
     var nativeMetadata = false
     var reply: ((ScriptedProcess, JsonObject) -> JsonObject?)? = null
-    override val ready = true
+    override var ready = true
     override val availableBytes = Long.MAX_VALUE
     val saved = linkedMapOf<String, ChatSession>()
     val processes = mutableListOf<ScriptedProcess>()
@@ -80,6 +80,12 @@ class TestHost : EngineHost {
     var closeEntered: CountDownLatch? = null
     var closeRelease: CountDownLatch? = null
     var saves = 0
+    var installCalls = 0
+    var installFailure: IOException? = null
+    var installGate: CompletableDeferred<Unit>? = null
+    var toolsInstallCalls = 0
+    var blockToolsInstall = false
+    var toolsProcess: Process? = null
     var saveEntered: CompletableDeferred<Unit>? = null
     var saveRelease: CompletableDeferred<Unit>? = null
     var foreground = false
@@ -98,19 +104,112 @@ class TestHost : EngineHost {
     override suspend fun history() = saved.values.toList().reversed()
     override suspend fun deleteSession(id: String) { saved.remove(id) }
     override suspend fun snapshotReferences() = saved.values.mapNotNull { it.snapshot }.toSet()
-    override suspend fun install(progress: (String) -> Unit) = Unit
+    override suspend fun install(progress: (String) -> Unit) {
+        installCalls++
+        progress("Mengunduh runtime…")
+        installGate?.await()
+        installFailure?.let { throw it }
+        ready = true
+    }
     override fun foreground(active: Boolean) { foreground = true; workEvents += active }
     override fun stopService() { foreground = false; workEvents += false }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
+        if (command.firstOrNull() == "/bin/sh") {
+            toolsInstallCalls++
+            return if (blockToolsInstall) BlockingToolProcess().also { toolsProcess = it } else CompletedProcess()
+        }
         launchEntered?.countDown(); check(launchRelease?.await(5, TimeUnit.SECONDS) != false)
         launchedProjects += project
         return ScriptedProcess().also { it.reply = reply; it.holdRevert = holdRevert; it.nativeMetadata = nativeMetadata; it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
     }
 }
 
+private class CompletedProcess : Process() {
+    override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+    override fun getInputStream(): InputStream = ByteArrayInputStream(byteArrayOf())
+    override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
+    override fun waitFor(): Int = 0
+    override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = true
+    override fun exitValue(): Int = 0
+    override fun destroy() = Unit
+}
+
+private class BlockingToolProcess : Process() {
+    private val monitor = Object()
+    val started = CountDownLatch(1)
+    @Volatile var destroyed = false
+        private set
+    private val output = object : InputStream() {
+        override fun read(): Int = synchronized(monitor) {
+            started.countDown()
+            if (!destroyed) monitor.wait(2_000)
+            -1
+        }
+    }
+    override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+    override fun getInputStream(): InputStream = output
+    override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
+    override fun waitFor(): Int = if (destroyed) 143 else 0
+    override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = destroyed
+    override fun exitValue(): Int = if (destroyed) 143 else throw IllegalThreadStateException()
+    override fun destroy() { synchronized(monitor) { destroyed = true; monitor.notifyAll() } }
+}
+
 suspend fun waitForCondition(timeoutMs: Long = 5_000, test: () -> Boolean) = withTimeout(timeoutMs) { while (!test()) delay(5) }
 
 class EngineTest {
+    @Test fun missingRuntimeInstallsAtStartupAndAutomaticallyInstallsToolsForExistingProject() = fixture(
+        createProject = false,
+        prepare = { host ->
+            host.ready = false
+            host.saved["existing"] = ChatSession("existing", "demo")
+        },
+    ) { engine, host, _ ->
+        waitForCondition { !engine.state.value.loading && !engine.state.value.busy }
+        assertEquals(1, host.installCalls)
+        assertEquals(1, host.toolsInstallCalls)
+        assertTrue(engine.state.value.runtimeReady)
+        assertTrue(engine.state.value.runtimeProgress.contains("Tools siap"))
+    }
+
+    @Test fun stopCancelsAutomaticToolsInstallAfterRuntimeInstall() = fixture(
+        createProject = false,
+        prepare = { host ->
+            host.ready = false
+            host.blockToolsInstall = true
+            host.saved["existing"] = ChatSession("existing", "demo")
+        },
+    ) { engine, host, _ ->
+        waitForCondition { (host.toolsProcess as? BlockingToolProcess)?.started?.count == 0L }
+        engine.stop()
+        assertTrue((host.toolsProcess as BlockingToolProcess).destroyed, "stop must terminate the active package process")
+        waitForCondition { !engine.state.value.busy }
+    }
+
+    @Test fun startupInstallFailureIsVisibleAndCanBeRetriedWithoutDuplicateInstall() = fixture(
+        createProject = false,
+        prepare = { host ->
+            host.ready = false
+            host.installFailure = IOException("network unavailable")
+            host.installGate = CompletableDeferred()
+        },
+    ) { engine, host, _ ->
+        waitForCondition { host.installCalls == 1 && engine.state.value.busy }
+        assertFailsWith<IllegalStateException> { engine.install() }
+        host.installGate!!.complete(Unit)
+        waitForCondition { !engine.state.value.loading && !engine.state.value.busy }
+        assertEquals(1, host.installCalls)
+        assertFalse(engine.state.value.runtimeReady)
+        assertTrue(engine.state.value.error.orEmpty().contains("network unavailable"))
+
+        host.installFailure = null
+        engine.clearError()
+        engine.install()
+        assertEquals(2, host.installCalls)
+        assertTrue(engine.state.value.runtimeReady)
+        assertEquals("Runtime siap", engine.state.value.runtimeProgress)
+    }
+
     @Test fun discoveryLoadingIsIndependentAndDisconnectCancelsIt() = fixture { engine, host, _ ->
         host.holdMethod = "model/list"
         val discovery = launch { engine.discoverNative() }
@@ -208,14 +307,22 @@ class EngineTest {
     }
     private fun fixture(dispatcher: CoroutineDispatcher? = null,
         workspace: (File) -> Workspace = { Workspace(File(it, "projects"), File(it, "snapshots")) },
+        createProject: Boolean = true,
+        prepare: (TestHost) -> Unit = {},
         test: suspend CoroutineScope.(EngineController, TestHost, File) -> Unit) = runBlocking {
         val dir = Files.createTempDirectory("engine-test").toFile()
         val uncaught = mutableListOf<Throwable>()
         val owner = CoroutineScope(SupervisorJob() + (dispatcher ?: coroutineContext.minusKey(Job)) + CoroutineExceptionHandler { _, e -> uncaught += e })
         val host = TestHost()
+        prepare(host)
         val engine = EngineController(host, workspace(dir), owner)
         try {
-            yield(); engine.newProject("demo"); test(engine, host, dir)
+            yield()
+            if (createProject) {
+                waitForCondition { !engine.state.value.loading && !engine.state.value.busy }
+                engine.newProject("demo")
+            }
+            test(engine, host, dir)
         } finally { host.failSave = false; engine.disconnect(); owner.cancel(); dir.deleteRecursively(); assertTrue(uncaught.isEmpty(), uncaught.toString()) }
     }
     @Test fun stopDuringLaunchCannotStartOrAttachALateProcess() = fixture { engine, host, _ ->

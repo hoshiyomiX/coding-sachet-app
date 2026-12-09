@@ -2,13 +2,24 @@ package app.codingsachet.runtime
 
 import android.app.*
 import android.content.Intent
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import app.codingsachet.Engine
 import app.codingsachet.core.ActiveWorkLock
 
 class RuntimeService : Service() {
     private lateinit var activeWork: ActiveWorkLock
+    private val renewalHandler = Handler(Looper.getMainLooper())
+    private var workActive = false
+    private val renewWakeLock = object : Runnable {
+        override fun run() {
+            if (!workActive) return
+            activeWork.renew()
+            renewalHandler.postDelayed(this, 8 * 60 * 1000L)
+        }
+    }
     override fun onCreate() {
         super.onCreate()
         val manager = getSystemService(NotificationManager::class.java)
@@ -23,14 +34,27 @@ class RuntimeService : Service() {
         activeWork = ActiveWorkLock({ lock.isHeld }, { lock.acquire(it) }, { lock.release() })
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "STOP") Engine.get(this).run { stop() }
-        else activeWork.update(intent?.action == "ACTIVE")
+        when (intent?.action) {
+            "STOP" -> Engine.get(this).run { stop() }
+            "ACTIVE" -> {
+                workActive = true
+                activeWork.update(true)
+                renewalHandler.removeCallbacks(renewWakeLock)
+                renewalHandler.postDelayed(renewWakeLock, 8 * 60 * 1000L)
+            }
+            else -> {
+                workActive = false
+                renewalHandler.removeCallbacks(renewWakeLock)
+                activeWork.update(false)
+            }
+        }
         return START_NOT_STICKY
     }
     override fun onDestroy() {
+        workActive = false
+        renewalHandler.removeCallbacks(renewWakeLock)
         activeWork.update(false)
         super.onDestroy()
     }
     override fun onBind(intent: Intent?): IBinder? = null
-    override fun onTaskRemoved(rootIntent: Intent?) { Engine.get(this).run { disconnect() }; super.onTaskRemoved(rootIntent) }
 }

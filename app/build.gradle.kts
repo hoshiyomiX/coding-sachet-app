@@ -56,6 +56,19 @@ android {
     lint { disable += "ExpiredTargetSdkVersion" }
 }
 kotlin { jvmToolchain(21); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
+// Validate only packaging inputs: compilation and JVM tests can run without the large runtime assets.
+val validateRuntimeAssets by tasks.registering(Exec::class) {
+    group = "verification"
+    description = "Validate the prepared runtime manifest, pinned archives and native ABI before APK packaging"
+    workingDir(rootProject.projectDir)
+    commandLine("python3", "tools/validate_runtime.py", "--abi", runtimeAbi)
+}
+tasks.configureEach {
+    if ((name.startsWith("merge") && name.endsWith("Assets")) ||
+        (name.startsWith("package") && name.endsWith("Apk"))) {
+        dependsOn(validateRuntimeAssets)
+    }
+}
 dependencies {
     implementation(project(":core"))
     implementation(platform("androidx.compose:compose-bom:2025.08.01"))

@@ -59,4 +59,17 @@ class CapacityTest {
         lock.update(true); assertEquals(2, acquisitions)
         held = false; lock.update(true); assertEquals(3, acquisitions)
     }
+    @Test fun activeWakeLockCanRenewItsLeaseWithoutTogglingWorkState() {
+        var held = false; var acquisitions = 0; var releases = 0
+        val lock = ActiveWorkLock({ held }, { held = true; acquisitions++ }, { held = false; releases++ })
+        lock.update(true)
+        lock.renew()
+        lock.update(true)
+        assertEquals(2, acquisitions)
+        assertEquals(1, releases)
+        lock.update(false)
+        lock.renew()
+        assertEquals(2, acquisitions)
+        assertEquals(2, releases)
+    }
 }

@@ -112,6 +112,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 mutable.update { it.copy(loading = false, configured = key.isNotEmpty(), provider = provider,
                     projects = workspace.projects(), history = history, session = current,
                     selectedProject = current?.project, toolCounts = counts, runtimeReady = host.ready) }
+                if (!host.ready) {
+                    try { install() }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { host.diagnosticError(e); mutable.update { it.copy(error = safeError(e)) } }
+                }
             } catch (e: Exception) { mutable.update { it.copy(loading = false, error = "Pemuatan pengaturan/riwayat gagal. ${safeError(e)}") } }
         }
     }
@@ -267,13 +272,29 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun install() = idleMutation {
         installing = true
+        mutable.update { it.copy(error = null) }
         host.diagnostic("runtime_start")
-        try { host.foreground(true); host.install { text -> mutable.update { it.copy(runtimeProgress = text) } }; mutable.update { it.copy(runtimeReady = true, runtimeProgress = "Runtime siap") }; host.diagnostic("runtime_end") }
-        finally { installing = false; host.stopService() }
+        try {
+            host.foreground(true)
+            host.install { text -> mutable.update { it.copy(runtimeProgress = text) } }
+            mutable.update { it.copy(runtimeReady = host.ready, runtimeProgress = if (host.ready) "Runtime siap" else "Runtime belum siap") }
+            host.diagnostic("runtime_end")
+            if (host.ready && (state.value.selectedProject != null || state.value.session?.project != null)) setupToolsOperation()
+        } catch (e: Exception) {
+            mutable.update { it.copy(runtimeProgress = if (host.ready) "Runtime siap; coding tools gagal" else "Pemasangan runtime gagal") }
+            throw e
+        } finally {
+            installing = false
+            mutable.update { it.copy(runtimeReady = host.ready) }
+            host.stopService()
+        }
     }
     suspend fun setupTools() = idleMutation {
+        setupToolsOperation()
+    }
+    private suspend fun setupToolsOperation() {
         val project = state.value.selectedProject ?: state.value.session?.project ?: error("Pilih proyek dahulu")
-        mutable.update { it.copy(busy = true, runtimeProgress = "Memasang git, curl, Python, ripgrep dan patch…") }
+        mutable.update { it.copy(busy = true, error = null, runtimeProgress = "Memasang git, curl, Python, ripgrep dan patch…") }
         host.diagnostic("runtime_start")
         try {
             host.foreground(true)
@@ -289,6 +310,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 } finally { deadline?.cancel(); ProcessTransport(process).close(); toolsProcess = null }
             }
             mutable.update { it.copy(runtimeProgress = "Tools siap: git, curl, Python, ripgrep, patch") }; host.diagnostic("runtime_end")
+        } catch (e: Exception) {
+            mutable.update { it.copy(runtimeProgress = "Pemasangan coding tools gagal") }
+            throw e
         } finally { host.stopService() }
     }
     suspend fun newProject(name: String) = idleMutation {
@@ -829,8 +853,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     suspend fun stop() {
-        if (installing) { mutable.update { it.copy(info = "Pemasangan runtime sedang menyelesaikan ekstraksi atomik; tunggu hingga selesai.") }; return }
         toolsProcess?.let { withContext(Dispatchers.IO) { it.destroy() }; return }
+        if (installing) { mutable.update { it.copy(info = "Pemasangan runtime sedang menyelesaikan ekstraksi atomik; tunggu hingga selesai.") }; return }
         val client = rpc; val thread = state.value.session?.threadId; val turn = turnId
         if (client != null && thread != null && turn != null) {
             try {

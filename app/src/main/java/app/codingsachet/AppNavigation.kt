@@ -94,6 +94,11 @@ import kotlinx.coroutines.*
             state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Label("Memuat Coding Sachet…") }
             !state.configured -> Column(Modifier.fillMaxSize()) {
                 SectionTitle("Coding Sachet")
+                if (!state.runtimeReady || (state.busy && state.runtimeProgress.isNotBlank()) || state.runtimeProgress.contains("gagal")) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Label(state.runtimeProgress.ifBlank { if (state.busy) "Memasang runtime…" else "Runtime belum siap" }, color = Muted, size = 13)
+                    ErrorNotice(state.error, engine::clearError)
+                    Action("Coba lagi pemasangan runtime", !state.busy, accent = true) { engine.run { install() } }
+                }
                 ProviderScreen(engine, state, Modifier.weight(1f)) { settings = null }
             }
             settings != null -> SettingsScreen(engine, state, settings!!, stores, appearance,
@@ -114,6 +119,13 @@ import kotlinx.coroutines.*
                     }
                 }
                 Divider()
+                if (!state.runtimeReady || (state.busy && state.runtimeProgress.isNotBlank()) || state.runtimeProgress.contains("gagal")) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Label(state.runtimeProgress.ifBlank { if (state.busy) "Memasang runtime…" else "Pasang runtime untuk mulai coding" }, Modifier.weight(1f), color = Muted, size = 12)
+                        QuietControl("Runtime") { openSettings("runtime") }
+                    }
+                    ErrorNotice(state.error, engine::clearError)
+                }
                 if (state.session == null) Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     SectionTitle(if (state.selectedProject == null) "Pilih proyek untuk mulai" else "Belum ada chat di proyek ini")
                     Action(if (state.selectedProject == null) "Pilih atau buat proyek" else "Chat baru", accent = true) {
@@ -121,10 +133,6 @@ import kotlinx.coroutines.*
                     }
                     ErrorNotice(state.error, engine::clearError)
                 } else {
-                    if (!state.runtimeReady) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Label("Pasang runtime untuk mulai coding", Modifier.weight(1f), color = Muted, size = 12)
-                        QuietControl("Buka Runtime") { openSettings("runtime") }
-                    }
                     when (destination) {
                         "chat" -> Chat(engine, state, Modifier.weight(1f))
                         "files" -> LazyColumn(Modifier.weight(1f).padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
