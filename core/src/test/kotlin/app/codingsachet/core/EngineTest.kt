@@ -256,8 +256,9 @@ class EngineTest {
                 host.holdMethod = method
                 val sending = launch(dispatcher) { engine.send("one prompt") }
                 waitForCondition { host.processes.firstOrNull()?.requests?.any { it["method"]?.jsonPrimitive?.content == method } == true }
-                clock.advanceTimeBy(30_001); clock.runCurrent()
-                waitForCondition { sending.isCompleted }
+                // The pipe write runs on real IO; seeing the request can precede
+                // installation of the virtual timeout after that write resumes.
+                waitForCondition { clock.advanceTimeBy(30_001); clock.runCurrent(); sending.isCompleted }
                 assertFalse(engine.state.value.busy, "request timeout must release busy: $method")
                 assertTrue(host.processes.single().destroyed, "request timeout must close the process: $method")
                 assertNotNull(engine.state.value.error, "request timeout must be visible: $method")

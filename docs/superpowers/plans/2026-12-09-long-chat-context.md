@@ -59,9 +59,9 @@
 **Files:** core build.gradle.kts; new RichMarkdown.kt/tests; ChatHistory.kt visible-copy conversion; new app RichMarkdownMessage.kt; ChatScreen.kt.
 **Interfaces:** `richMarkdown(text)` returns safe render blocks/inline spans; `markdownVisibleText(text)` shares parsed text with renderer; `safeMarkdownLink(url)` accepts only http/https.
 
-- [ ] Write failing literal fixtures for tables, quotes, nested emphasis/lists/tasks, links, fenced code and incomplete streaming constructs; copy includes visible cells/text and rejects executable links.
-- [ ] Add pinned CommonMark/GFM dependencies and bounded parse caching; implement Compose blocks, horizontal table/code scrolling, semantic headings and user-activated links.
-- [ ] Run full core/app tests/debug compile, commit.
+- [x] Write failing literal fixtures for tables, quotes, nested emphasis/lists/tasks, links, fenced code and incomplete streaming constructs; copy includes visible cells/text and rejects executable links.
+- [x] Add pinned CommonMark/GFM dependencies and bounded parse caching; implement Compose blocks, horizontal table/code scrolling, semantic headings and user-activated links.
+- [x] Run full core/app tests/debug compile, commit.
 
 ### Task 5: Acceptance and independent review
 

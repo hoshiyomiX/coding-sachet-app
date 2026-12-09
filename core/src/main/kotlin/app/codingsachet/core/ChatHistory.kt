@@ -39,9 +39,7 @@ fun nativeActionUnavailableReason(session: ChatSession, method: String, methods:
 }
 
 /** Same plain text the Markdown renderer displays, without fence labels or inline delimiters. */
-fun displayedMessageText(text: String): String = markdownBlocks(text).joinToString("\n\n") {
-    if (it.kind == "code") it.text else it.text.replace(Regex("`([^`]+)`"), "$1")
-}
+fun displayedMessageText(text: String): String = markdownVisibleText(text)
 
 const val CLIPBOARD_MAX_BYTES = 128 * 1024
 fun clipboardText(displayed: String): String? = displayed.takeIf {

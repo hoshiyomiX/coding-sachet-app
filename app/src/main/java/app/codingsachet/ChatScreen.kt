@@ -78,9 +78,8 @@ import kotlinx.coroutines.launch
                             }
                         }
                     } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        MarkdownMessage(shown)
+                         RichMarkdownMessage(shown, message.partial)
                         if (message.partial && message.text.isEmpty()) Label("Sedang bekerja…", color = Muted, size = 13)
-                        CopyAction(displayedMessageText(shown))
                     }
                 }
                 if ((state.session?.messageOffset ?: 0) + messages.size < (state.session?.totalMessages ?: 0)) item(key = "latest") {
@@ -153,33 +152,6 @@ import kotlinx.coroutines.launch
         }
         QuietControl("Batal") { confirmEdit = false }
     } }
-}
-
-@Composable private fun MarkdownMessage(text: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        markdownBlocks(text).forEach { block ->
-            if (block.kind == "code") Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(12.dp)).border(1.dp, Border, RoundedCornerShape(12.dp))) {
-                Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Label(block.language.ifBlank { "code" }, Modifier.weight(1f), color = Muted, size = 12)
-                    CopyAction(block.text)
-                }
-                SelectionContainer(Modifier.horizontalScroll(rememberScrollState()).padding(12.dp)) { Label(block.text, mono = true, size = 13) }
-            } else SelectionContainer {
-                BasicText(inlineText(block.text), style = TextStyle(color = Ink, fontFamily = FontFamily.SansSerif, fontSize = if (block.kind == "heading") 20.sp else 15.sp,
-                    lineHeight = 25.sp, fontWeight = if (block.kind == "heading") FontWeight.SemiBold else FontWeight.Normal))
-            }
-        }
-    }
-}
-
-private fun inlineText(text: String): AnnotatedString = buildAnnotatedString {
-    var start = 0
-    Regex("`([^`]+)`").findAll(text).forEach { match ->
-        append(text.substring(start, match.range.first))
-        withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(match.groupValues[1]) }
-        start = match.range.last + 1
-    }
-    append(text.substring(start))
 }
 
 @Composable private fun NativeQuestions(engine: Engine, input: NativeInput, answers: Map<String, String>, onAnswer: (String, String) -> Unit) {
