@@ -12,12 +12,18 @@ class ChatPresentationTest {
         assertEquals(listOf("code", "paragraph"), blocks.map { it.kind })
         assertEquals("Done", blocks.last().text)
     }
-    @Test fun composerBudgetReservesConversationAndControls() {
-        val budget = composerBudget(200f)
-        assertTrue(budget.composer <= 140f)
-        assertTrue(budget.input <= budget.composer - 78f)
-        assertTrue(budget.input >= 0f)
-        assertEquals(160f, composerBudget(800f).input)
+    @Test fun composerBudgetKeepsPromptAndControlsMeasurableOnShortViewports() {
+        val short = composerBudget(200f)
+        assertTrue(short.composer >= 156f)
+        assertTrue(short.input >= 40f)
+        assertTrue(short.composer >= short.input + 114f)
+        assertTrue(composerBudget(0f).input >= 40f)
+        assertTrue(composerBudget(800f).composer <= 238f)
+    }
+    @Test fun metadataLoadingDoesNotImplyCodingTaskBusy() {
+        val state = AppState(metadataLoading = true)
+        assertTrue(state.metadataLoading)
+        assertFalse(state.busy)
     }
     @Test fun questionDraftLivesAcrossItemRecreationButNotRequests() {
         val draft = QuestionDraft()

@@ -35,8 +35,8 @@ fun shouldFollowLatest(atBottom: Boolean, scrolling: Boolean): Boolean = atBotto
 
 data class ComposerBudget(val composer: Float, val input: Float)
 fun composerBudget(viewport: Float): ComposerBudget {
-    val height = minOf(238f, viewport.coerceAtLeast(0f) * .7f)
-    return ComposerBudget(height, (height - 78f).coerceIn(0f, 160f))
+    val height = minOf(238f, maxOf(156f, viewport.coerceAtLeast(0f) * .7f))
+    return ComposerBudget(height, (height - 114f).coerceIn(40f, 160f))
 }
 
 /** Request-scoped, memory-only answers, independent of lazy item lifetime. */

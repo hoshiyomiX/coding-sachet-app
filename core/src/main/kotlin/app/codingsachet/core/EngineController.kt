@@ -12,7 +12,7 @@ data class AppState(
     val provider: Provider = Provider(), val projects: List<String> = emptyList(),
     val session: ChatSession? = null, val history: List<ChatSession> = emptyList(),
     val bridge: LinkState = LinkState.UNKNOWN, val providerLink: LinkState = LinkState.UNKNOWN,
-    val busy: Boolean = false, val runtimeReady: Boolean = false,
+    val busy: Boolean = false, val metadataLoading: Boolean = false, val runtimeReady: Boolean = false,
     val activity: List<Activity> = emptyList(), val approvals: List<Approval> = emptyList(),
     val error: String? = null, val info: String = "", val lastEvent: Long? = null,
     val nativeModels: List<NativeModel> = emptyList(), val nativeModes: Set<String> = emptySet(),
