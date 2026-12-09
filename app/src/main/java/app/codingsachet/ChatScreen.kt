@@ -172,24 +172,25 @@ import kotlinx.coroutines.launch
     var menu by remember { mutableStateOf<String?>(null) }
     val session = state.session
     val model = state.nativeModels.find { it.model == session?.selectedModel }
-    LaunchedEffect(menu) { if (menu == "Model" && !state.busy && state.runtimeReady) engine.run { discoverNative() } }
-    Column(Modifier.widthIn(max = 712.dp).fillMaxWidth().heightIn(max = budget.composer.dp).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
+    val promptScroll = rememberScrollState()
+    LaunchedEffect(menu) { if (menu == "Model" && !state.busy && !state.metadataLoading && state.runtimeReady) engine.run { discoverNative() } }
+    Column(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
         if (prompt.trimStart().startsWith("/")) Label("Slash command belum tersedia. Compact ada di menu percakapan.", color = Muted, size = 11)
         if (prompt.contains("@")) Label("@file belum tersedia; isi file tidak disisipkan otomatis.", color = Muted, size = 11)
         sendUnavailableReason(session, false)?.let { Label(it, color = Muted, size = 11) }
-        Column(Modifier.weight(1f, fill = false).fillMaxWidth().background(Elevated, RoundedCornerShape(24.dp)).border(1.dp, Border, RoundedCornerShape(24.dp)).padding(start = 14.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
-            BasicTextField(prompt, onText, enabled = !state.busy, modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp, max = (budget.input - 48).coerceAtLeast(24f).dp).padding(end = 6.dp).semantics { contentDescription = "Pesan" },
+        Column(Modifier.fillMaxWidth().height(budget.composer.dp).background(Elevated, RoundedCornerShape(24.dp)).border(1.dp, Border, RoundedCornerShape(24.dp)).padding(start = 14.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
+            BasicTextField(prompt, onText, enabled = !state.busy, modifier = Modifier.fillMaxWidth().height(budget.input.dp).verticalScroll(promptScroll).padding(end = 6.dp).semantics { contentDescription = "Pesan" },
                 textStyle = TextStyle(color = Ink, fontSize = 16.sp, lineHeight = 24.sp), cursorBrush = SolidColor(Ink),
                 decorationBox = { inner -> Box { if (prompt.isEmpty()) Label("Kirim pesan ke Coding Sachet", color = Muted, size = 16); inner() } })
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                QuietControl(model?.label ?: session?.selectedModel ?: state.provider.model.ifBlank { "Pilih model" }, !state.busy && session?.requiresHistoryRecovery != true, modifier = Modifier.weight(1f)) { menu = "Model" }
-                IconControl(if (state.busy) "stop" else "send", if (state.busy) "Hentikan task" else "Kirim pesan", state.busy || (prompt.isNotBlank() && state.runtimeReady && sendUnavailableReason(session, false) == null && !prompt.trimStart().startsWith("/")), primary = true) {
+                QuietControl(model?.label ?: session?.selectedModel ?: state.provider.model.ifBlank { "Pilih model" }, !state.busy && !state.metadataLoading && session?.requiresHistoryRecovery != true, modifier = Modifier.weight(1f)) { menu = "Model" }
+                IconControl(if (state.busy) "stop" else "send", if (state.busy) "Hentikan task" else "Kirim pesan", state.busy || (!state.metadataLoading && prompt.isNotBlank() && state.runtimeReady && sendUnavailableReason(session, false) == null && !prompt.trimStart().startsWith("/")), primary = true) {
                     if (state.busy) engine.run { stop() } else send()
                 }
             }
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                QuietControl(session?.effort ?: "Effort default", !state.busy && session?.requiresHistoryRecovery != true && model?.efforts?.isNotEmpty() == true) { menu = "Effort" }
-                QuietControl(if (session?.mode == "plan") "Plan" else "Build", !state.busy && session?.requiresHistoryRecovery != true && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) { menu = "Mode" }
+                QuietControl(session?.effort ?: "Effort default", !state.busy && !state.metadataLoading && session?.requiresHistoryRecovery != true && model?.efforts?.isNotEmpty() == true) { menu = "Effort" }
+                QuietControl(if (session?.mode == "plan") "Plan" else "Build", !state.busy && !state.metadataLoading && session?.requiresHistoryRecovery != true && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) { menu = "Mode" }
             }
         }
     }
@@ -198,12 +199,12 @@ import kotlinx.coroutines.launch
             Row(verticalAlignment = Alignment.CenterVertically) { Label(title, Modifier.weight(1f), size = 18); IconControl("close", "Tutup menu") { menu = null } }
             when (title) {
                 "Model" -> {
-                    if (state.busy) Label("Memuat model…", color = Muted, size = 13)
+                    if (state.metadataLoading) Label("Memuat model…", color = Muted, size = 13)
                     ErrorNotice(state.error, engine::clearError)
-                    state.nativeModels.forEach { candidate -> QuietControl(candidate.label, !state.busy, selected = candidate.model == model?.model) {
+                    state.nativeModels.forEach { candidate -> QuietControl(candidate.label, !state.busy && !state.metadataLoading, selected = candidate.model == model?.model) {
                         engine.run { selectNative(candidate.model, candidate.defaultEffort?.takeIf { it in candidate.efforts }, session?.mode) }; menu = null
                     } }
-                    if (!state.busy && state.nativeModels.isEmpty() && state.error == null) Label("Daftar model kosong.", color = Muted)
+                    if (!state.busy && !state.metadataLoading && state.nativeModels.isEmpty() && state.error == null) Label("Daftar model kosong.", color = Muted)
                 }
                 "Effort" -> model?.efforts?.forEach { effort -> QuietControl(effort, selected = effort == session?.effort) { engine.run { selectNative(model.model, effort, session?.mode) }; menu = null } }
                 "Mode" -> listOf("plan" to "Plan", "default" to "Build").forEach { (mode, name) -> QuietControl(name, selected = session?.mode == mode) { engine.run { selectNative(model!!.model, session?.effort, mode) }; menu = null } }
