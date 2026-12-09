@@ -111,6 +111,16 @@ class TestHost : EngineHost {
 suspend fun waitForCondition(timeoutMs: Long = 5_000, test: () -> Boolean) = withTimeout(timeoutMs) { while (!test()) delay(5) }
 
 class EngineTest {
+    @Test fun discoveryLoadingIsIndependentAndDisconnectCancelsIt() = fixture { engine, host, _ ->
+        host.holdMethod = "model/list"
+        val discovery = launch { engine.discoverNative() }
+        waitForCondition { host.processes.firstOrNull()?.requests?.any { it["method"]?.jsonPrimitive?.content == "model/list" } == true }
+        try {
+            assertTrue(engine.state.value.metadataLoading)
+            assertFalse(engine.state.value.busy)
+        } finally { engine.disconnect(); discovery.cancelAndJoin() }
+        assertFalse(engine.state.value.metadataLoading)
+    }
     @Test fun nativeSelectionSurvivesReconnectAndReachesTurnPayload() = fixture { engine, host, _ ->
         host.nativeMetadata = true
         engine.discoverNative()

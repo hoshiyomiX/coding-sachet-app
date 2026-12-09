@@ -123,10 +123,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         catch (e: Exception) { host.diagnosticError(e); mutable.update { it.copy(error = safeError(e)) } }
     } }
     private suspend fun idleMutation(disconnectFirst: Boolean = true, action: suspend () -> Unit) = coroutineScope {
-        check(!state.value.busy && !shuttingDown) { "Satu operasi aktif saja" }
+        check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
         flushDraft()
         if (disconnectFirst) disconnect()
-        check(!state.value.busy && !shuttingDown) { "Satu operasi aktif saja" }
+        check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
         val owner = currentCoroutineContext()[Job]; operation = owner
         mutable.update { it.copy(busy = true) }
         try { action() } finally {
@@ -146,7 +146,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun models(provider: Provider, key: String): List<String> = host.models(provider, key)
     suspend fun checkProvider(provider: Provider, key: String): ProviderCheck {
-        check(!state.value.busy) { "Tunggu task selesai" }
+        check(!state.value.busy && !state.value.metadataLoading) { "Tunggu operasi selesai" }
         require(key.isNotBlank() && !key.contains('\n') && !key.contains('\r')) { "API key tidak valid" }
         val valid = provider.validated()
         val model = state.value.session?.selectedModel ?: state.value.provider.model.takeIf { it.isNotBlank() }
@@ -155,9 +155,25 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         catch (e: Exception) { host.diagnosticError(e); throw e }
     }
     suspend fun savedKey(): String = apiKey
-    suspend fun discoverNative() = idleMutation {
-        ensureConnected()
-        loadNative(rpc ?: return@idleMutation)
+    suspend fun discoverNative() = coroutineScope {
+        check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
+        disconnectOtherProject()
+        val owner = currentCoroutineContext()[Job]
+        operation = owner
+        mutable.update { it.copy(metadataLoading = true) }
+        try {
+            ensureConnected()
+            loadNative(rpc ?: error("Bridge terputus"))
+        } catch (e: Exception) {
+            if (operation === owner && !shuttingDown) disconnect()
+            throw e
+        } finally {
+            if (operation === owner) {
+                operation = null
+                mutable.update { it.copy(metadataLoading = false) }
+                if (rpc != null) host.foreground(false)
+            }
+        }
     }
     private suspend fun loadNative(client: RpcClient) {
         val models = NativeChat.models(client.request("model/list", buildJsonObject { put("limit", 100) }).jsonObject)
@@ -167,7 +183,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             nativeInfo = if (models.isEmpty()) "Model native tidak tersedia; konfigurasi provider tetap digunakan." else "Metadata Codex; kompatibilitas provider belum diuji live.") }
     }
     suspend fun selectNative(model: String?, effort: String?, mode: String?) {
-        check(!state.value.busy) { "Tunggu task selesai" }
+        check(!state.value.busy && !state.value.metadataLoading) { "Tunggu operasi selesai" }
         check(state.value.session?.requiresHistoryRecovery != true) { "Pulihkan riwayat native sebelum mengganti konfigurasi" }
         if (model == null) {
             idleMutation { createChat(state.value.session?.project ?: error("Buat proyek dahulu")) }
@@ -186,7 +202,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         mutable.update { it.copy(userInput = null) }
     }
     suspend fun compactNative() = coroutineScope {
-        check(!state.value.busy && !shuttingDown) { "Tunggu task selesai" }
+        check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Tunggu task selesai" }
         check(state.value.session?.requiresHistoryRecovery != true) { "Pulihkan riwayat native sebelum compact" }
         flushDraft(); disconnect()
         val session = state.value.session ?: error("Chat tidak tersedia")
@@ -603,7 +619,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     suspend fun connect() = coroutineScope {
-        check(!state.value.busy && !shuttingDown) { "Satu operasi aktif saja" }
+        check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
         disconnectOtherProject()
         val job = currentCoroutineContext()[Job]; operation = job
         mutable.update { it.copy(busy = true) }
@@ -686,7 +702,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             } catch (e: Exception) {
                 mutable.update { it.copy(error = safeError(e)) }
             } finally {
-                mutable.update { it.copy(busy = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet(), nativeThreadMethods = emptySet()) }
+                mutable.update { it.copy(busy = false, metadataLoading = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet(), nativeThreadMethods = emptySet()) }
                 taskSessionId = null; taskSnapshotId = null; closingOperation = null; host.stopService(); shuttingDown = false
                 dirtyTools.clear()
                 taskThreadId = null; acceptedTurnId = null; pendingTurnEvents.clear(); pendingEventChars = 0
@@ -707,7 +723,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun send(text: String, verification: Boolean = false) = coroutineScope {
         validatePrompt(text)
-        check(!state.value.busy && !shuttingDown) { "Satu task aktif saja" }
+        check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu task aktif saja" }
         flushDraft()
         disconnectOtherProject()
         check(state.value.session?.pendingRevert == null) { "Pulihkan operasi revert sebelum mengirim" }
