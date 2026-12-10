@@ -49,7 +49,7 @@ import kotlinx.coroutines.*
         SectionTitle("Logcat Coding Sachet")
         Label(capture.label, color = if (capture.error != null) ErrorInk else Ink)
         ErrorNotice(capture.error)
-        Label("Sejak proses APK dibuka · buffer main + crash · hanya UID/PID APK ini. Maksimal 2 MiB per sesi, tiga sesi. Isi percakapan dan kredensial dikecualikan.", color = Muted, size = 12)
+        Label("Sejak APK dibuka · buffer main + system + crash · semua level/tag milik UID Coding Sachet, termasuk proses runtime. Pesan error, stack trace dan stderr runtime disertakan. Maksimal 2 MiB per sesi, tiga sesi. Kredensial yang dikenal disensor; pesan dari library/runtime dapat memuat data sensitif. Periksa sebelum membagikan.", color = Muted, size = 12)
         Label("APK ${BuildConfig.VERSION_NAME} · ${BuildConfig.BUILD_REVISION}\nAndroid ${android.os.Build.VERSION.SDK_INT} · ${BuildConfig.RUNTIME_ABI}\nCodex 0.174.0", mono = true, size = 12)
         ErrorNotice(state.error, engine::clearError)
         if (state.busy) Action("Hentikan task") { engine.run { stop() } }
@@ -64,8 +64,8 @@ import kotlinx.coroutines.*
                 Action("Simpan .log") { export = file; save.launch(file.name) }
                 Action("Bagikan .log") { scope.launch {
                     try {
-                        AppDiagnostics.flush()
-                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.diagnostics", file)
+                        val shared = AppDiagnostics.shareFile(file)
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.diagnostics", shared)
                         context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Bagikan log Coding Sachet"))
                     } catch (e: Exception) { error = "Log tidak dapat dibagikan\nstage=share; type=${e.javaClass.simpleName}"; AppDiagnostics.error(e, "storage") }
                 } }

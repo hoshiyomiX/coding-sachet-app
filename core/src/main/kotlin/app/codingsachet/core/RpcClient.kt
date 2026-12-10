@@ -49,8 +49,12 @@ class RpcClient(private val transport: LineTransport, private val timeoutMs: Lon
         if (obj["method"] != null) incoming.send(obj)
         else if (id != null) {
             val waiter = pending.remove(id) ?: return
-            if (obj["error"] != null) waiter.completeExceptionally(RpcFailure(obj["error"].toString(),
-                (obj["error"] as? JsonObject)?.get("code")?.jsonPrimitive?.intOrNull))
+            if (obj["error"] != null) {
+                val error = obj["error"] as? JsonObject
+                waiter.completeExceptionally(RpcFailure(
+                    (error?.get("message") as? JsonPrimitive)?.contentOrNull ?: "RPC gagal",
+                    (error?.get("code") as? JsonPrimitive)?.intOrNull))
+            }
             else waiter.complete(obj["result"] ?: JsonNull)
         }
     }

@@ -2,6 +2,7 @@ package app.codingsachet.runtime
 
 import android.content.Context
 import app.codingsachet.core.*
+import app.codingsachet.diagnostics.AppDiagnostics
 import kotlinx.coroutines.*
 import java.io.File
 import android.net.ConnectivityManager
@@ -15,6 +16,7 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
     private val processTokens = WeakHashMap<Process, String>()
 
     fun launch(project: File, provider: Provider, apiKey: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process {
+        AppDiagnostics.registerSecret(apiKey)
         check(installer.ready) { "Runtime belum dipasang" }
         val native = context.applicationInfo.nativeLibraryDir
         check(File(native, "libproot.so").canExecute()) { "Binary proot tidak dibundel. Jalankan tools/prepare_runtime.py sebelum build CI." }

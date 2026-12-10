@@ -13,6 +13,7 @@ data class AppState(
     val session: ChatSession? = null, val history: List<ChatSession> = emptyList(),
     val bridge: LinkState = LinkState.UNKNOWN, val providerLink: LinkState = LinkState.UNKNOWN,
     val busy: Boolean = false, val metadataLoading: Boolean = false, val runtimeReady: Boolean = false,
+    val runtimeHealth: RuntimeHealth? = null,
     val activity: List<Activity> = emptyList(), val approvals: List<Approval> = emptyList(),
     val error: String? = null, val info: String = "", val lastEvent: Long? = null,
     val nativeModels: List<NativeModel> = emptyList(), val nativeModes: Set<String> = emptySet(),
@@ -49,12 +50,15 @@ interface EngineHost {
     suspend fun deleteSession(id: String)
     suspend fun snapshotReferences(): Set<String>
     suspend fun install(progress: (String) -> Unit)
+    suspend fun inspectRuntime(): RuntimeHealth? = null
+    fun maintenanceDirectory(): File? = null
     fun launch(project: File, provider: Provider, key: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process
     fun terminateProcess(process: Process) { process.destroyForcibly() }
     fun foreground(active: Boolean)
     fun stopService()
     fun diagnostic(event: String, method: String? = null, code: Int? = null, durationMs: Long? = null) {}
     fun diagnosticError(error: Throwable) {}
+    fun diagnosticStderr(line: String) {}
     fun turnDiagnostic(metadata: JsonObject) {}
 }
 
@@ -122,6 +126,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     try { install() }
                     catch (e: CancellationException) { throw e }
                     catch (e: Exception) { host.diagnosticError(e); mutable.update { it.copy(error = safeError(e)) } }
+                } else {
+                    val health = host.inspectRuntime()
+                    mutable.update { it.copy(runtimeHealth = health) }
+                    if (health?.toolsReady == false) setupTools()
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { mutable.update { it.copy(loading = false, error = "Pemuatan pengaturan/riwayat gagal. ${safeError(e)}") } }
@@ -286,7 +294,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             host.install { text -> mutable.update { it.copy(runtimeProgress = text) } }
             mutable.update { it.copy(runtimeReady = host.ready, runtimeProgress = if (host.ready) "Runtime siap" else "Runtime belum siap") }
             host.diagnostic("runtime_end")
-            if (host.ready && (state.value.selectedProject != null || state.value.session?.project != null)) setupToolsOperation()
+            if (host.ready) setupToolsOperation()
         } catch (e: CancellationException) {
             mutable.update { it.copy(runtimeProgress = "Pemasangan runtime dibatalkan") }
             throw e
@@ -303,7 +311,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         setupToolsOperation()
     }
     private suspend fun setupToolsOperation() {
-        val project = state.value.selectedProject ?: state.value.session?.project ?: error("Pilih proyek dahulu")
+        val directory = host.maintenanceDirectory() ?: (state.value.selectedProject ?: state.value.session?.project)?.let { workspace.project(it) }
+            ?: error("Direktori setup runtime tidak tersedia")
         mutable.update { it.copy(busy = true, error = null, runtimeProgress = "Memasang git, curl, Python, ripgrep dan patch…") }
         host.diagnostic("runtime_start")
         try {
@@ -311,7 +320,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             withContext(Dispatchers.IO) {
                 synchronized(toolsProcessLock) { toolsStarting = true; toolsStopRequested = false }
                 val process = try {
-                    host.launch(workspace.project(project), state.value.provider, "", listOf("/bin/sh", "-lc", "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -f install -y && DEBIAN_FRONTEND=noninteractive dpkg --configure -a && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git curl ca-certificates python3 ripgrep patch bubblewrap"))
+                    host.launch(directory, state.value.provider, "", listOf("/bin/sh", "-lc", "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -f install -y && DEBIAN_FRONTEND=noninteractive dpkg --configure -a && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git curl ca-certificates python3 ripgrep patch bubblewrap"))
                 } catch (e: Exception) {
                     synchronized(toolsProcessLock) { toolsStarting = false; toolsStopRequested = false }
                     throw e
@@ -326,7 +335,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 try {
                     currentCoroutineContext().ensureActive()
                     deadline = scope.launch { delay(10 * 60 * 1000L); withContext(Dispatchers.IO) { host.terminateProcess(process) } }
-                    process.inputStream.use { input -> val buffer = ByteArray(4096); while(input.read(buffer) >= 0) { /* discard package output */ } }
+                    readDiagnosticLines(process.inputStream, host::diagnosticStderr)
                     val exitCode = process.waitFor()
                     val stopped = synchronized(toolsProcessLock) { toolsStopRequested }
                     check(exitCode == 0) {
@@ -342,6 +351,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     }
                 }
             }
+            val health = host.inspectRuntime()
+            mutable.update { it.copy(runtimeHealth = health) }
+            check(health?.toolsReady != false) { "Paket terpasang tetapi verifikasi coding tools gagal. Coba setup kembali." }
             mutable.update { it.copy(runtimeProgress = "Tools siap: git, curl, Python, ripgrep, patch") }; host.diagnostic("runtime_end")
         } catch (e: Exception) {
             mutable.update { it.copy(runtimeProgress = "Pemasangan coding tools gagal") }
@@ -716,8 +728,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 catch (e: Exception) { connectionFailure(client, e) }
             }
             val stderr = launch(Dispatchers.IO) {
-                // Drain stderr, but never persist raw lines: subprocess errors may contain request data.
-                try { process.errorStream.use { input -> val buffer = ByteArray(4096); while (input.read(buffer) >= 0) { /* drain */ } } }
+                // Android host redacts credentials before emitting runtime diagnostics.
+                try { readDiagnosticLines(process.errorStream, host::diagnosticStderr) }
                 catch (e: Exception) { if (isActive) connectionFailure(client, e) }
             }
             try {
@@ -923,7 +935,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         } else disconnect()
     }
     suspend fun approve(approval: Approval, accept: Boolean) {
-        rpc?.answer(approval.id, buildJsonObject { put("decision", if (accept) "accept" else "decline") })
+        rpc?.answer(approval.id, buildJsonObject { put("decision", approval.decision(accept)) })
         mutable.update { it.copy(approvals = it.approvals.filterNot { a -> a.id == approval.id }) }
     }
     private suspend fun finishSnapshot() {
@@ -1015,8 +1027,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 mutable.update { it.copy(userInput = NativeChat.questions(event["id"]!!, params)) }; return
             }
             if (method in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval")) {
-                val detail = params.toString().let { if(apiKey.isEmpty()) it else it.replace(apiKey, "[redacted]") }.take(6000)
-                mutable.update { it.copy(approvals = it.approvals + Approval(event["id"]!!, method, detail)) }
+                val approval = Approval.from(event["id"]!!, method, params)
+                mutable.update { it.copy(approvals = it.approvals + approval.copy(details = visibleText(approval.details))) }
             } else client.reject(event["id"]!!)
             return
         }

@@ -56,7 +56,30 @@ enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
     val preview: String = "",
 )
 data class Activity(val kind: String, val detail: String)
-data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String)
+data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String,
+    val decisions: Set<String> = setOf("accept", "decline")) {
+    fun decision(accept: Boolean): String = if (accept) {
+        decisions.firstOrNull { it == "accept" || it.startsWith("accept") }
+            ?: error("Keputusan penerimaan tidak tersedia")
+    } else when { "decline" in decisions -> "decline"; "cancel" in decisions -> "cancel"; else -> error("Keputusan penolakan tidak tersedia") }
+    fun decision(choice: String): String = requireNotNull(decisions.firstOrNull { it == choice }) { "Keputusan tidak tersedia: $choice" }
+    companion object {
+        fun from(id: kotlinx.serialization.json.JsonElement, method: String, params: kotlinx.serialization.json.JsonObject): Approval {
+            fun text(key: String) = (params[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+            val offered = params["availableDecisions"] as? kotlinx.serialization.json.JsonArray
+            val choices = offered?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }?.toSet()
+                ?: setOf("accept", "decline", "cancel")
+            val detail = buildString {
+                if (method == "item/commandExecution/requestApproval") appendLine("Eksekusi command memerlukan izin tambahan; dapat berjalan di luar sandbox.")
+                text("reason").takeIf { it.isNotBlank() }?.let { appendLine(it) }
+                text("cwd").takeIf { it.isNotBlank() }?.let { appendLine("Direktori: $it") }
+                text("command").takeIf { it.isNotBlank() }?.let { appendLine(it) }
+                if (method == "item/fileChange/requestApproval") appendLine("Izinkan perubahan file yang diajukan. Periksa Changes sebelum melanjutkan.")
+            }
+            return Approval(id, method, detail, choices)
+        }
+    }
+}
 data class FileDelta(val path: String, val before: String?, val after: String?, val beforeExecutable: Boolean? = null, val afterExecutable: Boolean? = null) {
     fun display(): String = buildString {
         appendLine("--- a/$path"); appendLine("+++ b/$path")

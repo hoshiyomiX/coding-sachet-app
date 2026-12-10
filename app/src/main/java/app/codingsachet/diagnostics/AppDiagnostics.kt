@@ -26,6 +26,8 @@ object AppDiagnostics {
     private var process: java.lang.Process? = null
     private var started = false
     private var session = ""
+    private val redactor = DiagnosticRedactor()
+    fun registerSecret(secret: String) = redactor.register(secret)
     @Synchronized fun start(context: Context) {
         if (started) return
         started = true
@@ -40,14 +42,19 @@ object AppDiagnostics {
                     version=${BuildConfig.VERSION_NAME} build=${BuildConfig.VERSION_CODE} revision=${BuildConfig.BUILD_REVISION}
                     android=${Build.VERSION.SDK_INT} abi=${BuildConfig.RUNTIME_ABI} codex=0.174.0
                     startedAt=$time session=$session uid=${Process.myUid()} pid=${Process.myPid()}
-                    bodies=metadata-and-stack-frames; conversation-and-credentials=excluded
+                    scope=application-uid-including-runtime-children buffers=main,system,crash priorities=all
+                    bodies=diagnostic-messages; known-credentials=redacted; protocol-bodies=excluded
                 """.trimIndent())
-                val policy = LogcatPolicy(Process.myUid(), Process.myPid(), time, session)
-                val child = ProcessBuilder("/system/bin/logcat", "-b", "main", "-b", "crash",
-                    "--uid=${Process.myUid()}", "--pid=${Process.myPid()}", "-T", String.format(Locale.US, "%.6f", time / 1000.0),
-                    "-v", "threadtime,epoch,uid,usec,printable", "SachetEvent:I", "SachetCrash:E", "AndroidRuntime:E", "*:S")
-                    .redirectErrorStream(true).start()
+                val policy = LogcatPolicy(Process.myUid(), Process.myPid(), time, session, redactor)
+                val child = ProcessBuilder("/system/bin/logcat", "-b", "main", "-b", "system", "-b", "crash",
+                    "--uid=${Process.myUid()}", "-T", String.format(Locale.US, "%.6f", time / 1000.0),
+                    "-v", "threadtime,epoch,uid,usec,printable", "*:V").start()
                 process = child
+                val errors = scope.launch {
+                    readDiagnosticLines(child.errorStream) { line ->
+                        runCatching { log?.append("[logcat stderr] ${redactor.redact(line)}") }
+                    }
+                }
                 event("app_start")
                 val handshake = scope.launch {
                     delay(6000)
@@ -79,7 +86,7 @@ object AppDiagnostics {
                         }
                     }
                     if (state.value.error == null) fail("Pembaca Logcat berhenti", "stage=logcat; exit=${child.waitFor()}")
-                } finally { handshake.cancel(); flusher.cancel(); child.destroy(); log?.flush() }
+                } finally { handshake.cancel(); flusher.cancel(); child.destroy(); errors.cancel(); log?.flush() }
             } catch (e: Exception) { fail("Logcat APK tidak dapat direkam", "stage=logcat; type=${e.javaClass.simpleName}") }
         }
     }
@@ -107,13 +114,21 @@ object AppDiagnostics {
     }
     fun error(error: Throwable, stage: String = "native") {
         event("operation_error", stage, (error as? RpcFailure)?.method, (error as? RpcFailure)?.code)
-        // Never pass Throwable to Android Log: its message may contain credentials or transcript text.
-        Log.e("SachetCrash", error.javaClass.name)
-        error.stackTrace.take(32).forEach { Log.e("SachetCrash", "at $it") }
+        diagnosticExceptionLines(error, redactor).forEach { Log.e("SachetCrash", it) }
+    }
+    fun runtimeLine(line: String) {
+        // Redact before Android's per-record size limit can split a credential.
+        val safe = redactor.redact(line)
+        diagnosticUtf8Chunks(safe).forEach { Log.i("SachetRuntime", it) }
     }
     fun files(): List<File> = directory?.listFiles().orEmpty().filter { it.extension == "log" }.sortedByDescending { it.name }
     suspend fun read(file: File): String = withContext(Dispatchers.IO) {
-        require(file in files()); log?.flush(); file.readText()
+        require(file in files()); log?.flush(); redactor.redact(file.readText())
+    }
+    suspend fun shareFile(file: File): File = withContext(Dispatchers.IO) {
+        val text = read(file)
+        val shared = File(directory, "shared").apply { check(isDirectory || mkdirs()) }
+        File(shared, "coding-sachet.log").apply { writeText(text) }
     }
     suspend fun flush() = withContext(Dispatchers.IO) { log?.flush() }
 }

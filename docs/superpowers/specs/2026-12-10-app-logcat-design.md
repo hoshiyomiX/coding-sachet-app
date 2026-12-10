@@ -1,0 +1,5 @@
+# Coding Sachet diagnostic dump
+
+Approved in conversation: capture all Logcat tags and priorities for the application UID, including child processes; retain timestamp, UID, PID, TID, tag, exception messages and cause chains. Include bounded runtime stderr and existing RPC/setup/sandbox diagnostics. Redact registered provider credentials, authorization headers, token/key/password assignments and common token formats before persistence. Do not deliberately log RPC bodies or conversations. Arbitrary third-party messages can contain sensitive text; exports must describe this limitation accurately.
+
+Approaches: metadata-only capture loses failure details; raw UID capture risks credential exposure. The approved approach is UID capture with credential redaction. Keep existing bounded rotation, session selection, save and share flows. Android access restrictions still apply; do not promise system-wide or unavailable buffers. Preserve unrelated runtime-health work and docs/AUDIT-2026-12-07.md. No commit or push requested.

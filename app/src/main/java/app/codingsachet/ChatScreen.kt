@@ -95,8 +95,8 @@ import kotlinx.coroutines.launch
                     
                     SelectionContainer { Label(approval.details, mono = true, size = 12) }
                     Row {
-                        QuietControl("Tolak") { engine.run { approve(approval, false) } }
-                        QuietControl("Izinkan", selected = true) { engine.run { approve(approval, true) } }
+                        if (approval.decisions.any { it == "decline" || it == "cancel" }) QuietControl(if ("decline" in approval.decisions) "Tolak" else "Batalkan") { engine.run { approve(approval, false) } }
+                        if ("accept" in approval.decisions) QuietControl("Izinkan sekali", selected = true) { engine.run { approve(approval, true) } }
                     }
                 } }
                 state.error?.let { error -> item(key = "error") {

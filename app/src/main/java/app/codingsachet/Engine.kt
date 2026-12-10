@@ -17,10 +17,10 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     private val runtime = ProotRuntime(context, installer)
     override val ready get() = installer.ready
     override val availableBytes get() = context.filesDir.usableSpace
-    override suspend fun provider() = stores.provider()
-    override suspend fun saveProvider(provider: Provider, key: String) = stores.saveProvider(provider, key)
-    override suspend fun models(provider: Provider, key: String) = ProviderApi().models(provider, key)
-    override suspend fun checkProvider(provider: Provider, key: String, model: String?) = ProviderApi().check(provider, key, model)
+    override suspend fun provider() = stores.provider().also { AppDiagnostics.registerSecret(it.second) }
+    override suspend fun saveProvider(provider: Provider, key: String) { AppDiagnostics.registerSecret(key); stores.saveProvider(provider, key) }
+    override suspend fun models(provider: Provider, key: String): List<String> { AppDiagnostics.registerSecret(key); return ProviderApi().models(provider, key) }
+    override suspend fun checkProvider(provider: Provider, key: String, model: String?): ProviderCheck { AppDiagnostics.registerSecret(key); return ProviderApi().check(provider, key, model) }
     override suspend fun save(session: ChatSession) = stores.save(session)
     override suspend fun commit(session: ChatSession, truncateAt: Int?, tools: List<NativeTool>, preserveToolsFor: NativeToolTurn?) =
         stores.commit(session, truncateAt, tools, preserveToolsFor)
@@ -34,12 +34,18 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override suspend fun deleteSession(id: String) = stores.deleteSession(id)
     override suspend fun snapshotReferences() = stores.snapshotReferences()
     override suspend fun install(progress: (String) -> Unit) = installer.install(progress)
+    override fun maintenanceDirectory() = File(context.filesDir, "runtime-maintenance").apply { mkdirs() }
+    override suspend fun inspectRuntime(): RuntimeHealth = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val process = runtime.launch(maintenanceDirectory(), Provider(), "", listOf("/bin/sh", "-lc", RuntimeHealth.command))
+        inspectRuntimeProcess(process, AppDiagnostics::runtimeLine, runtime::terminate)
+    }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>) = runtime.launch(project, provider, key, command)
     override fun terminateProcess(process: Process) = runtime.terminate(process)
     override fun foreground(active: Boolean) { context.startForegroundService(Intent(context, RuntimeService::class.java).setAction(if (active) "ACTIVE" else "IDLE")) }
     override fun stopService() { context.stopService(Intent(context, RuntimeService::class.java)) }
     override fun diagnostic(event: String, method: String?, code: Int?, durationMs: Long?) = AppDiagnostics.event(event, method = method, code = code, durationMs = durationMs)
     override fun diagnosticError(error: Throwable) = AppDiagnostics.error(error)
+    override fun diagnosticStderr(line: String) = AppDiagnostics.runtimeLine(line)
     override fun turnDiagnostic(metadata: kotlinx.serialization.json.JsonObject) = AppDiagnostics.turnEvent(metadata)
 }
 

@@ -6,9 +6,10 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption.*
 import kotlinx.serialization.json.*
 
-/** Accept only this process's new Logcat records. Arbitrary log bodies are never persisted. */
-class LogcatPolicy(private val uid: Int, private val pid: Int, private val startedAt: Long, private val session: String) {
-    private val record = Regex("^\\s*(\\d+\\.\\d+)\\s+(\\S+)\\s+(\\d+)\\s+\\d+\\s+([VDIWEF])\\s+([^:]+):\\s?(.*)$")
+/** Accept new records owned by the application UID, including runtime children. */
+class LogcatPolicy(private val uid: Int, private val pid: Int, private val startedAt: Long, private val session: String,
+    private val redactor: DiagnosticRedactor = DiagnosticRedactor()) {
+    private val record = Regex("^\\s*(\\d+\\.\\d+)\\s+(\\S+)\\s+(\\d+)\\s+(\\d+)\\s+([VDIWEF])\\s+([^:]+):\\s?(.*)$")
     fun accept(line: String): String? {
         if (line.length > 16_384) return null
         val m = record.matchEntire(line) ?: return null
@@ -16,14 +17,13 @@ class LogcatPolicy(private val uid: Int, private val pid: Int, private val start
         val logUid = m.groupValues[2].toIntOrNull() ?: Regex("u(\\d+)_a(\\d+)").matchEntire(m.groupValues[2])?.let {
             it.groupValues[1].toInt() * 100_000 + 10_000 + it.groupValues[2].toInt()
         }
-        if (logUid != uid || m.groupValues[3].toIntOrNull() != pid || time * 1000 < startedAt) return null
-        val tag = m.groupValues[5].trim(); val body = m.groupValues[6]
+        if (logUid != uid || time * 1000 < startedAt) return null
+        val tag = m.groupValues[6].trim(); val body = m.groupValues[7]
         val safe = when (tag) {
             "SachetEvent" -> structured(body) ?: return null
-            "AndroidRuntime", "SachetCrash" -> crash(body) ?: return null
-            else -> return null
+            else -> body
         }
-        return "${m.groupValues[1]} ${m.groupValues[4]} $tag $safe"
+        return redactor.redact("${m.groupValues[1]} $logUid ${m.groupValues[3]} ${m.groupValues[4]} ${m.groupValues[5]} $tag: $safe")
     }
     private fun structured(body: String): String? {
         val value = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
@@ -45,13 +45,6 @@ class LogcatPolicy(private val uid: Int, private val pid: Int, private val start
             (value["durationMs"] as? JsonPrimitive)?.longOrNull?.takeIf { it in 0..86_400_000 }?.let { put("durationMs", it) }
             (value["count"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 0..100_000 }?.let { put("count", it) }
         }
-    }
-    private fun crash(body: String): String? {
-        val text = body.trim()
-        if (text.startsWith("FATAL EXCEPTION:")) return "FATAL EXCEPTION [message omitted]"
-        val exception = Regex("^(?:Caused by: )?((?:java|javax|android|androidx|kotlin|kotlinx|app\\.codingsachet)\\.[A-Za-z0-9_.$]*(?:Exception|Error))(?:[: ].*)?$").matchEntire(text)
-        if (exception != null) return exception.groupValues[1]
-        return text.takeIf { Regex("^at (?:app\\.codingsachet|java|javax|android|androidx|kotlin|kotlinx|okhttp3|okio)\\.[A-Za-z0-9_.$]+\\((?:[A-Za-z0-9_.$]+\\.(?:kt|java):\\d+|Native Method|Unknown Source)\\)$").matches(it) }
     }
     companion object {
         val TURN_STATUSES = setOf("completed", "failed", "interrupted", "disconnected", "unknown")
@@ -89,7 +82,7 @@ class DiagnosticLog(directory: File, session: String, header: String, private va
     }
     @Synchronized fun append(line: String) {
         val safe = utf8Prefix(line.replace('\n', ' ').replace('\r', ' '), maxBytes / 2)
-        val identity = safe.replaceFirst(Regex("^\\d+\\.\\d+ (?=[VDIWEF] )"), "")
+        val identity = safe.replaceFirst(Regex("^\\d+\\.\\d+ (?=(?:\\d+ \\d+ \\d+ )?[VDIWEF] )"), "")
         if (identity == previous) { repeats++; repeatedUntil = safe.substringBefore(' ').takeIf { identity != safe }; dirty = true; return }
         repeatSummary(); previous = identity; add(safe)
     }

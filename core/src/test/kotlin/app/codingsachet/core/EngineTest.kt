@@ -22,6 +22,7 @@ class ScriptedProcess : Process() {
     var resumeError = false
     var initializeError = false
     var holdMethod: String? = null
+    var stderrText = ""
     var closeEntered: CountDownLatch? = null
     var closeRelease: CountDownLatch? = null
     private val stdin = object : ByteArrayOutputStream() {
@@ -51,7 +52,7 @@ class ScriptedProcess : Process() {
     fun emit(line: String) { synchronized(server) { server.write((line + "\n").toByteArray()); server.flush() } }
     fun endOutput() { server.close() }
     override fun getInputStream(): InputStream = stdout
-    override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
+    override fun getErrorStream(): InputStream = ByteArrayInputStream(stderrText.toByteArray())
     override fun getOutputStream(): OutputStream = stdin
     override fun destroy() { closeEntered?.countDown(); check(closeRelease?.await(5, TimeUnit.SECONDS) != false); destroyed = true; server.close(); stdout.close() }
     override fun destroyForcibly(): Process { destroy(); return this }
@@ -61,6 +62,11 @@ class ScriptedProcess : Process() {
 }
 
 class TestHost : EngineHost {
+    var stderrText = ""
+    var maintenance: File? = null
+    val runtimeLines = java.util.concurrent.CopyOnWriteArrayList<String>()
+    override fun diagnosticStderr(line: String) { runtimeLines += line }
+    override fun maintenanceDirectory() = maintenance
     var nativeMetadata = false
     var reply: ((ScriptedProcess, JsonObject) -> JsonObject?)? = null
     override var ready = true
@@ -134,7 +140,7 @@ class TestHost : EngineHost {
         }
         launchEntered?.countDown(); check(launchRelease?.await(5, TimeUnit.SECONDS) != false)
         launchedProjects += project
-        return ScriptedProcess().also { it.reply = reply; it.holdRevert = holdRevert; it.nativeMetadata = nativeMetadata; it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
+        return ScriptedProcess().also { it.stderrText = stderrText; it.reply = reply; it.holdRevert = holdRevert; it.nativeMetadata = nativeMetadata; it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
     }
     override fun terminateProcess(process: Process) {
         if (process === toolsProcess) toolsTerminationCalls++
@@ -193,6 +199,13 @@ private class BlockingToolProcess : Process() {
 suspend fun waitForCondition(timeoutMs: Long = 5_000, test: () -> Boolean) = withTimeout(timeoutMs) { while (!test()) delay(5) }
 
 class EngineTest {
+    @Test fun runtimeStderrReachesDiagnosticsWithoutLosingFinalUnterminatedLine() = fixture(prepare = {
+        it.stderrText = "bwrap: Operation not permitted\nfinal failure"
+    }) { engine, host, _ ->
+        engine.connect()
+        waitForCondition { host.runtimeLines.size == 2 }
+        assertEquals(listOf("bwrap: Operation not permitted", "final failure"), host.runtimeLines.toList())
+    }
     @Test fun missingRuntimeInstallsAtStartupAndAutomaticallyInstallsToolsForExistingProject() = fixture(
         createProject = false,
         prepare = { host ->
@@ -282,7 +295,8 @@ class EngineTest {
         engine.install()
         assertEquals(2, host.installCalls)
         assertTrue(engine.state.value.runtimeReady)
-        assertEquals("Runtime siap", engine.state.value.runtimeProgress)
+        assertTrue(engine.state.value.runtimeProgress.contains("Tools siap"))
+        assertEquals(1, host.toolsInstallCalls)
     }
 
     @Test fun discoveryLoadingIsIndependentAndDisconnectCancelsIt() = fixture { engine, host, _ ->
@@ -389,6 +403,7 @@ class EngineTest {
         val uncaught = mutableListOf<Throwable>()
         val owner = CoroutineScope(SupervisorJob() + (dispatcher ?: coroutineContext.minusKey(Job)) + CoroutineExceptionHandler { _, e -> uncaught += e })
         val host = TestHost()
+        host.maintenance = File(dir, "maintenance").apply { mkdirs() }
         prepare(host)
         val engine = EngineController(host, workspace(dir), owner)
         try {

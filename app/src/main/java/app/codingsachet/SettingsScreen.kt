@@ -43,7 +43,9 @@ private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Pro
                         SectionTitle(if (state.runtimeReady) "Runtime terpasang" else "Runtime belum dipasang")
                         Label("Codex 0.174.0 · ${BuildConfig.RUNTIME_ABI}", color = Muted)
                         if (!state.runtimeReady) Action("Pasang runtime", !state.busy, accent = true) { engine.run { install() } }
-                        Action("Pasang coding tools", !state.busy && state.runtimeReady && state.session != null) { engine.run { setupTools() } }
+                        Action("Pasang / perbaiki coding tools", !state.busy && state.runtimeReady) { engine.run { setupTools() } }
+                        Label(state.runtimeHealth?.let { if (it.toolsReady) "Coding tools terverifikasi" else "Coding tools belum lengkap" } ?: "Coding tools belum diperiksa", color = Muted, size = 13)
+                        Label(state.runtimeHealth?.let { if (it.sandboxReady) "Sandbox mount terverifikasi" else "Sandbox mount tidak tersedia di perangkat ini. Eksekusi di luar sandbox memerlukan persetujuan." } ?: "Sandbox belum diperiksa", color = Muted, size = 13)
                         Label("git, curl, Python, ripgrep dan patch. Unduhan membutuhkan koneksi internet dan ruang yang cukup.", color = Muted, size = 13)
                         if (state.busy) Action("Hentikan operasi") { engine.run { stop() } }
                         if (state.runtimeProgress.isNotBlank()) Label(state.runtimeProgress, color = Muted, size = 13)
