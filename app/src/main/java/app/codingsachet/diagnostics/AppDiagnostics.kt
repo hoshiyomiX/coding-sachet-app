@@ -98,6 +98,13 @@ object AppDiagnostics {
             screen?.takeIf { it in LogcatPolicy.SCREENS }?.let { put("screen", it) }; count?.let { put("count", it) }
         }.toString())
     }
+    fun turnEvent(metadata: JsonObject) {
+        // Apply the same allowlist before writing to Logcat as when exporting to disk.
+        val payload = JsonObject(metadata + ("session" to JsonPrimitive(session)))
+        val policy = LogcatPolicy(Process.myUid(), Process.myPid(), 0, session)
+        val body = policy.sanitize(payload) ?: return
+        Log.i("SachetEvent", JsonObject(body + ("session" to JsonPrimitive(session))).toString())
+    }
     fun error(error: Throwable, stage: String = "native") {
         event("operation_error", stage, (error as? RpcFailure)?.method, (error as? RpcFailure)?.code)
         // Never pass Throwable to Android Log: its message may contain credentials or transcript text.

@@ -96,6 +96,8 @@ class TestHost : EngineHost {
     var saveRelease: CompletableDeferred<Unit>? = null
     var foreground = false
     val workEvents = mutableListOf<Boolean>()
+    val turnEvents = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+    override fun turnDiagnostic(metadata: JsonObject) { turnEvents += metadata }
     val providerSaves = mutableListOf<Pair<Provider, String>>()
     override suspend fun provider() = Provider(model = "test") to "test-key"
     override suspend fun saveProvider(provider: Provider, key: String) { providerSaves += provider to key }
@@ -680,6 +682,24 @@ class EngineTest {
         waitForCondition { host.processes.single().destroyed && !engine.state.value.busy }
         assertEquals("partial", host.saved[engine.state.value.session!!.id]!!.messages.last().text)
         assertTrue(engine.state.value.session!!.interrupted)
+    }
+    @Test fun turnDiagnosticsCoverStreamingErrorsAndCompletionWithoutConversation() = fixture { engine, host, _ ->
+        engine.send("private prompt")
+        val process = host.processes.single()
+        process.emit("""{"method":"item/agentMessage/delta","params":{"delta":"private answer"}}""")
+        process.emit("""{"method":"error","params":{"error":{"code":429,"message":"private error"}}}""")
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"failed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertEquals(listOf("turn_begin", "turn_first_delta", "turn_error", "turn_complete"), host.turnEvents.map { it["event"]!!.jsonPrimitive.content })
+        assertEquals(429, host.turnEvents[2]["code"]!!.jsonPrimitive.int)
+        assertEquals(1, host.turnEvents.last()["deltaCount"]!!.jsonPrimitive.int)
+        assertFalse(host.turnEvents.toString().contains("private"))
+    }
+    @Test fun turnDiagnosticsRecordInterruptAndDisconnectWithoutDelta() = fixture { engine, host, _ ->
+        engine.send("private prompt"); engine.stop(); engine.disconnect()
+        assertEquals(listOf("turn_begin", "turn_interrupt", "turn_complete"), host.turnEvents.map { it["event"]!!.jsonPrimitive.content })
+        assertEquals("disconnected", host.turnEvents.last()["status"]!!.jsonPrimitive.content)
+        assertEquals(0, host.turnEvents.last()["deltaCount"]!!.jsonPrimitive.int)
     }
     @Test fun streamCheckpointsAreBatchedAndCompletionFlushesFinalText() = fixture { engine, host, _ ->
         engine.send("hello"); val before = host.saves

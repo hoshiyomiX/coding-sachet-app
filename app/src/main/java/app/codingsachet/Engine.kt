@@ -40,6 +40,7 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override fun stopService() { context.stopService(Intent(context, RuntimeService::class.java)) }
     override fun diagnostic(event: String, method: String?, code: Int?, durationMs: Long?) = AppDiagnostics.event(event, method = method, code = code, durationMs = durationMs)
     override fun diagnosticError(error: Throwable) = AppDiagnostics.error(error)
+    override fun turnDiagnostic(metadata: kotlinx.serialization.json.JsonObject) = AppDiagnostics.turnEvent(metadata)
 }
 
 class Engine private constructor(context: Context) : EngineController(AndroidEngineHost(context),

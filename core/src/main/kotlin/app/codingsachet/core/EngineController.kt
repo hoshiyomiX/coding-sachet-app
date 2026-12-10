@@ -55,11 +55,13 @@ interface EngineHost {
     fun stopService()
     fun diagnostic(event: String, method: String? = null, code: Int? = null, durationMs: Long? = null) {}
     fun diagnosticError(error: Throwable) {}
+    fun turnDiagnostic(metadata: JsonObject) {}
 }
 
 open class EngineController(private val host: EngineHost, val workspace: Workspace,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)) {
     private val mutable = MutableStateFlow(AppState())
+    private val turnDiagnostics = TurnDiagnostics(host::turnDiagnostic)
     val state = mutable.asStateFlow()
     private var apiKey = ""
     private var rpc: RpcClient? = null
@@ -748,6 +750,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             val active = operation; closingOperation = active; operation = null
             val metadata = metadataOperation; metadataOperation = null
             val old = rpc; rpc = null; connectedProject = null
+            turnDiagnostics.finish("disconnected")
             val readers = processJob; processJob = null
             watchdog?.cancel(); checkpoint?.cancelAndJoin(); checkpoint = null; turnId = null
             if (active != caller) active?.cancel()
@@ -839,6 +842,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 session.threadId!!
             }
             taskThreadId = thread
+            turnDiagnostics.start()
             val result = client.request("turn/start", buildJsonObject {
                 put("threadId", thread)
                 session.selectedModel?.let { selected ->
@@ -873,6 +877,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             throw e
         } catch (e: Exception) {
             mutable.update { it.copy(error = safeError(e), providerLink = LinkState.DISCONNECTED) }
+            turnDiagnostics.error((e as? RpcFailure)?.code)
+            turnDiagnostics.finish("failed")
             try {
                 if (resendPrefix != null && turnId == null && e is RpcFailure && e.code != null) {
                     val prefix = resendPrefix!!
@@ -908,6 +914,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
         val client = rpc; val thread = state.value.session?.threadId; val turn = turnId
         if (client != null && thread != null && turn != null) {
+            turnDiagnostics.interrupt()
             try {
                 client.request("turn/interrupt", buildJsonObject { put("threadId", thread); put("turnId", turn) })
                 watchdog?.cancel(); watchdog = scope.launch { delay(10_000); if (state.value.busy) disconnect() }
@@ -1030,6 +1037,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             }
             "item/agentMessage/delta" -> {
                 val delta = params["delta"]?.jsonPrimitive?.content.orEmpty()
+                if (delta.isNotEmpty()) turnDiagnostics.delta()
                 streamChars += delta.length
                 if (streamChars > 2_000_000) { mutable.update { it.copy(error = "Output melampaui 2 juta karakter; task dihentikan") }; scope.launch { if (rpc === client) disconnect() }; return }
                 val previous = state.value.session ?: return
@@ -1067,6 +1075,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 watchdog?.cancel(); finishSnapshot()
                 val turn = params["turn"] as? JsonObject
                 val status = turn?.get("status")?.jsonPrimitive?.content ?: "unknown"
+                turnDiagnostics.finish(status)
                 val id = turn?.get("id")?.jsonPrimitive?.contentOrNull
                 completedTurnId = id?.takeIf { status == "completed" }
                 if (id != null) state.value.session?.threadId?.let { associateTurn(it, id, status == "completed") }
@@ -1091,6 +1100,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 val code = (failure?.get("code") as? JsonPrimitive)?.intOrNull
                 val message = (failure?.get("message") as? JsonPrimitive)?.contentOrNull ?: "Codex melaporkan error"
                 host.diagnostic("operation_error", code = code)
+                turnDiagnostics.error(code)
                 mutable.update { it.copy(error = visibleText(message).take(600) + "\nevent=error code=${code ?: "native"} stage=native runtime=Codex-0.174.0",
                     info = "Engine melaporkan error; menunggu status akhir task") }
             }

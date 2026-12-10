@@ -27,6 +27,9 @@ class LogcatPolicy(private val uid: Int, private val pid: Int, private val start
     }
     private fun structured(body: String): String? {
         val value = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
+        return sanitize(value)?.toString()
+    }
+    fun sanitize(value: JsonObject): JsonObject? {
         fun text(key: String) = (value[key] as? JsonPrimitive)?.contentOrNull
         if (text("session") != session || text("event") !in EVENTS) return null
         return buildJsonObject {
@@ -34,10 +37,14 @@ class LogcatPolicy(private val uid: Int, private val pid: Int, private val start
             text("method")?.takeIf { it in METHODS }?.let { put("method", it) }
             text("screen")?.takeIf { it in SCREENS }?.let { put("screen", it) }
             text("stage")?.takeIf { it in STAGES }?.let { put("stage", it) }
+            text("status")?.takeIf { it in TURN_STATUSES }?.let { put("status", it) }
+            for (key in listOf("turnSequence", "elapsedMs", "firstDeltaMs", "deltaCount")) {
+                (value[key] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0 }?.let { put(key, it) }
+            }
             (value["code"] as? JsonPrimitive)?.intOrNull?.let { put("code", it) }
             (value["durationMs"] as? JsonPrimitive)?.longOrNull?.takeIf { it in 0..86_400_000 }?.let { put("durationMs", it) }
             (value["count"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 0..100_000 }?.let { put("count", it) }
-        }.toString()
+        }
     }
     private fun crash(body: String): String? {
         val text = body.trim()
@@ -47,7 +54,8 @@ class LogcatPolicy(private val uid: Int, private val pid: Int, private val start
         return text.takeIf { Regex("^at (?:app\\.codingsachet|java|javax|android|androidx|kotlin|kotlinx|okhttp3|okio)\\.[A-Za-z0-9_.$]+\\((?:[A-Za-z0-9_.$]+\\.(?:kt|java):\\d+|Native Method|Unknown Source)\\)$").matches(it) }
     }
     companion object {
-        val EVENTS = setOf("app_start", "app_resume", "app_pause", "navigation", "rpc_start", "rpc_end", "rpc_error", "provider_catalog", "provider_check", "provider_save", "operation_error", "runtime_start", "runtime_end", "runtime_error", "draft_saved", "capture_error")
+        val TURN_STATUSES = setOf("completed", "failed", "interrupted", "disconnected", "unknown")
+        val EVENTS = setOf("app_start", "app_resume", "app_pause", "navigation", "rpc_start", "rpc_end", "rpc_error", "provider_catalog", "provider_check", "provider_save", "operation_error", "runtime_start", "runtime_end", "runtime_error", "draft_saved", "capture_error", "turn_begin", "turn_first_delta", "turn_complete", "turn_error", "turn_interrupt")
         val SCREENS = setOf("chat", "files", "changes", "drawer", "projects", "settings", "provider", "runtime", "appearance", "storage", "diagnostics")
         val STAGES = setOf("native", "provider", "storage", "runtime", "navigation", "logcat")
         val METHODS = NativeThreads.METHODS + setOf("initialize", "model/list", "collaborationMode/list", "thread/start", "thread/resume", "thread/compact/start", "turn/start", "turn/interrupt")

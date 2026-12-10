@@ -28,6 +28,12 @@ class DiagnosticLogTest {
         assertTrue(policy.accept(line(tag = "AndroidRuntime", body = " at app.codingsachet.MainActivity.onCreate(MainActivity.kt:50)"))!!.contains("MainActivity.kt:50"))
         assertNull(policy.accept(line(tag = "AndroidRuntime", body = "prompt and response dump")))
     }
+    @Test fun turnTelemetryKeepsTimingAndCountsButDropsPromptAndResponseFields() {
+        val policy = LogcatPolicy(10123, 321, 1700000000000, "session-1")
+        val line = policy.accept(line(body = """{"session":"session-1","event":"turn_complete","status":"interrupted","elapsedMs":130000,"firstDeltaMs":null,"deltaCount":0,"prompt":"private prompt","response":"private answer"}"""))!!
+        assertTrue(line.contains("130000")); assertTrue(line.contains("interrupted")); assertTrue(line.contains("deltaCount"))
+        assertFalse(line.contains("private")); assertFalse(line.contains("response"))
+    }
     @Test fun fileRotationPreservesStartupAndRecentRecordsWithinByteLimit() {
         val root = Files.createTempDirectory("diagnostics").toFile()
         try {
