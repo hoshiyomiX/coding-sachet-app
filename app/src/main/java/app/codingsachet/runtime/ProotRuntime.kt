@@ -52,7 +52,7 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
                 put("PROOT_LOADER", "$native/libproot-loader.so")
                 put("PROOT_TMP_DIR", context.cacheDir.path)
                 put("HOME", "/root"); put("TMPDIR", "/tmp")
-                put("PATH", "/usr/local/bin:/usr/bin:/bin")
+                put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
                 put("CODEX_HOME", "/codex-home"); put("SACHET_API_KEY", apiKey)
                 put("SACHET_PROCESS_TOKEN", processToken)
                 put("LANG", "C.UTF-8"); put("TERM", "dumb")
