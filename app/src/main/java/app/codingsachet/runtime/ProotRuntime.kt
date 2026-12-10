@@ -7,8 +7,13 @@ import java.io.File
 import android.net.ConnectivityManager
 import java.security.KeyStore
 import android.util.Base64
+import android.os.Process as AndroidProcess
+import java.util.UUID
+import java.util.WeakHashMap
 
 class ProotRuntime(private val context: Context, val installer: RuntimeInstaller) {
+    private val processTokens = WeakHashMap<Process, String>()
+
     fun launch(project: File, provider: Provider, apiKey: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process {
         check(installer.ready) { "Runtime belum dipasang" }
         val native = context.applicationInfo.nativeLibraryDir
@@ -36,7 +41,8 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
         val args = listOf("$native/libproot.so", "--link2symlink", "-0", "-r", installer.rootfs.path,
             "-b", "/dev", "-b", "/proc", "-b", "${project.path}:/workspace",
             "-b", "${installer.codexHome.path}:/codex-home", "-w", "/workspace") + command
-        return ProcessBuilder(args).apply {
+        val processToken = UUID.randomUUID().toString()
+        val process = ProcessBuilder(args).apply {
             redirectErrorStream(command.first() != "/usr/local/bin/codex")
             environment().apply {
                 remove("LD_PRELOAD")
@@ -46,8 +52,28 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
                 put("HOME", "/root"); put("TMPDIR", "/tmp")
                 put("PATH", "/usr/local/bin:/usr/bin:/bin")
                 put("CODEX_HOME", "/codex-home"); put("SACHET_API_KEY", apiKey)
+                put("SACHET_PROCESS_TOKEN", processToken)
                 put("LANG", "C.UTF-8"); put("TERM", "dumb")
             }
         }.start()
+        synchronized(processTokens) { processTokens[process] = processToken }
+        return process
+    }
+
+    /** Force-stop the tagged PRoot process and guest descendants, which otherwise outlive PRoot. */
+    fun terminate(process: Process) {
+        val token = synchronized(processTokens) { processTokens.remove(process) }
+        if (token != null) {
+            repeat(5) {
+                val pids = ProcessTokenScanner.findPids(token)
+                pids.filter { it != AndroidProcess.myPid() }.forEach { pid ->
+                    runCatching { AndroidProcess.killProcess(pid) }
+                }
+                runCatching { process.destroyForcibly() }
+                if (pids.isEmpty()) return
+                runCatching { Thread.sleep(25) }
+            }
+        }
+        runCatching { process.destroyForcibly() }
     }
 }

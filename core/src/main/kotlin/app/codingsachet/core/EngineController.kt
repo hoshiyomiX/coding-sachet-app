@@ -50,6 +50,7 @@ interface EngineHost {
     suspend fun snapshotReferences(): Set<String>
     suspend fun install(progress: (String) -> Unit)
     fun launch(project: File, provider: Provider, key: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process
+    fun terminateProcess(process: Process) { process.destroyForcibly() }
     fun foreground(active: Boolean)
     fun stopService()
     fun diagnostic(event: String, method: String? = null, code: Int? = null, durationMs: Long? = null) {}
@@ -69,7 +70,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var streamChars = 0
     private var watchdog: Job? = null
     private var installing = false
-    @Volatile private var toolsProcess: Process? = null
+    private val toolsProcessLock = Any()
+    private var toolsProcess: Process? = null
+    private var toolsStarting = false
+    private var toolsStopRequested = false
     private val connectionLock = Mutex()
     private val shutdownLock = Mutex()
     private var operation: Job? = null
@@ -117,7 +121,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     catch (e: CancellationException) { throw e }
                     catch (e: Exception) { host.diagnosticError(e); mutable.update { it.copy(error = safeError(e)) } }
                 }
-            } catch (e: Exception) { mutable.update { it.copy(loading = false, error = "Pemuatan pengaturan/riwayat gagal. ${safeError(e)}") } }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { mutable.update { it.copy(loading = false, error = "Pemuatan pengaturan/riwayat gagal. ${safeError(e)}") } }
         }
     }
     fun networkLost() { mutable.update { it.copy(providerLink = LinkState.DISCONNECTED, info = "Jaringan offline. Tidak ada retry task otomatis.") } }
@@ -280,6 +285,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             mutable.update { it.copy(runtimeReady = host.ready, runtimeProgress = if (host.ready) "Runtime siap" else "Runtime belum siap") }
             host.diagnostic("runtime_end")
             if (host.ready && (state.value.selectedProject != null || state.value.session?.project != null)) setupToolsOperation()
+        } catch (e: CancellationException) {
+            mutable.update { it.copy(runtimeProgress = "Pemasangan runtime dibatalkan") }
+            throw e
         } catch (e: Exception) {
             mutable.update { it.copy(runtimeProgress = if (host.ready) "Runtime siap; coding tools gagal" else "Pemasangan runtime gagal") }
             throw e
@@ -299,15 +307,38 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         try {
             host.foreground(true)
             withContext(Dispatchers.IO) {
-                val process = host.launch(workspace.project(project), state.value.provider, "", listOf("/bin/sh", "-lc", "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git curl ca-certificates python3 ripgrep patch bubblewrap"))
-                toolsProcess = process
+                synchronized(toolsProcessLock) { toolsStarting = true; toolsStopRequested = false }
+                val process = try {
+                    host.launch(workspace.project(project), state.value.provider, "", listOf("/bin/sh", "-lc", "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -f install -y && DEBIAN_FRONTEND=noninteractive dpkg --configure -a && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git curl ca-certificates python3 ripgrep patch bubblewrap"))
+                } catch (e: Exception) {
+                    synchronized(toolsProcessLock) { toolsStarting = false; toolsStopRequested = false }
+                    throw e
+                }
+                val stopImmediately = synchronized(toolsProcessLock) {
+                    toolsProcess = process
+                    toolsStarting = false
+                    toolsStopRequested
+                }
+                if (stopImmediately) host.terminateProcess(process)
                 var deadline: Job? = null
                 try {
                     currentCoroutineContext().ensureActive()
-                    deadline = scope.launch { delay(10 * 60 * 1000L); withContext(Dispatchers.IO) { process.destroyForcibly() } }
+                    deadline = scope.launch { delay(10 * 60 * 1000L); withContext(Dispatchers.IO) { host.terminateProcess(process) } }
                     process.inputStream.use { input -> val buffer = ByteArray(4096); while(input.read(buffer) >= 0) { /* discard package output */ } }
-                    check(process.waitFor() == 0) { "Setup tools gagal. Periksa jaringan/storage dan coba lagi." }
-                } finally { deadline?.cancel(); ProcessTransport(process).close(); toolsProcess = null }
+                    val exitCode = process.waitFor()
+                    val stopped = synchronized(toolsProcessLock) { toolsStopRequested }
+                    check(exitCode == 0) {
+                        if (stopped) "Setup tools dihentikan. Coba lagi untuk memulihkan konfigurasi paket." else "Setup tools gagal. Periksa jaringan/storage dan coba lagi."
+                    }
+                } finally {
+                    deadline?.cancel()
+                    try {
+                        host.terminateProcess(process)
+                    } finally {
+                        ProcessTransport(process).close()
+                        synchronized(toolsProcessLock) { toolsProcess = null; toolsStarting = false; toolsStopRequested = false }
+                    }
+                }
             }
             mutable.update { it.copy(runtimeProgress = "Tools siap: git, curl, Python, ripgrep, patch") }; host.diagnostic("runtime_end")
         } catch (e: Exception) {
@@ -853,8 +884,28 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     suspend fun stop() {
-        toolsProcess?.let { withContext(Dispatchers.IO) { it.destroy() }; return }
-        if (installing) { mutable.update { it.copy(info = "Pemasangan runtime sedang menyelesaikan ekstraksi atomik; tunggu hingga selesai.") }; return }
+        val (process, startingTools) = synchronized(toolsProcessLock) {
+            when {
+                toolsProcess != null -> { toolsStopRequested = true; toolsProcess to false }
+                toolsStarting -> { toolsStopRequested = true; null to true }
+                else -> null to false
+            }
+        }
+        if (process != null) { withContext(Dispatchers.IO) { host.terminateProcess(process) }; return }
+        if (startingTools) {
+            mutable.update {
+                it.copy(
+                    info = "Permintaan hentikan dicatat; proses coding tools akan dihentikan saat mulai.",
+                    runtimeProgress = "Menghentikan coding tools saat proses mulai…",
+                )
+            }
+            return
+        }
+        if (installing) {
+            operation?.cancel()
+            mutable.update { it.copy(info = "Pembatalan runtime diminta; langkah aktivasi yang aman akan diselesaikan terlebih dahulu.") }
+            return
+        }
         val client = rpc; val thread = state.value.session?.threadId; val turn = turnId
         if (client != null && thread != null && turn != null) {
             try {

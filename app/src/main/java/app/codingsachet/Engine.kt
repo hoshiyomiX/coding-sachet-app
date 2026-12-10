@@ -35,6 +35,7 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override suspend fun snapshotReferences() = stores.snapshotReferences()
     override suspend fun install(progress: (String) -> Unit) = installer.install(progress)
     override fun launch(project: File, provider: Provider, key: String, command: List<String>) = runtime.launch(project, provider, key, command)
+    override fun terminateProcess(process: Process) = runtime.terminate(process)
     override fun foreground(active: Boolean) { context.startForegroundService(Intent(context, RuntimeService::class.java).setAction(if (active) "ACTIVE" else "IDLE")) }
     override fun stopService() { context.stopService(Intent(context, RuntimeService::class.java)) }
     override fun diagnostic(event: String, method: String?, code: Int?, durationMs: Long?) = AppDiagnostics.event(event, method = method, code = code, durationMs = durationMs)

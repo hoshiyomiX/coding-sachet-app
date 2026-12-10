@@ -83,9 +83,15 @@ class TestHost : EngineHost {
     var installCalls = 0
     var installFailure: IOException? = null
     var installGate: CompletableDeferred<Unit>? = null
+    var installCancelled = false
     var toolsInstallCalls = 0
     var blockToolsInstall = false
+    var failToolsOutput = false
     var toolsProcess: Process? = null
+    var toolsTerminationCalls = 0
+    var toolsLaunchEntered: CountDownLatch? = null
+    var toolsLaunchRelease: CountDownLatch? = null
+    var toolsCommand: List<String>? = null
     var saveEntered: CompletableDeferred<Unit>? = null
     var saveRelease: CompletableDeferred<Unit>? = null
     var foreground = false
@@ -107,7 +113,8 @@ class TestHost : EngineHost {
     override suspend fun install(progress: (String) -> Unit) {
         installCalls++
         progress("Mengunduh runtime…")
-        installGate?.await()
+        try { installGate?.await() }
+        catch (e: CancellationException) { installCancelled = true; throw e }
         installFailure?.let { throw it }
         ready = true
     }
@@ -116,11 +123,20 @@ class TestHost : EngineHost {
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
         if (command.firstOrNull() == "/bin/sh") {
             toolsInstallCalls++
-            return if (blockToolsInstall) BlockingToolProcess().also { toolsProcess = it } else CompletedProcess()
+            toolsCommand = command
+            toolsLaunchEntered?.countDown()
+            toolsLaunchRelease?.await(5, TimeUnit.SECONDS)
+            return if (blockToolsInstall) BlockingToolProcess().also { toolsProcess = it }
+            else if (failToolsOutput) FailingToolProcess().also { toolsProcess = it }
+            else CompletedProcess().also { toolsProcess = it }
         }
         launchEntered?.countDown(); check(launchRelease?.await(5, TimeUnit.SECONDS) != false)
         launchedProjects += project
         return ScriptedProcess().also { it.reply = reply; it.holdRevert = holdRevert; it.nativeMetadata = nativeMetadata; it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
+    }
+    override fun terminateProcess(process: Process) {
+        if (process === toolsProcess) toolsTerminationCalls++
+        process.destroyForcibly()
     }
 }
 
@@ -134,15 +150,32 @@ private class CompletedProcess : Process() {
     override fun destroy() = Unit
 }
 
+private class FailingToolProcess : Process() {
+    private var destroyed = false
+    override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+    override fun getInputStream(): InputStream = object : InputStream() {
+        override fun read(): Int = throw IOException("simulated stream failure")
+    }
+    override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
+    override fun waitFor(): Int = if (destroyed) 143 else 0
+    override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = destroyed
+    override fun exitValue(): Int = if (destroyed) 143 else 0
+    override fun destroy() { destroyed = true }
+}
+
 private class BlockingToolProcess : Process() {
     private val monitor = Object()
     val started = CountDownLatch(1)
     @Volatile var destroyed = false
         private set
+    @Volatile var stoppedWhileReading = false
+        private set
+    @Volatile private var readFinished = false
     private val output = object : InputStream() {
         override fun read(): Int = synchronized(monitor) {
             started.countDown()
             if (!destroyed) monitor.wait(2_000)
+            readFinished = true
             -1
         }
     }
@@ -152,7 +185,7 @@ private class BlockingToolProcess : Process() {
     override fun waitFor(): Int = if (destroyed) 143 else 0
     override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = destroyed
     override fun exitValue(): Int = if (destroyed) 143 else throw IllegalThreadStateException()
-    override fun destroy() { synchronized(monitor) { destroyed = true; monitor.notifyAll() } }
+    override fun destroy() { synchronized(monitor) { if (!readFinished) stoppedWhileReading = true; destroyed = true; monitor.notifyAll() } }
 }
 
 suspend fun waitForCondition(timeoutMs: Long = 5_000, test: () -> Boolean) = withTimeout(timeoutMs) { while (!test()) delay(5) }
@@ -170,6 +203,7 @@ class EngineTest {
         assertEquals(1, host.toolsInstallCalls)
         assertTrue(engine.state.value.runtimeReady)
         assertTrue(engine.state.value.runtimeProgress.contains("Tools siap"))
+        assertTrue(host.toolsCommand?.last()?.startsWith("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -f install -y && DEBIAN_FRONTEND=noninteractive dpkg --configure -a && DEBIAN_FRONTEND=noninteractive apt-get install") == true)
     }
 
     @Test fun stopCancelsAutomaticToolsInstallAfterRuntimeInstall() = fixture(
@@ -184,6 +218,45 @@ class EngineTest {
         engine.stop()
         assertTrue((host.toolsProcess as BlockingToolProcess).destroyed, "stop must terminate the active package process")
         waitForCondition { !engine.state.value.busy }
+    }
+
+    @Test fun stopDuringToolProcessLaunchIsRememberedAndStopsItOnceStarted() = fixture(
+        createProject = false,
+        prepare = { host ->
+            host.ready = false
+            host.blockToolsInstall = true
+            host.saved["existing"] = ChatSession("existing", "demo")
+            host.toolsLaunchEntered = CountDownLatch(1)
+            host.toolsLaunchRelease = CountDownLatch(1)
+        },
+    ) { engine, host, _ ->
+        waitForCondition { host.toolsLaunchEntered?.count == 0L }
+        engine.stop()
+        assertTrue(engine.state.value.runtimeProgress.contains("Menghentikan"))
+        host.toolsLaunchRelease!!.countDown()
+        waitForCondition { (host.toolsProcess as? BlockingToolProcess)?.stoppedWhileReading == true }
+        waitForCondition { !engine.state.value.busy }
+    }
+
+    @Test fun stopCancelsCancellableRuntimeInstallation() = fixture(
+        createProject = false,
+        prepare = { host ->
+            host.ready = false
+            host.installGate = CompletableDeferred()
+        },
+    ) { engine, host, _ ->
+        waitForCondition { host.installCalls == 1 && engine.state.value.busy }
+        engine.stop()
+        waitForCondition { !engine.state.value.busy }
+        assertTrue(host.installCancelled)
+        assertFalse(engine.state.value.runtimeReady)
+        assertNull(engine.state.value.error)
+    }
+
+    @Test fun failedToolsOutputUsesHostTerminationToCleanTaggedProcesses() = fixture { engine, host, _ ->
+        host.failToolsOutput = true
+        assertFailsWith<IOException> { engine.setupTools() }
+        assertTrue(host.toolsTerminationCalls > 0)
     }
 
     @Test fun startupInstallFailureIsVisibleAndCanBeRetriedWithoutDuplicateInstall() = fixture(
