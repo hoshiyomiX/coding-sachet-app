@@ -44,7 +44,7 @@ class RuntimeInstaller(private val context: Context) {
             val manifest = Json.parseToJsonElement(text).jsonObject
             check(manifest["_abi"]?.jsonPrimitive?.content == BuildConfig.RUNTIME_ABI) { "ABI runtime assets tidak sesuai APK" }
             check(validNative(manifest)) { "Native runtime tidak lengkap atau checksum tidak sesuai" }
-            for (name in listOf("rootfs.bin", "codex.bin")) {
+            for (name in listOf("rootfs.bin", "codex.bin", "code-mode-host.bin")) {
                 progress("Memverifikasi $name…")
                 val archive = File(staging, name)
                 val digest = MessageDigest.getInstance("SHA-256")
@@ -72,6 +72,20 @@ class RuntimeInstaller(private val context: Context) {
             File(guest, "usr/local/bin").mkdirs()
             codexBinary.inputStream().use { input -> File(guest, "usr/local/bin/codex").outputStream().use { copyCancellable(input, it) } }
             check(File(guest, "usr/local/bin/codex").setExecutable(true, true))
+            progress("Memasang Code Mode host…")
+            val helperDir = File(staging, "code-mode-host").apply { mkdirs() }
+            extract(File(staging, "code-mode-host.bin"), helperDir)
+            val helperName = "codex-code-mode-host-${if (BuildConfig.RUNTIME_ABI == "arm64-v8a") "aarch64" else "x86_64"}-unknown-linux-musl"
+            var helper: File? = null
+            for (candidate in helperDir.walkTopDown()) {
+                currentCoroutineContext().ensureActive()
+                if (candidate.isFile && candidate.name == helperName) { helper = candidate; break }
+            }
+            val helperBinary = helper ?: error("Binary Code Mode host tidak ditemukan")
+            // Codex resolves this helper beside its own executable (install-context v0.174.0).
+            val helperTarget = File(guest, "usr/local/bin/codex-code-mode-host")
+            helperBinary.inputStream().use { input -> helperTarget.outputStream().use { copyCancellable(input, it) } }
+            check(helperTarget.setExecutable(true, true))
             listOf("workspace", "codex-home", "tmp", "dev", "proc", "root").forEach { File(guest, it).mkdirs() }
             File(guest, "etc/resolv.conf").apply { delete(); writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n") }
             check(context.filesDir.usableSpace > 100L * 1024 * 1024) { "Sisa storage kurang dari 100 MiB" }
@@ -93,7 +107,7 @@ class RuntimeInstaller(private val context: Context) {
     private fun validGuest(guest: File): Boolean {
         val arch = if (BuildConfig.RUNTIME_ABI == "arm64-v8a") "aarch64" else "x86_64"
         val loader = if (arch == "aarch64") "ld-linux-aarch64.so.1" else "ld-linux-x86-64.so.2"
-        return listOf("bin/sh", "usr/bin/bash", "usr/bin/dash", "usr/bin/env", "usr/local/bin/codex",
+        return listOf("bin/sh", "usr/bin/bash", "usr/bin/dash", "usr/bin/env", "usr/local/bin/codex", "usr/local/bin/codex-code-mode-host",
             "usr/lib/$arch-linux-gnu/$loader", "usr/lib/$arch-linux-gnu/libc.so.6").all {
             val file = File(guest, it)
             file.canonicalPath.startsWith(guest.canonicalPath + "/") && file.isFile && file.length() > 0 && file.canExecute()

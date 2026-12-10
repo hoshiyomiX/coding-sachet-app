@@ -21,6 +21,12 @@ def prepare():
             with tf.extractfile(member) as source, open(binary, 'wb') as target: shutil.copyfileobj(source, target)
             binary.chmod(0o755)
     home = WORK / 'codex-home'; home.mkdir(exist_ok=True)
+    # Match the APK installer: the code-mode helper must live beside Codex.
+    with tarfile.open(ROOT / 'app/src/main/assets/runtime/code-mode-host.bin') as tf:
+        member = next(m for m in tf if m.isfile() and m.name == 'codex-code-mode-host-aarch64-unknown-linux-musl')
+        helper = guest / 'usr/local/bin/codex-code-mode-host'
+        with tf.extractfile(member) as source, helper.open('wb') as target: shutil.copyfileobj(source, target)
+        helper.chmod(0o755)
     project = WORK / 'workspace'; project.mkdir(exist_ok=True)
     (guest / 'codex-home').mkdir(exist_ok=True); (guest / 'workspace').mkdir(exist_ok=True)
     env = os.environ.copy(); env.update(HOME='/root', TMPDIR='/tmp', CODEX_HOME='/codex-home', PATH='/usr/local/bin:/usr/bin:/bin', RUST_LOG='error')
@@ -33,6 +39,10 @@ def prepare():
 
 def main():
     args, env = prepare()
+    helper = subprocess.run(args[:-1] + ['/usr/local/bin/codex-code-mode-host', '--help'], env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert helper.returncode == 0 and '--listen' in helper.stdout, 'Code Mode host failed to execute: ' + helper.stderr[-1000:]
+    print('PASS bundled Code Mode host executes under PRoot', flush=True)
     version = subprocess.run(args + ['--version'], env=env, capture_output=True, text=True, timeout=30)
     print('VERSION', version.returncode, version.stdout.strip(), flush=True)
     if version.returncode: raise RuntimeError(version.stderr[-2000:])

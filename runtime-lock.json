@@ -1,4 +1,5 @@
 {
+  "code-mode-host": {"url":"https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz","sha256":"3aa036ef5704bd69b6a879a2cd660269fb34419423773fbbe0fe491109b25198"},
   "codex": {"url":"https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-aarch64-unknown-linux-musl.tar.gz","sha256":"0e9d1672dababe7ff0acdb78126d44faefaba7481805e7f1adad6f96e371275f"},
   "rootfs": {"url":"https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz","sha256":"a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"},
   "proot": {"url":"https://packages-cf.termux.dev/apt/termux-main/pool/main/p/proot/proot_5.1.107.104_aarch64.deb","sha256":"deecd14c8f2e05f2235d9edddc211ba288033091e10dbc06c0619a5af6f064db"},

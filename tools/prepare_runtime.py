@@ -48,7 +48,7 @@ def main():
     notices = assets / 'notices'; notices.mkdir(exist_ok=True)
     arch = 'aarch64' if abi == 'arm64-v8a' else 'x86_64'
     outputs = {'_abi': abi, '_codexBinary': f'codex-{arch}-unknown-linux-musl'}
-    for name in ('rootfs', 'codex'):
+    for name in ('rootfs', 'codex', 'code-mode-host'):
         target = assets / (name + '.bin'); shutil.copyfile(paths[name], target)
         outputs[target.name] = digest(target)
     wanted = {'bin/proot':'libproot.so', 'libexec/proot/loader':'libproot-loader.so', 'lib/libtalloc.so.2.5.0':'libtalloc.so', 'lib/libandroid-shmem.so':'libandroid-shmem.so'}

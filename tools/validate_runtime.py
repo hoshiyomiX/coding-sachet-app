@@ -17,13 +17,13 @@ def validate(root, abi):
     assets = root / 'app/src/main/assets/runtime'
     native = root / 'app/src/main/jniLibs' / abi
     manifest = json.loads((assets / 'manifest.json').read_text())
-    required = {'_abi', '_codexBinary', 'rootfs.bin', 'codex.bin', *NATIVE}
+    required = {'_abi', '_codexBinary', 'rootfs.bin', 'codex.bin', 'code-mode-host.bin', *NATIVE}
     if set(manifest) != required:
-        raise ValueError('manifest must contain exactly the ABI, Codex binary and six payload checksums')
+        raise ValueError('manifest must contain exactly the ABI, Codex binary and seven payload checksums')
     if manifest['_abi'] != abi or manifest['_codexBinary'] != f'codex-{arch}-unknown-linux-musl':
         raise ValueError('manifest ABI or Codex binary does not match runtimeAbi')
     lock = json.loads((root / ('runtime-lock.json' if abi == 'arm64-v8a' else 'runtime-lock-x86_64.json')).read_text())
-    for name in ('rootfs.bin', 'codex.bin', *NATIVE):
+    for name in ('rootfs.bin', 'codex.bin', 'code-mode-host.bin', *NATIVE):
         expected = manifest[name]
         if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
             raise ValueError('invalid SHA256: ' + name)

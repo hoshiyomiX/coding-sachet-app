@@ -32,15 +32,16 @@ class ApkVerificationTest(unittest.TestCase):
         apk = self.root / (abi + '.apk')
         subprocess.run([self.aapt2, 'link', '--manifest', str(manifest), '-I', str(self.android_jar), '-o', str(apk)],
                        check=True, capture_output=True, timeout=30)
-        elf = bytearray(20); elf[:5] = b'\x7fELF\x02'; struct.pack_into('<H', elf, 18, 183 if abi == 'arm64-v8a' else 62)
+        elf = bytearray(20); elf[:6] = b'\x7fELF\x02\x01'; struct.pack_into('<H', elf, 18, 183 if abi == 'arm64-v8a' else 62)
 
         def archive(path):
             output = io.BytesIO()
             with tarfile.open(fileobj=output, mode='w:gz') as tar:
-                entry = tarfile.TarInfo(path); entry.size = len(elf); tar.addfile(entry, io.BytesIO(elf))
+                entry = tarfile.TarInfo(path); entry.size = len(elf); entry.mode = 0o755; tar.addfile(entry, io.BytesIO(elf))
             return output.getvalue()
 
-        assets = {'libproot.so': bytes(elf), 'codex.bin': archive('codex-test'), 'rootfs.bin': archive('usr/bin/dash')}
+        assets = {'libproot.so': bytes(elf), 'codex.bin': archive('codex-test'), 'rootfs.bin': archive('usr/bin/dash'),
+                  'code-mode-host.bin': archive('codex-code-mode-host-test')}
         runtime = {'_abi': abi, '_codexBinary': 'codex-test', **{n: hashlib.sha256(b).hexdigest() for n, b in assets.items()}}
         with zipfile.ZipFile(apk, 'a') as target:
             target.writestr('assets/runtime/manifest.json', json.dumps(runtime))
@@ -100,6 +101,37 @@ class ApkVerificationTest(unittest.TestCase):
     def test_native_checksum_mismatch_is_rejected(self):
         apk = self.fixture(); self.rewrite(apk, {'lib/arm64-v8a/libproot.so': b'tampered'})
         with self.assertRaises(AssertionError): self.verify(apk)
+
+    def test_missing_helper_manifest_entry_is_rejected(self):
+        apk = self.fixture()
+        with zipfile.ZipFile(apk) as source:
+            runtime = json.loads(source.read('assets/runtime/manifest.json'))
+        del runtime['code-mode-host.bin']
+        self.rewrite(apk, {'assets/runtime/manifest.json': json.dumps(runtime)})
+        with self.assertRaisesRegex(AssertionError, 'Code Mode host'):
+            self.verify(apk)
+
+    def test_corrupt_helper_is_rejected(self):
+        apk = self.fixture()
+        self.rewrite(apk, {'assets/runtime/code-mode-host.bin': b'corrupt'})
+        with self.assertRaisesRegex(AssertionError, 'Checksum mismatch: code-mode-host'):
+            self.verify(apk)
+
+    def test_wrong_helper_abi_with_matching_checksum_is_rejected(self):
+        apk = self.fixture()
+        with zipfile.ZipFile(apk) as source:
+            runtime = json.loads(source.read('assets/runtime/manifest.json'))
+            with tarfile.open(fileobj=io.BytesIO(source.read('assets/runtime/code-mode-host.bin'))) as tar:
+                entry = tar.next(); data = bytearray(tar.extractfile(entry).read())
+        struct.pack_into('<H', data, 18, 62)
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode='w:gz') as tar:
+            tar.addfile(entry, io.BytesIO(data))
+        payload = output.getvalue()
+        runtime['code-mode-host.bin'] = hashlib.sha256(payload).hexdigest()
+        self.rewrite(apk, {'assets/runtime/manifest.json': json.dumps(runtime), 'assets/runtime/code-mode-host.bin': payload})
+        with self.assertRaisesRegex(AssertionError, 'Wrong runtime ABI'):
+            self.verify(apk)
 
 
 if __name__ == '__main__': unittest.main()

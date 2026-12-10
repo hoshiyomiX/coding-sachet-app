@@ -23,7 +23,7 @@ class RuntimeContractTest(unittest.TestCase):
         arch, machine = validator.ARCH[abi]
         manifest = {'_abi': abi, '_codexBinary': f'codex-{arch}-unknown-linux-musl'}
         lock = {}
-        for name in ('rootfs.bin', 'codex.bin', *validator.NATIVE):
+        for name in ('rootfs.bin', 'codex.bin', 'code-mode-host.bin', *validator.NATIVE):
             data = bytearray(32)
             data[:6] = b'\x7fELF\x02\x01'
             struct.pack_into('<H', data, 18, machine)
@@ -42,6 +42,12 @@ class RuntimeContractTest(unittest.TestCase):
             with self.subTest(abi=abi):
                 self.fixture(abi)
                 validator.validate(self.root, abi)
+
+    def test_missing_code_mode_host_rejected(self):
+        assets, _, _ = self.fixture()
+        (assets / 'code-mode-host.bin').unlink()
+        with self.assertRaisesRegex(ValueError, 'missing or empty'):
+            validator.validate(self.root, 'arm64-v8a')
 
     def test_missing_or_corrupt_native_payload(self):
         _, native, _ = self.fixture()
