@@ -3,6 +3,20 @@ package app.codingsachet.core
 import kotlin.test.*
 
 class ChatPresentationTest {
+    @Test fun codeSelectionSurvivesFallbackAndRecreatedBlock() {
+        val selected = CodePageSelections().select("0/1", 1)
+        assertEquals(1, selected.page("0/1"))
+        assertEquals(1, selected.fallbackPage)
+        // Renderer may drop all rich blocks during parsing; selection belongs to message.
+        val recreated = selected.copy()
+        assertEquals(1, recreated.page("0/1"))
+        assertEquals(null, recreated.page("0/2"))
+        assertEquals(null, recreated.resume().fallbackPage)
+        assertEquals(null, recreated.resume().page("0/1"))
+        val automatic = CodePageSelections()
+        assertEquals(2, automatic.resolve("0/1", 3, true, true))
+        assertEquals(2, automatic.copy().resolve("0/1", 4, true, false))
+    }
     @Test fun streamingPagerFollowsTailAndPreservesManualSelectionThroughFinalParsing() {
         var paging = ReplyPaging(streaming = true)
         val text = "x".repeat(16_000) + "TAIL"

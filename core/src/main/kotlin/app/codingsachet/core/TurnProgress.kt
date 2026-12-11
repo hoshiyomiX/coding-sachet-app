@@ -4,6 +4,20 @@ enum class TurnPhase { Idle, Waiting, Thinking, Working, Answering }
 
 data class TurnProgress(val phase: TurnPhase = TurnPhase.Idle, val reasoningSummary: String = "")
 
+internal fun boundedSummary(text: String): String {
+    if (text.toByteArray(Charsets.UTF_8).size <= 16 * 1024) return text
+    val marker = "\n[dipotong]"
+    val budget = 16 * 1024 - marker.toByteArray().size
+    var end = 0; var bytes = 0
+    while (end < text.length) {
+        val code = text.codePointAt(end)
+        val size = String(Character.toChars(code)).toByteArray(Charsets.UTF_8).size
+        if (bytes + size > budget) break
+        bytes += size; end += Character.charCount(code)
+    }
+    return text.substring(0, end) + marker
+}
+
 /** Only protocol-provided summaries enter this bounded, in-memory accumulator. */
 internal class ReasoningSummaries {
     private val items = linkedMapOf<String, java.util.SortedMap<Long, String>>()

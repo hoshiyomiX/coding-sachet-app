@@ -26,13 +26,19 @@ import kotlinx.coroutines.withContext
     }
     val document = parsed?.takeIf { it.first == text }?.second
     var paging by remember { mutableStateOf(ReplyPaging(streaming = partial)) }
-    LaunchedEffect(following) { if (following) paging = paging.resume() }
+    var codeSelections by remember { mutableStateOf(CodePageSelections()) }
+    val selectCode: (String, Int?) -> Unit = { path, page ->
+        codeSelections = if (page == null) codeSelections.resume() else codeSelections.select(path, page)
+        onFollowChange(page == null)
+    }
+    LaunchedEffect(following) { if (following) { paging = paging.resume(); codeSelections = codeSelections.resume() } }
     // Plain-text fallback and long replies use a small viewport without discarding received text.
     val literal = document == null || document.literal
     val richPages = remember(document) { document?.takeUnless { it.literal }?.let { markdownBlockPages(it.blocks) }.orEmpty() }
     val pages = if (literal) ((text.length + 15_999) / 16_000).coerceAtLeast(1)
         else richPages.size.coerceAtLeast(1)
-    val shownPage = paging.resolve(pages, following)
+    val shownPage = if (literal && !following && codeSelections.fallbackPage != null)
+        codeSelections.fallbackPage!!.coerceIn(0, pages - 1) else paging.resolve(pages, following)
     val shownBlocks = richPages.getOrNull(shownPage).orEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val copyText: String
@@ -42,14 +48,15 @@ import kotlinx.coroutines.withContext
             copyText = shown
         } else {
             shownBlocks.forEachIndexed { index, block ->
-                RichBlockView(block, paging.streaming && index == shownBlocks.lastIndex, following, onFollowChange)
+                RichBlockView(block, paging.streaming && index == shownBlocks.lastIndex, following, onFollowChange,
+                    "$shownPage/$index", codeSelections, selectCode)
             }
             copyText = markdownVisibleBlocks(shownBlocks)
         }
         if (pages > 1) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            QuietControl("Sebelumnya", shownPage > 0) { paging = paging.select(shownPage - 1); onFollowChange(false) }
+            QuietControl("Sebelumnya", shownPage > 0) { codeSelections = codeSelections.resume(); paging = paging.select(shownPage - 1); onFollowChange(false) }
             Label("Bagian ${shownPage + 1}/$pages", color = Muted, size = 12)
-            QuietControl("Berikutnya", shownPage + 1 < pages) { paging = paging.select(shownPage + 1); onFollowChange(false) }
+            QuietControl("Berikutnya", shownPage + 1 < pages) { codeSelections = codeSelections.resume(); paging = paging.select(shownPage + 1); onFollowChange(false) }
             if (paging.selected != null) QuietControl("Ke pesan terbaru") { paging = paging.resume(); onFollowChange(true) }
         }
         if (literal || shownBlocks.none { it.hasPagedCode() }) CopyAction(copyText)
@@ -58,18 +65,26 @@ import kotlinx.coroutines.withContext
 
 private fun RichBlock.hasPagedCode(): Boolean = (kind == "code" && text.length > 16_000) || children.any { it.hasPagedCode() }
 
-@Composable private fun RichBlockView(block: RichBlock, streaming: Boolean = false, following: Boolean = true, onFollowChange: (Boolean) -> Unit = {}) {
+@Composable private fun RichBlockView(block: RichBlock, streaming: Boolean = false, following: Boolean = true,
+    onFollowChange: (Boolean) -> Unit = {}, path: String = "", selections: CodePageSelections = CodePageSelections(),
+    selectCode: (String, Int?) -> Unit = { _, _ -> }) {
     when (block.kind) {
-        "code" -> CodeReply(block, streaming, following, onFollowChange)
+        "code" -> CodeReply(block, streaming, following, path, selections, selectCode)
         "literal" -> SelectionContainer { Label(block.text) }
         "quote" -> Row(Modifier.fillMaxWidth()) {
             Box(Modifier.width(3.dp).heightIn(min = 28.dp).background(Muted))
-            Column(Modifier.padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { block.children.forEach { RichBlockView(it) } }
+            Column(Modifier.padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { block.children.forEachIndexed { index, child ->
+                RichBlockView(child, streaming, following, onFollowChange, "$path/$index", selections, selectCode)
+            } }
         }
-        "list" -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { block.children.forEach { RichBlockView(it) } }
+        "list" -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { block.children.forEachIndexed { index, child ->
+            RichBlockView(child, streaming, following, onFollowChange, "$path/$index", selections, selectCode)
+        } }
         "listItem" -> Row(Modifier.fillMaxWidth()) {
             Label(block.checked?.let { if (it) "☑" else "☐" } ?: block.marker, Modifier.widthIn(min = 28.dp), size = 15)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) { block.children.forEach { RichBlockView(it) } }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) { block.children.forEachIndexed { index, child ->
+                RichBlockView(child, streaming, following, onFollowChange, "$path/$index", selections, selectCode)
+            } }
         }
         "table" -> ReplyTable(block)
         "rule" -> Box(Modifier.fillMaxWidth().height(1.dp).background(Border))
@@ -102,11 +117,10 @@ private fun RichBlock.hasPagedCode(): Boolean = (kind == "code" && text.length >
     }
 }
 
-@Composable private fun CodeReply(block: RichBlock, streaming: Boolean, following: Boolean, onFollowChange: (Boolean) -> Unit) {
-    var paging by remember { mutableStateOf(ReplyPaging(streaming)) }
-    LaunchedEffect(following) { if (following) paging = paging.resume() }
+@Composable private fun CodeReply(block: RichBlock, streaming: Boolean, following: Boolean, path: String,
+    selections: CodePageSelections, selectCode: (String, Int?) -> Unit) {
     val count = ((block.text.length + 15_999) / 16_000).coerceAtLeast(1)
-    val page = paging.resolve(count, following)
+    val page = selections.resolve(path, count, streaming, following)
     val window = markdownTextWindow(block.text, page)
     val pages = window.count
     val shown = window.text
@@ -117,9 +131,9 @@ private fun RichBlock.hasPagedCode(): Boolean = (kind == "code" && text.length >
         }
         SelectionContainer(Modifier.horizontalScroll(rememberScrollState()).padding(12.dp)) { Label(shown, mono = true, size = 13) }
         if (pages > 1) FlowRow {
-            QuietControl("Sebelumnya", page > 0) { paging = paging.select(page - 1); onFollowChange(false) }
-            QuietControl("${page + 1}/$pages · Berikutnya", page + 1 < pages) { paging = paging.select(page + 1); onFollowChange(false) }
-            if (paging.selected != null) QuietControl("Ke pesan terbaru") { paging = paging.resume(); onFollowChange(true) }
+            QuietControl("Sebelumnya", page > 0) { selectCode(path, page - 1) }
+            QuietControl("${page + 1}/$pages · Berikutnya", page + 1 < pages) { selectCode(path, page + 1) }
+            if (selections.page(path) != null) QuietControl("Ke pesan terbaru") { selectCode(path, null) }
         }
     }
 }

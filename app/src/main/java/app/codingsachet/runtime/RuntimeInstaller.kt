@@ -57,17 +57,36 @@ internal fun recoverRuntime(home: File) {
     val previous = File(home, "previous")
     if (!previous.exists()) return
     val savedRoot = File(previous, "rootfs")
-    val restoreOldRoot = savedRoot.exists()
     val activationStarted = File(previous, "ACTIVATING").exists()
-    if (restoreOldRoot || activationStarted) {
+    val journal = File(previous, "RECOVERING")
+    if (!journal.exists()) {
+        val intent = "root=${savedRoot.exists()}\nstamp=${File(previous, "READY").exists()}"
+        val temporary = File(previous, "RECOVERING.new")
+        temporary.outputStream().use { it.write(intent.toByteArray()); it.fd.sync() }
+        check(temporary.renameTo(journal))
+    }
+    val intent = journal.readText().lineSequence().toSet()
+    val hadRoot = "root=true" in intent
+    val hadStamp = "stamp=true" in intent
+    // A consumed saved root/stamp has already been restored by an earlier attempt.
+    if (savedRoot.exists() || (!hadRoot && activationStarted)) {
         val activeRoot = File(home, "rootfs")
         if (activeRoot.exists()) check(activeRoot.deleteRecursively())
     }
-    if (restoreOldRoot) check(savedRoot.renameTo(File(home, "rootfs"))) { "Gagal memulihkan runtime sebelumnya" }
+    if (savedRoot.exists()) check(savedRoot.renameTo(File(home, "rootfs"))) { "Gagal memulihkan runtime sebelumnya" }
     val savedStamp = File(previous, "READY")
     if (savedStamp.exists()) check(savedStamp.renameTo(File(home, "READY")))
-    else if (restoreOldRoot || activationStarted) check(!File(home, "READY").exists() || File(home, "READY").delete())
-    check(previous.deleteRecursively())
+    else if (!hadStamp && (hadRoot || activationStarted)) check(!File(home, "READY").exists() || File(home, "READY").delete())
+    retireRuntimeBackup(home, previous)
+}
+
+// Rename the journal out of the recovery namespace before recursive cleanup.
+// Interruption anywhere during cleanup must never replay a completed rollback.
+private fun retireRuntimeBackup(home: File, previous: File) {
+    val retired = File(home, "retired")
+    check(!retired.exists() || retired.deleteRecursively())
+    check(previous.renameTo(retired))
+    check(retired.deleteRecursively())
 }
 
 internal fun activateRuntime(home: File, guest: File, stamp: String) {
@@ -85,5 +104,5 @@ internal fun activateRuntime(home: File, guest: File, stamp: String) {
         try { recoverRuntime(home) } catch (recovery: Throwable) { failure.addSuppressed(recovery) }
         throw failure
     }
-    check(previous.deleteRecursively())
+    retireRuntimeBackup(home, previous)
 }

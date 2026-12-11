@@ -11,6 +11,7 @@ import sys
 import json
 import concurrent.futures
 import shutil
+import platform
 from unittest.mock import patch
 
 from tools import prepare_runtime as prepare
@@ -21,6 +22,11 @@ class PreparationTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
+        self.proot = self.root / 'proot'
+        self.proot.write_text(f'#!{sys.executable}\nprint("PRoot version 5.1.107.104")\n')
+        self.proot.chmod(0o755)
+        environment = patch.dict(os.environ, {'PATH': str(self.root) + os.pathsep + os.environ.get('PATH', '')})
+        environment.start(); self.addCleanup(environment.stop)
 
     def builder(self):
         import importlib.util
@@ -30,7 +36,14 @@ class PreparationTest(unittest.TestCase):
         return build_runtime_rootfs
 
     def runtime_lock(self):
-        return json.loads((pathlib.Path(__file__).resolve().parents[1] / 'runtime-tools-lock.json').read_text())
+        lock = json.loads((pathlib.Path(__file__).resolve().parents[1] / 'runtime-tools-lock.json').read_text())
+        # Unit tests exercise validation against controlled executable fixtures;
+        # actual production executor pins are enforced by preparation/smokes.
+        executor = lock['toolchain']['executor']
+        executor['hostPython'].update(implementation=platform.python_implementation(), version=platform.python_version(),
+            sha256=hashlib.sha256(pathlib.Path(sys.executable).resolve().read_bytes()).hexdigest())
+        executor['proot']['sha256'] = hashlib.sha256(self.proot.read_bytes()).hexdigest()
+        return lock
 
     def test_locked_host_python_identity_is_enforced(self):
         build = self.builder()

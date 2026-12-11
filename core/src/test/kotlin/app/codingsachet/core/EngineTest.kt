@@ -347,6 +347,18 @@ class EngineTest {
         assertEquals("plan", request["collaborationMode"]!!.jsonObject["mode"]!!.jsonPrimitive.content)
         assertEquals(JsonNull, request["collaborationMode"]!!.jsonObject["settings"]!!.jsonObject["developer_instructions"])
     }
+    @Test fun reasoningSummaryRedactsCredentialsSplitAcrossDeltas() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        for (delta in listOf("prefix test-", "key suffix")) {
+            process.emit(buildJsonObject { put("method", "item/reasoning/summaryTextDelta"); putJsonObject("params") {
+                put("itemId", "r"); put("summaryIndex", 0); put("delta", delta)
+            } }.toString())
+        }
+        process.emit("""{"method":"item/agentMessage/delta","params":{"delta":"barrier"}}""")
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Answering }
+        assertEquals("prefix [redacted] suffix", engine.state.value.turnProgress.reasoningSummary)
+    }
     @Test fun reasoningSummaryIsTransientBoundedAndIndependentFromAnswer() = fixture { engine, host, _ ->
         engine.send("hello")
         val process = host.processes.single()

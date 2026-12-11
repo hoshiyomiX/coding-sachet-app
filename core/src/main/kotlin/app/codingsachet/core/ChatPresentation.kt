@@ -44,6 +44,17 @@ data class ReplyPaging(val streaming: Boolean, val selected: Int? = null) {
     fun resume() = copy(selected = null)
 }
 
+/** Message-owned selections survive removal of rich blocks during incremental parsing. */
+data class CodePageSelections(private val pages: Map<String, Int> = emptyMap(), val fallbackPage: Int? = null,
+    private val remembered: MutableMap<String, ReplyPaging> = mutableMapOf()) {
+    fun page(path: String): Int? = pages[path]
+    fun resolve(path: String, count: Int, streaming: Boolean, following: Boolean): Int =
+        (pages[path] ?: remembered.getOrPut(path) { ReplyPaging(streaming) }.resolve(count, following))
+            .coerceIn(0, (count - 1).coerceAtLeast(0))
+    fun select(path: String, page: Int) = copy(pages = pages + (path to page), fallbackPage = page)
+    fun resume() = CodePageSelections()
+}
+
 data class ComposerBudget(val composer: Float, val input: Float)
 fun composerBudget(viewport: Float): ComposerBudget {
     val height = minOf(238f, maxOf(156f, viewport.coerceAtLeast(0f) * .7f))

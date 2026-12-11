@@ -1003,8 +1003,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 val index = params["summaryIndex"]?.jsonPrimitive?.longOrNull ?: return
                 if (index < 0) return
                 val summary = if (method.endsWith("summaryTextDelta")) reasoningSummaries.append(item, index,
-                    visibleText(params["delta"]?.jsonPrimitive?.contentOrNull.orEmpty())) else state.value.turnProgress.reasoningSummary
-                mutable.update { it.copy(turnProgress = TurnProgress(TurnPhase.Thinking, summary)) }
+                    params["delta"]?.jsonPrimitive?.contentOrNull.orEmpty()) else state.value.turnProgress.reasoningSummary
+                mutable.update { it.copy(turnProgress = TurnProgress(TurnPhase.Thinking, boundedSummary(visibleText(summary)))) }
             }
             "turn/started" -> {
                 val id = (params["turn"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull ?: return

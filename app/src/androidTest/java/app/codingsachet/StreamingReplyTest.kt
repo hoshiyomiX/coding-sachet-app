@@ -12,6 +12,24 @@ import org.junit.Test
 class StreamingReplyTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun selectedMiddleCodePageSurvivesFallbackAndFinalParse() {
+        var text by mutableStateOf("```kotlin\n" + "a".repeat(16_000) + "MIDDLE" + "b".repeat(16_000) + "TAIL")
+        var partial by mutableStateOf(true)
+        var following by mutableStateOf(true)
+        compose.setContent { RichMarkdownMessage(text, partial, following) { following = it } }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("3/3 · Berikutnya").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Sebelumnya").performClick()
+        compose.onNodeWithText("MIDDLE", substring = true).assertExists()
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { text += " appended" }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("MIDDLE", substring = true).assertExists()
+        compose.runOnIdle { partial = false; text += "\n```" }
+        compose.mainClock.autoAdvance = true
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("2/3 · Berikutnya").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("MIDDLE", substring = true).assertExists()
+    }
+
     @Test fun eachChunkIsVisibleBeforeHarnessReleasesNextChunkOrFinalEvenWhileParseIsDelayed() {
         var text by mutableStateOf("first")
         var partial by mutableStateOf(true)

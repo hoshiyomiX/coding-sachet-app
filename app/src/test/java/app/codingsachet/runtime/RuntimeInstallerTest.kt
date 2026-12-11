@@ -73,6 +73,25 @@ class RuntimeInstallerTest {
         }
         assertFalse(File(root, "outside").exists())
     }
+    @Test fun interruptedRecoveryKeepsAlreadyRestoredTreeAndStamp() = fixture { home ->
+        for (boundary in 0..4) {
+            val run = File(home, "boundary-$boundary").apply { mkdir() }
+            val previous = File(run, "previous").apply { mkdir() }
+            File(previous, "rootfs").mkdir(); File(previous, "rootfs/old").writeText("old")
+            File(previous, "READY").writeText("old-stamp")
+            File(previous, "ACTIVATING").writeText("1")
+            File(previous, "RECOVERING").writeText("root=true\nstamp=true")
+            if (boundary > 0) check(File(previous, "rootfs").renameTo(File(run, "rootfs")))
+            if (boundary > 1) check(File(previous, "READY").renameTo(File(run, "READY")))
+            if (boundary > 2) check(previous.renameTo(File(run, "retired")))
+            if (boundary > 3) File(run, "retired/RECOVERING").delete()
+            recoverRuntime(run)
+            recoverRuntime(run)
+            assertEquals("old", File(run, "rootfs/old").readText())
+            assertEquals("old-stamp", File(run, "READY").readText())
+            assertFalse(previous.exists())
+        }
+    }
     @Test fun activationFailureRestoresPreviousTreeAndStamp() = fixture { home ->
         File(home, "rootfs").mkdir(); File(home, "rootfs/old").writeText("old")
         File(home, "READY").writeText("old-stamp")
