@@ -2,7 +2,7 @@
 
 ## Status
 
-Implementasi source, lock, dan tes Task 1 sudah disiapkan. Rootfs kedua ABI berhasil dikonfigurasi dan lolos smoke tools serta Codex/helper. ARM64 sudah reproducible dan persiapan manifest v2 beserta validasi terpisah lulus. **Task 1 belum selesai**: reproduksibilitas x86_64 dengan normalisasi cache terbaru dan persiapan manifest x86_64 masih menunggu. Resource belum dipublikasikan.
+**Task 1 memenuhi gerbang penerimaan.** Rootfs kedua ABI berhasil dikonfigurasi, lolos smoke tools serta Codex/helper, dan terbukti reproducible pada dua build per ABI. Persiapan manifest v2 serta validasi terpisah lulus untuk kedua ABI. Resource belum dipublikasikan; APK distribusi dikerjakan pada task berikutnya.
 
 ## Perubahan
 
@@ -18,7 +18,8 @@ Implementasi source, lock, dan tes Task 1 sudah disiapkan. Rootfs kedua ABI berh
 - Input bootstrap PRoot 5.1.107.105, talloc, dan android-shmem kedua ABI lolos verifikasi checksum, ELF ABI, dan dependency closure. Validator kini mengenali alias `libtalloc.so.2` yang dibuat oleh `ProotRuntime.launch` dari library APK `libtalloc.so`; regresi RED→GREEN.
 - Dua build ARM64 setelah normalisasi cache APT terbukti reproducible (`.runtime/task1/build-arm-cache-normalized.log`: REPRODUCIBLE_OK). Kedua arsip berukuran 72.511.193 byte dan memiliki SHA-256 identik `8a2c3d4a1ca5a0cfde509aca87fbb551805da069b69e68ee2f4dfbadca001cac`; hash diperiksa ulang secara independen. Keduanya lolos konfigurasi/audit/exact closure paket, smoke tools, dan validasi ELF/tree. Validator mendukung RUNPATH/RPATH (gconv memakai `$ORIGIN`).
 - Persiapan lengkap ARM64 lulus (`.runtime/task1/prepare-arm-final.log`); bundleId `ee448949d28547a8fcdbd865431de6b8aa5c714e9f2f49ae8d242c4898cd8ffd`. Validator terpisah juga lulus (`.runtime/task1/validate-arm-final.log`).
-- Dua build x86_64 (`.runtime/task1/build-x86-runpath.log`) lolos konfigurasi, smoke, dan validasi; hanya `var/cache/apt/pkgcache.bin` berbeda pada perbandingan seluruh anggota tar. Proses tersebut memuat normalizer sebelum perbaikan cache. Pengulangan terbaru masih aktif (`.runtime/task1/build-x86-cache-normalized.log`): saat diperiksa, QEMU sedang menjalankan py_compile pada postinst Python dengan CPU aktif. Filter seccomp network tetap aktif.
+- Persiapan x86_64 lulus memakai ulang arsip double-build yang diverifikasi hash, base, metadata lock, dan tree (`.runtime/task1/prepare-x86-final.log`); main preparation tetap menjalankan smoke payload, manifest, dan validator. BundleId `13d9f22525ceb6ecbfc295c85851fd7ef5aa55f44177db14096121f74092b0b9`. Validator terpisah lulus (`.runtime/task1/validate-x86-final.log`). Suite tooling akhir lulus 67/67 (`.runtime/task1/final-full-tests.log`). Manifest ARM64 dan x86_64 disimpan terpisah di `.runtime/task1/manifest-<abi>.json`; blob besar tetap output lokal.
+- Dua build x86_64 terbaru terbukti reproducible (`.runtime/task1/build-x86-cache-normalized.log`: REPRODUCIBLE_OK). Kedua arsip berukuran 73.625.997 byte, SHA-256 identik `8dba907d61be2dcc38841fdf8ee89f63978cd6e67d3940657217b5511965f1aa`, diperiksa ulang secara independen. Konfigurasi/audit/exact closure, smoke tools, dan validator tree/ELF lulus. Percobaan sebelumnya hanya berbeda pada cache APT dan telah diperbaiki.
 
 - `python3 -m unittest tools.test_prepare_runtime tools.test_validate_runtime` — 33 tes lulus.
 - `python3 -m unittest tools.test_release_signing` — 4 tes lulus.
@@ -33,7 +34,7 @@ Implementasi source, lock, dan tes Task 1 sudah disiapkan. Rootfs kedua ABI berh
 - Build x86_64 tidak dijalankan karena QEMU dan Docker tidak tersedia di lingkungan ini.
 - Pada percobaan awal, 14 tes APK tidak dapat membuat fixture karena AAPT2 belum ditemukan. Setelah memakai SDK dan AAPT2 yang tersedia di worktree audit-fixes, suite penuh `ANDROID_HOME=<sdk> AAPT2=<aapt2> python3 -m unittest discover -s tools -p 'test_*.py' -v` lulus: 50 tes, 0 gagal.
 
-Build runtime kedua ABI perlu dijalankan pada Linux/CI yang mendukung konfigurasi paket target sebelum resource dipublikasikan atau Task 1 dianggap memenuhi seluruh acceptance criteria.
+Batasan historis di atas sudah teratasi oleh verifikasi resume. Publikasi resource dan matriks APK tetap mengikuti task berikutnya; kesiapan sandbox perangkat belum disimpulkan dari smoke host.
 
 ## Fix round 1
 
