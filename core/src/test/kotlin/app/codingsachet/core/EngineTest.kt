@@ -23,12 +23,14 @@ class ScriptedProcess : Process() {
     var initializeError = false
     var holdMethod: String? = null
     var stderrText = ""
+    var failAnswers = false
     var closeEntered: CountDownLatch? = null
     var closeRelease: CountDownLatch? = null
     private val stdin = object : ByteArrayOutputStream() {
         override fun flush() {
             if (size() == 0) return
             val obj = Json.parseToJsonElement(toString("UTF-8").trim()).jsonObject; reset()
+            if (failAnswers && obj["method"] == null && obj["result"] != null) throw IOException("answer failed")
             requests += obj
             val method = obj["method"]?.jsonPrimitive?.content ?: return
             if (obj["id"] == null || method == holdMethod || (method == "turn/start" && holdTurn) ||
@@ -353,10 +355,53 @@ class EngineTest {
         process.emit("""{"id":"question","method":"item/tool/requestUserInput","params":{"questions":[{"id":"q","header":"Scope","question":"Which?","options":[{"label":"Small","description":"One file"}]}]}}""")
         waitForCondition { engine.state.value.userInput != null }
         assertEquals("files", engine.state.value.tools.single().output)
-        engine.answerNative(mapOf("q" to "Small"))
+        val input = engine.state.value.userInput!!
+        process.failAnswers = true
+        assertFails { engine.answerNative(input, mapOf("q" to "Small")) }
+        assertSame(input, engine.state.value.userInput)
+        process.failAnswers = false
+        engine.answerNative(input, mapOf("q" to "Small"))
         val answer = process.requests.single { it["id"]?.jsonPrimitive?.content == "question" }
         assertEquals(NativeChat.answers(mapOf("q" to "Small")), answer["result"])
         assertNull(engine.state.value.userInput)
+        assertFails { engine.answerNative(input, mapOf("q" to "Small")) }
+        process.emit("""{"id":"unanswered","method":"item/tool/requestUserInput","params":{"questions":[{"id":"q","question":"Still active?"}]}}""")
+        waitForCondition { engine.state.value.userInput != null }
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertNull(engine.state.value.userInput)
+    }
+    @Test fun approvalSendsExactPolicyOncePreservesQueueAndRejectsStaleActions() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        val policy = Json.parseToJsonElement("""{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}""")
+        process.emit("""{"id":"first","method":"item/commandExecution/requestApproval","params":{"command":"git status","availableDecisions":[$policy,"cancel"]}}""")
+        process.emit("""{"id":"second","method":"item/fileChange/requestApproval","params":{}}""")
+        waitForCondition { engine.state.value.approvals.size == 2 }
+        val first = engine.state.value.approvals.first()
+        val messages = engine.state.value.session!!.messages
+        assertFails { engine.approve(first, ApprovalAction("fake", "fake", JsonPrimitive("acceptForSession"))) }
+        process.failAnswers = true
+        assertFails { engine.approve(first, first.actions.first()) }
+        assertSame(first, engine.state.value.approvals.first())
+        process.failAnswers = false
+        engine.approve(first, first.actions.first())
+        assertEquals(buildJsonObject { put("decision", policy) }, process.requests.single { it["id"] == JsonPrimitive("first") }["result"])
+        assertFails { engine.approve(first, first.actions.first()) }
+        assertEquals(1, engine.state.value.approvals.size)
+        assertEquals(messages, engine.state.value.session!!.messages)
+        val stale = engine.state.value.approvals.single()
+        engine.disconnect()
+        assertFails { engine.approve(stale, stale.actions.first()) }
+        engine.send("again")
+        val replacement = host.processes.last()
+        replacement.emit("""{"id":"second","method":"item/fileChange/requestApproval","params":{}}""")
+        waitForCondition { engine.state.value.approvals.size == 1 }
+        assertFails { engine.approve(stale, stale.actions.first()) }
+        assertTrue(replacement.requests.none { it["result"] != null && it["id"] == stale.id })
+        val current = engine.state.value.approvals.single()
+        engine.approve(current, current.actions.first())
+        assertTrue(engine.state.value.approvals.isEmpty())
     }
     @Test fun compactLoadsThreadOnNewProcess() = fixture { engine, host, _ ->
         engine.send("hello")

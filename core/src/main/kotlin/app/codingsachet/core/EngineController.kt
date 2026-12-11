@@ -219,9 +219,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun answerNative(values: Map<String, String>) {
         val input = state.value.userInput ?: return
+        answerNative(input, values)
+    }
+    suspend fun answerNative(input: NativeInput, values: Map<String, String>) = eventLock.withLock {
+        check(state.value.userInput === input) { "Pertanyaan sudah tidak aktif" }
         require(input.questions.all { values[it.id]?.isNotBlank() == true }) { "Jawab semua pertanyaan" }
         rpc?.answer(input.id, NativeChat.answers(values)) ?: error("Bridge terputus")
-        mutable.update { it.copy(userInput = null) }
+        mutable.update { if (it.userInput === input) it.copy(userInput = null) else it }
     }
     suspend fun compactNative() = coroutineScope {
         check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Tunggu task selesai" }
@@ -875,8 +879,15 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         } else disconnect()
     }
     suspend fun approve(approval: Approval, accept: Boolean) {
-        rpc?.answer(approval.id, buildJsonObject { put("decision", approval.decision(accept)) })
-        mutable.update { it.copy(approvals = it.approvals.filterNot { a -> a.id == approval.id }) }
+        val decision = approval.decision(accept)
+        approve(approval, approval.actions.single { it.payload == JsonPrimitive(decision) })
+    }
+    suspend fun approve(approval: Approval, action: ApprovalAction) = eventLock.withLock {
+        check(state.value.approvals.any { it === approval }) { "Permintaan sudah tidak aktif" }
+        require(approval.actions.any { it == action }) { "Keputusan tidak ditawarkan" }
+        val client = rpc ?: error("Bridge terputus")
+        client.answer(approval.id, buildJsonObject { put("decision", action.payload) })
+        mutable.update { it.copy(approvals = it.approvals.filterNot { a -> a === approval }) }
     }
     private suspend fun finishSnapshot() {
         val session = state.value.session ?: return
@@ -968,7 +979,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             }
             if (method in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval")) {
                 val approval = Approval.from(event["id"]!!, method, params)
-                mutable.update { it.copy(approvals = it.approvals + approval.copy(details = visibleText(approval.details))) }
+                mutable.update { it.copy(approvals = it.approvals + approval.copy(details = visibleText(approval.details),
+                    actions = approval.actions.map { action -> action.copy(label = visibleText(action.label)) })) }
             } else client.reject(event["id"]!!)
             return
         }
@@ -1040,7 +1052,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 // Clearing recovery state is committed before exposing it in memory.
                 if (previous?.pendingResend != null) storeSession(finished!!)
                 else { mutable.update { it.copy(session = finished) }; persist() }
-                mutable.update { s -> s.copy(approvals = emptyList(),
+                mutable.update { s -> s.copy(approvals = emptyList(), userInput = null,
                     providerLink = if (s.providerLink == LinkState.STREAMING) LinkState.CONNECTED else if (failed) LinkState.DISCONNECTED else s.providerLink,
                     error = if (failed) "Task gagal. ${turn?.get("error")?.toString()?.let { raw -> if(apiKey.isEmpty()) raw else raw.replace(apiKey, "[redacted]") }?.take(600).orEmpty()}" else s.error,
                     info = "Task $status. Stop tidak membatalkan perubahan file.") }

@@ -67,7 +67,7 @@ android {
     namespace = "app.codingsachet"
     compileSdk = 36
     defaultConfig {
-        testInstrumentationRunner = "app.codingsachet.runtime.RuntimeInstallDeviceTest"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         applicationId = "app.codingsachet"
         minSdk = 29
         // Sideload-only compatibility target. PRoot executes guest binaries from
@@ -155,6 +155,10 @@ dependencies {
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    androidTestImplementation(platform("androidx.compose:compose-bom:2025.08.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
 val archiveTestDirectory = providers.gradleProperty("runtimeArchiveTestDirectory").orElse("")

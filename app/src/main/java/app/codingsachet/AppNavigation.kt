@@ -212,6 +212,7 @@ import kotlinx.coroutines.*
     preview?.let { (path, content) -> AppDialog(path, { preview = null }) {
         SelectionContainer(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())) { Label(content, mono = true, size = 12) }
     } }
+    ApprovalOverlay(state.approvals, state.userInput, engine::approve, engine::answerNative, engine::visibleText, engine::stop)
 }
 
 @Composable internal fun AppDialog(title: String, dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {

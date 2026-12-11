@@ -37,8 +37,33 @@ class RuntimeApprovalTest {
     }
     @Test fun approvalExposesAllOfferedDecisionsWithoutRawProtocolPayload() {
         val a = Approval.from(JsonPrimitive(1), "item/commandExecution/requestApproval", Json.parseToJsonElement("""{"command":"git status","availableDecisions":["accept","acceptForSession","acceptWithExecpolicyAmendment","cancel"]}""").jsonObject)
-        assertEquals(listOf("accept", "acceptForSession", "acceptWithExecpolicyAmendment", "cancel"), a.decisions.toList())
+        assertEquals(listOf("accept", "acceptForSession", "cancel"), a.decisions.toList())
         assertEquals("acceptForSession", a.decision("acceptForSession"))
         assertFalse(a.details.contains("availableDecisions"))
+    }
+    @Test fun approvalActionsPreserveExactPolicyObjectsAndRejectUnknownOrMissingData() {
+        val policy = Json.parseToJsonElement("""{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}""")
+        val network = Json.parseToJsonElement("""{"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"deny","host":"example.com"}}}""")
+        val params = buildJsonObject { put("availableDecisions", JsonArray(listOf(JsonPrimitive("accept"), JsonPrimitive("acceptForSession"), policy, network, JsonPrimitive("decline"), JsonPrimitive("cancel"), JsonPrimitive("unknown"), JsonPrimitive("acceptWithExecpolicyAmendment")))) }
+        val approval = Approval.from(JsonPrimitive(1), "item/commandExecution/requestApproval", params)
+        assertEquals(listOf(JsonPrimitive("accept"), JsonPrimitive("acceptForSession"), policy, network, JsonPrimitive("decline"), JsonPrimitive("cancel")), approval.actions.map { it.payload })
+        assertTrue(approval.actions[1].label.contains("sesi"))
+        assertTrue(approval.actions[2].label.contains("kebijakan"))
+        assertTrue(approval.actions[2].label.contains("git status"))
+        assertTrue(approval.actions[3].label.contains("deny") && approval.actions[3].label.contains("example.com"))
+        val fallback = Approval.from(JsonPrimitive(2), "item/commandExecution/requestApproval", buildJsonObject {
+            put("proposedExecpolicyAmendment", buildJsonArray { add("git"); add("status") })
+            put("proposedNetworkPolicyAmendments", buildJsonArray { add(buildJsonObject { put("action", "deny"); put("host", "example.com") }) })
+        })
+        assertTrue(policy in fallback.actions.map { it.payload })
+        assertTrue(network in fallback.actions.map { it.payload })
+        val human = Approval.from(JsonPrimitive(3), "item/commandExecution/requestApproval", buildJsonObject { put("kind", "humanCommand") })
+        assertEquals(listOf("accept", "decline", "cancel"), human.actions.map { it.payload.jsonPrimitive.content })
+        assertEquals("accept", human.decision(true))
+        val sessionOnly = Approval.from(JsonPrimitive(4), "item/commandExecution/requestApproval", buildJsonObject { put("availableDecisions", buildJsonArray { add("acceptForSession") }) })
+        assertFails { sessionOnly.decision(true) }
+        val files = Approval.from(JsonPrimitive(5), "item/fileChange/requestApproval", params)
+        assertTrue(files.actions.none { it.payload is JsonObject })
+        assertTrue(files.actions.single { it.payload == JsonPrimitive("acceptForSession") }.label.contains("file ini"))
     }
 }

@@ -1,23 +1,17 @@
 package app.codingsachet.runtime
 
-import android.app.Activity
-import android.app.Instrumentation
 import android.content.ContextWrapper
-import android.os.Bundle
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Test
 import app.codingsachet.core.RuntimeSetupStage
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.runBlocking
 
 /** Runs the packaged source and real staged PRoot probe in an isolated app directory. */
-class RuntimeInstallDeviceTest : Instrumentation() {
-    override fun onCreate(arguments: Bundle?) {
-        super.onCreate(arguments)
-        start()
-    }
-
-    override fun onStart() {
-        val result = Bundle()
+class RuntimeInstallDeviceTest {
+    @Test fun packagedRuntimeInstallsAndChecksStagingOnAndroid() {
+        val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
         val directory = File(targetContext.cacheDir, "runtime-device-test-${System.nanoTime()}").apply { mkdirs() }
         try {
             val isolated = object : ContextWrapper(targetContext) {
@@ -46,12 +40,7 @@ class RuntimeInstallDeviceTest : Instrumentation() {
                 val stamp = File(installer.home, "READY").readText()
                 installer.install({ check(it.stage == RuntimeSetupStage.Ready) })
                 check(File(installer.home, "READY").readText() == stamp)
-                result.putString("stream", "Runtime installation, Android links, staged tools and repeat setup passed\n")
             }
-            finish(Activity.RESULT_OK, result)
-        } catch (failure: Throwable) {
-            result.putString("stream", failure.stackTraceToString())
-            finish(Activity.RESULT_CANCELED, result)
         } finally {
             directory.deleteRecursively()
         }
