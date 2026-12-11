@@ -24,7 +24,7 @@ Implementasi source, lock, dan tes Task 1 sudah disiapkan. **Gerbang penerimaan 
 - Percobaan persiapan ARM64 berhenti karena unduhan PRoot yang dipin pada lock lama menghasilkan HTTP 404.
 - Percobaan terpisah untuk konfigurasi rootfs ARM64 menggunakan input paket terverifikasi berhenti saat dpkg gagal membuat backup link (`Permission denied`) di lingkungan Android/PRoot. Karena itu tidak ada bukti rootfs terkonfigurasi, smoke test lengkap, atau reproduksibilitas build.
 - Build x86_64 tidak dijalankan karena QEMU dan Docker tidak tersedia di lingkungan ini.
-- `python3 -m unittest discover -s tools` menjalankan 50 tes tetapi 14 tes APK gagal membuat fixture karena `build-tools/35.0.0/aapt2` tidak tersedia. Suite fokus Task 1 dan suite signing di atas lulus.
+- Pada percobaan awal, 14 tes APK tidak dapat membuat fixture karena AAPT2 belum ditemukan. Setelah memakai SDK dan AAPT2 yang tersedia di worktree audit-fixes, suite penuh `ANDROID_HOME=<sdk> AAPT2=<aapt2> python3 -m unittest discover -s tools -p 'test_*.py' -v` lulus: 50 tes, 0 gagal.
 
 Build runtime kedua ABI perlu dijalankan pada Linux/CI yang mendukung konfigurasi paket target sebelum resource dipublikasikan atau Task 1 dianggap memenuhi seluruh acceptance criteria.
 
@@ -35,6 +35,7 @@ Build runtime kedua ABI perlu dijalankan pada Linux/CI yang mendukung konfiguras
 - `python3 -m unittest tools.test_prepare_runtime tools.test_validate_runtime -v` — 43 tes lulus, 0 gagal (`Ran 43 tests ... OK`).
 - `python3 -m py_compile tools/build_runtime_rootfs.py tools/prepare_runtime.py tools/validate_runtime.py tools/test_prepare_runtime.py tools/test_validate_runtime.py && git diff --check` — exit 0, tanpa output.
 - Validasi kedua lock melalui `build.validate_lock` — `runtime-tools-lock.json` lulus dengan 134 pin paket; `runtime-tools-lock-x86_64.json` lulus dengan 134 pin paket.
+- Scoped code review dan re-review menyatakan seluruh temuan Important teratasi; tidak ada temuan Critical/Important tersisa. Review tetap mencatat bahwa build rootfs aktual kedua ABI belum terverifikasi.
 
 Blocker build rootfs yang masih tersisa untuk **kedua ABI** (build tidak dijalankan pada round ini):
 
