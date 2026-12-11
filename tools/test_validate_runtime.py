@@ -28,7 +28,7 @@ def valid_ca_certificate():
     return b'-----BEGIN CERTIFICATE-----\n' + b'\n'.join(lines) + b'\n-----END CERTIFICATE-----\n'
 
 
-def minimal_elf(machine, needed=(), interpreter=None):
+def minimal_elf(machine, needed=(), interpreter=None, runpath=None):
     """Small structurally executable ELF fixture with optional DT_NEEDED entries."""
     code = (b'\x00\x00\x80\xd2\xa8\x0b\x80\xd2\x01\x00\x00\xd4'
             if machine == 183 else b'\xb8\x3c\x00\x00\x00\x31\xff\x0f\x05')
@@ -36,7 +36,9 @@ def minimal_elf(machine, needed=(), interpreter=None):
     code_offset = 64 + phnum * 56
     dynamic_offset = (code_offset + len(code) + 7) & ~7
     names = [name.encode() + b'\0' for name in needed]
-    dynamic_count = len(needed) + 3 if needed else 0
+    if runpath is not None:
+        names.append(runpath.encode() + b'\0')
+    dynamic_count = len(needed) + 3 + (runpath is not None) if needed else 0
     strtab_offset = dynamic_offset + dynamic_count * 16
     end = strtab_offset + sum(map(len, names)) if needed else code_offset + len(code)
     interpreter_bytes = interpreter.encode() + b'\0' if interpreter else b''
@@ -53,7 +55,8 @@ def minimal_elf(machine, needed=(), interpreter=None):
         entries = [(5, base + strtab_offset), (10, sum(map(len, names)))]
         offset = 0
         for name in names:
-            entries.append((1, offset)); offset += len(name)
+            entries.append((29 if runpath is not None and len(entries) == len(needed) + 2 else 1, offset))
+            offset += len(name)
         entries.append((0, 0))
         for index, entry in enumerate(entries):
             struct.pack_into('<QQ', data, dynamic_offset + index * 16, *entry)
@@ -228,7 +231,7 @@ class RuntimeContractTest(unittest.TestCase):
             validator.validate(self.root, 'arm64-v8a')
 
     def test_manifest_v2_accepts_packaged_and_supported_android_dependencies(self):
-        for dependency in ('libtalloc.so', 'liblog.so'):
+        for dependency in ('libtalloc.so', 'libtalloc.so.2', 'liblog.so'):
             with self.subTest(dependency=dependency):
                 assets, native, manifest = self.v2_fixture()
                 data = minimal_elf(183, (dependency,))
@@ -274,6 +277,17 @@ class ConfiguredRootfsTest(unittest.TestCase):
 
     def test_complete_fixture(self):
         self.validate()
+
+    def test_origin_runpath_resolves_sibling_library_without_global_search(self):
+        directory = self.root / 'usr/lib/aarch64-linux-gnu/gconv'
+        directory.mkdir(parents=True)
+        (directory / 'libGB.so').write_bytes(minimal_elf(183))
+        module = directory / 'EUC-CN.so'
+        module.write_bytes(minimal_elf(183, ('libGB.so',), runpath='$ORIGIN'))
+        self.validate()
+        module.write_bytes(minimal_elf(183, ('libGB.so',)))
+        with self.assertRaisesRegex(ValueError, 'missing dependency libGB.so'):
+            self.validate()
 
     def test_elf_without_program_headers_is_rejected(self):
         path = self.root / 'usr/bin/git'

@@ -17,11 +17,13 @@
         "sha256": "4fa812a21d9459ab9ac36eab0aec25de7e67f9c5e14e23dc9bb36942698dbb99"
       },
       "qemu": {
-        "policy": "disabled"
+        "policy": "optional-pinned",
+        "version": "11.1.4",
+        "sha256": "a43c6dd60f11079e06c67bb2b07bd833bd532fd7ec4672adfd45c6d455f83d6b"
       }
     },
     "archive": "CPython 3.14.10 tarfile GNU_FORMAT + gzip level 9; host interpreter locked by exact version and SHA-256",
-    "resolver": "download pinned package URLs; verify SHA-256 and sizeBytes before offline dpkg --unpack and dpkg --configure -a"
+    "resolver": "download pinned package URLs; verify SHA-256 and sizeBytes before offline local-file apt-get install with empty sources and dpkg --configure -a"
   },
   "packages": [
     {

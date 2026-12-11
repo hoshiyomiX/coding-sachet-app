@@ -39,7 +39,7 @@ def resolve_guest(root, relative):
     return root.joinpath(*parts)
 
 
-def elf_dependencies(path, machine, *, executable=False):
+def elf_dependencies(path, machine, *, executable=False, search_paths=None):
     with path.open('rb') as source:
         header = source.read(64)
         if not header.startswith(b'\x7fELF'):
@@ -110,7 +110,7 @@ def elf_dependencies(path, machine, *, executable=False):
                     dynamic.append((tag, value))
                 if not terminated:
                     raise ValueError(str(path) + ': unterminated ELF dynamic table')
-        if any(tag == 1 for tag, _ in dynamic):
+        if any(tag in (1, 15, 29) for tag, _ in dynamic):
             string_address = next((value for tag, value in dynamic if tag == 5), None)
             string_size = next((value for tag, value in dynamic if tag == 10), None)
             if string_address is None or string_size is None or string_size <= 0:
@@ -121,14 +121,17 @@ def elf_dependencies(path, machine, *, executable=False):
             if string_offset is None:
                 raise ValueError(str(path) + ': invalid ELF string table')
             for tag, value in dynamic:
-                if tag == 1:
+                if tag in (1, 15, 29):
                     if value >= string_size:
                         raise ValueError(str(path) + ': invalid ELF dependency string offset')
                     source.seek(string_offset + value)
                     name = source.read(min(4096, string_size - value)).split(b'\0', 1)[0].decode()
                     if not name:
                         raise ValueError(str(path) + ': empty ELF dependency name')
-                    needed.append(name)
+                    if tag == 1:
+                        needed.append(name)
+                    elif search_paths is not None and (tag == 29 or not any(t == 29 for t, _ in dynamic)):
+                        search_paths.extend(name.split(':'))
         return interpreter, needed
 
 
@@ -184,7 +187,8 @@ def validate_tree(root, abi, required_paths=None):
         elif path.is_file():
             files.append(path)
     for path in files:
-        dependencies = elf_dependencies(path, ARCH[abi][1])
+        search_paths = []
+        dependencies = elf_dependencies(path, ARCH[abi][1], search_paths=search_paths)
         if dependencies is None:
             continue
         interpreter, needed = dependencies
@@ -193,8 +197,15 @@ def validate_tree(root, abi, required_paths=None):
         for name in needed:
             # Restrict search to loader library locations, not arbitrary matching filenames.
             library = None
-            for parent in ('usr/lib', 'lib', 'usr/lib/' + ARCH[abi][0] + '-linux-gnu',
-                           'lib/' + ARCH[abi][0] + '-linux-gnu'):
+            origin = '/' + path.parent.relative_to(root).as_posix()
+            parents = []
+            for entry in search_paths:
+                expanded = entry.replace('${ORIGIN}', origin).replace('$ORIGIN', origin)
+                if expanded.startswith('/') and '$' not in expanded:
+                    parents.append(expanded)
+            parents += ['usr/lib', 'lib', 'usr/lib/' + ARCH[abi][0] + '-linux-gnu',
+                        'lib/' + ARCH[abi][0] + '-linux-gnu']
+            for parent in parents:
                 resolved = resolve_guest(root, parent + '/' + name)
                 if resolved.is_file():
                     library = resolved
@@ -253,7 +264,10 @@ def validate_v2(root, abi, assets, native, manifest):
                 raise ValueError('resource size mismatch: ' + name)
     for name, needed in native_dependencies.items():
         for dependency in needed:
-            if dependency in native_names or dependency in ANDROID_SYSTEM_LIBRARIES:
+            # ProotRuntime.launch copies the APK-safe filename to its ELF
+            # dependency name in the private linker directory before exec.
+            provider = {'libtalloc.so.2': 'libtalloc.so'}.get(dependency, dependency)
+            if provider in native_names or dependency in ANDROID_SYSTEM_LIBRARIES:
                 continue
             raise ValueError(name + ': unresolved native dependency ' + dependency)
     with tempfile.TemporaryDirectory(prefix='validate-runtime-') as temporary:

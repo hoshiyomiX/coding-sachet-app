@@ -182,11 +182,12 @@ def archive_rootfs(root, output):
 
 def network_syscalls(machine):
     if machine in ('aarch64', 'arm64'):
-        calls = tuple(range(198, 213)) + (242, 243, 269)
+        calls = (198,) + tuple(range(200, 213)) + (242, 243, 269)
     elif machine in ('x86_64', 'amd64'):
-        calls = tuple(range(41, 56)) + (288, 299, 307)
+        calls = tuple(range(41, 53)) + (54, 55, 288, 299, 307)
     else:
         raise RuntimeError('unsupported network isolation architecture: ' + machine)
+    # socketpair (199/53) creates private IPC endpoints, not network access.
     # io_uring can issue socket/connect operations without the traditional calls.
     return calls + (425, 426, 427)
 
@@ -221,7 +222,7 @@ def deny_network():
 def run_target(root, command, *, lock, offline=True, capture=False):
     executors = validate_executor(lock, lock['abi'])
     proot = executors['proot']
-    args = [proot, '-0', '-r', str(root), '-b', '/dev', '-b', '/proc', '-w', '/']
+    args = [proot, '-0', '-l', '-r', str(root), '-b', '/dev', '-b', '/proc', '-w', '/']
     emulator = executors['qemu']
     if emulator:
         args += ['-q', emulator]
@@ -237,9 +238,28 @@ def run_target(root, command, *, lock, offline=True, capture=False):
 
 
 def configure_packages(root, package_paths, lock):
-    """Unpack the fully verified closure, then run maintainer configuration offline."""
-    run_target(root, ['dpkg', '--unpack', *package_paths], lock=lock, offline=True)
-    run_target(root, ['dpkg', '--configure', '-a'], lock=lock, offline=True)
+    """Install only provided packages and their dependencies, fully offline."""
+    root = pathlib.Path(root)
+    # Ubuntu base omits locale/doc files while retaining links to some of them.
+    # Reinstall the locked closure without its minimal-image exclusions.
+    (root / 'etc/dpkg/dpkg.cfg.d/excludes').unlink(missing_ok=True)
+    apt_sandbox = root / 'tmp/runtime-offline-apt'
+    sources = apt_sandbox / 'sources.list'
+    source_parts = apt_sandbox / 'parts'
+    source_parts.mkdir(parents=True, exist_ok=True)
+    sources.touch()
+    try:
+        run_target(root, ['apt-get', '--yes', '--reinstall', '--no-install-recommends',
+                          # PRoot/QEMU cannot change host UIDs. File acquisition
+                          # uses the same emulated user as package scripts;
+                          # the process-wide network filter remains enforced.
+                          '-o', 'APT::Sandbox::User=root',
+                          '-o', 'Dir::Etc::sourcelist=/tmp/runtime-offline-apt/sources.list',
+                          '-o', 'Dir::Etc::sourceparts=/tmp/runtime-offline-apt/parts',
+                          'install', *package_paths], lock=lock, offline=True)
+        run_target(root, ['dpkg', '--configure', '-a'], lock=lock, offline=True)
+    finally:
+        shutil.rmtree(apt_sandbox, ignore_errors=True)
 
 
 def fetch_package(entry, cache):
@@ -259,6 +279,7 @@ def fetch_package(entry, cache):
 
 
 def normalize(root):
+    root = pathlib.Path(root).resolve()
     for relative in ('var/cache/apt/archives', 'var/lib/apt/lists', 'var/log', 'tmp', 'var/tmp',
                      'root', 'run', 'packages'):
         path = root / relative
@@ -266,12 +287,15 @@ def normalize(root):
             shutil.rmtree(path)
         path.mkdir(parents=True)
         path.chmod(0o1777 if relative in ('tmp', 'var/tmp') else 0o755)
+    # Ubuntu's /var/lock points to /run/lock; keep its empty mount-point target.
+    (root / 'run/lock').mkdir(mode=0o755)
     for relative in ('etc/machine-id', 'etc/resolv.conf'):
         path = root / relative
         path.unlink(missing_ok=True)
         path.write_bytes(b'')
     for relative in ('etc/apt/auth.conf', 'etc/apt/auth.conf.d', 'var/lib/systemd/random-seed',
-                     'var/cache/ldconfig/aux-cache'):
+                     'var/cache/ldconfig/aux-cache', 'var/cache/apt/pkgcache.bin',
+                     'var/cache/apt/srcpkgcache.bin'):
         path = root / relative
         if path.is_dir():
             shutil.rmtree(path)
@@ -283,6 +307,32 @@ def normalize(root):
     for path in root.rglob('__pycache__'):
         if path.is_dir():
             shutil.rmtree(path)
+    # PRoot's --link2symlink stores emulated hard-link targets using absolute
+    # host paths. Make those links portable before validating or archiving.
+    for path in root.rglob('*'):
+        if not path.is_symlink():
+            continue
+        target = pathlib.Path(os.readlink(path))
+        if not target.is_absolute() or not target.name.startswith('.l2s.'):
+            continue
+        try:
+            target.relative_to(root)
+        except ValueError:
+            continue
+        if not target.exists():
+            raise ValueError('broken PRoot hard-link emulation: ' + str(path.relative_to(root)))
+        path.unlink()
+        path.symlink_to(os.path.relpath(target, path.parent))
+    # Ubuntu ships locale/doc aliases to optional files absent from its packages.
+    # Preserve available data and license notices; omit only dangling aliases.
+    try:
+        from tools.validate_runtime import resolve_guest
+    except ModuleNotFoundError:
+        from validate_runtime import resolve_guest
+    for directory in ('usr/share/locale', 'usr/share/doc'):
+        for path in (root / directory).rglob('*'):
+            if path.is_symlink() and not resolve_guest(root, path.relative_to(root)).exists():
+                path.unlink()
 
 
 def smoke(root, lock):

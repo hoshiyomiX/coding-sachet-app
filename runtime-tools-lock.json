@@ -21,7 +21,7 @@
       }
     },
     "archive": "CPython 3.14.10 tarfile GNU_FORMAT + gzip level 9; host interpreter locked by exact version and SHA-256",
-    "resolver": "download pinned package URLs; verify SHA-256 and sizeBytes before offline dpkg --unpack and dpkg --configure -a"
+    "resolver": "download pinned package URLs; verify SHA-256 and sizeBytes before offline local-file apt-get install with empty sources and dpkg --configure -a"
   },
   "packages": [
     {

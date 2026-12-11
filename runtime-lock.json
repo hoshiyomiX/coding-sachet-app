@@ -2,7 +2,7 @@
   "code-mode-host": {"url":"https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz","sha256":"3aa036ef5704bd69b6a879a2cd660269fb34419423773fbbe0fe491109b25198"},
   "codex": {"url":"https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-aarch64-unknown-linux-musl.tar.gz","sha256":"0e9d1672dababe7ff0acdb78126d44faefaba7481805e7f1adad6f96e371275f"},
   "rootfs": {"url":"https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz","sha256":"a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"},
-  "proot": {"url":"https://packages-cf.termux.dev/apt/termux-main/pool/main/p/proot/proot_5.1.107.104_aarch64.deb","sha256":"deecd14c8f2e05f2235d9edddc211ba288033091e10dbc06c0619a5af6f064db"},
+  "proot": {"url":"https://packages.termux.dev/apt/termux-main/pool/main/p/proot/proot_5.1.107.105_aarch64.deb","sha256":"da329490a50b9708d3be17357013cb3cd1c20b84c1849b51d437cb19ea2b1439"},
   "talloc": {"url":"https://packages-cf.termux.dev/apt/termux-main/pool/main/libt/libtalloc/libtalloc_2.5.0_aarch64.deb","sha256":"556591f43bb773ad8777e1a29522640866a55f95dab71914418b94a8c58ad5a7"},
   "shmem": {"url":"https://packages-cf.termux.dev/apt/termux-main/pool/main/liba/libandroid-shmem/libandroid-shmem_0.7_aarch64.deb","sha256":"0da3a24d558b93c92bcf8d611e0826a99ff96e396b148e6cdf33b47c47c57ff6"}
 }

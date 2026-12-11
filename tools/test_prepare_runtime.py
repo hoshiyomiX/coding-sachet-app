@@ -10,6 +10,7 @@ import subprocess
 import sys
 import json
 import concurrent.futures
+import shutil
 from unittest.mock import patch
 
 from tools import prepare_runtime as prepare
@@ -86,6 +87,112 @@ class PreparationTest(unittest.TestCase):
             self.assertEqual(archive.getmember('a').uid, 0)
             self.assertEqual(archive.getmember('a').mtime, 0)
 
+    def test_normalization_keeps_guest_lock_link_valid_and_removes_transients(self):
+        build = self.builder()
+        from tools.validate_runtime import resolve_guest
+        root = self.root / 'rootfs'
+        (root / 'run/lock').mkdir(parents=True)
+        (root / 'run/lock/stale.pid').write_text('123')
+        (root / 'var').mkdir()
+        (root / 'var/lock').symlink_to('/run/lock')
+        (root / 'etc').mkdir()
+        apt = root / 'var/cache/apt'
+        apt.mkdir(parents=True)
+        for name in ('pkgcache.bin', 'srcpkgcache.bin'):
+            (apt / name).write_bytes(b'host-dependent APT cache')
+        build.normalize(root)
+        self.assertFalse((apt / 'pkgcache.bin').exists())
+        self.assertFalse((apt / 'srcpkgcache.bin').exists())
+        target = resolve_guest(root, 'var/lock')
+        self.assertTrue(target.is_dir(), '/var/lock lost its guest directory')
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_normalization_removes_only_unavailable_locale_and_doc_links(self):
+        build = self.builder()
+        root = self.root / 'rootfs'
+        (root / 'etc').mkdir(parents=True)
+        locale = root / 'usr/share/locale/zh_TW'
+        (locale / 'LC_TIME').mkdir(parents=True)
+        broken = locale / 'LC_TIME/coreutils.mo'
+        broken.symlink_to('../LC_MESSAGES/coreutils.mo')
+        (locale / 'LC_MESSAGES').mkdir()
+        (locale / 'LC_MESSAGES/other.mo').write_bytes(b'available translation')
+        valid = locale / 'LC_TIME/other.mo'
+        valid.symlink_to('../LC_MESSAGES/other.mo')
+        unrelated = root / 'etc/broken'
+        unrelated.symlink_to('missing')
+        doc = root / 'usr/share/doc/perl/Changes.gz'
+        doc.parent.mkdir(parents=True)
+        doc.symlink_to('changelog.gz')
+        copyright = doc.parent / 'copyright'
+        copyright.write_text('license notice')
+        build.normalize(root)
+        self.assertFalse(broken.is_symlink())
+        self.assertFalse(doc.is_symlink())
+        self.assertEqual(copyright.read_text(), 'license notice')
+        self.assertEqual(valid.read_bytes(), b'available translation')
+        self.assertTrue(unrelated.is_symlink(), 'non-locale damage must reach validation')
+
+    def test_proot_emulated_hardlinks_survive_normalization_and_archive(self):
+        build = self.builder()
+        root = self.root / 'rootfs'
+        target = root / 'usr/share/link-probe/.l2s.source0001'
+        link = root / 'usr/share/link-probe/alias'
+        target.parent.mkdir(parents=True)
+        (root / 'etc').mkdir()
+        (root / 'etc/machine-id').touch()
+        (root / 'etc/resolv.conf').touch()
+        target.write_text('original payload')
+        link.symlink_to(target)
+
+        build.normalize(root)
+        self.assertFalse(str(root.resolve()) in os.readlink(link),
+                         'PRoot link still points into the build scratch directory')
+        archive = build.archive_rootfs(root, self.root / 'rootfs.tar.gz')
+        shutil.rmtree(root)
+        extracted = self.root / 'extracted'
+        build.extract_rootfs(archive, extracted)
+        archived_link = extracted / 'usr/share/link-probe/alias'
+        self.assertTrue(archived_link.is_symlink())
+        self.assertEqual(archived_link.read_text(), 'original payload')
+
+    def test_configure_packages_uses_local_apt_to_honor_predepends(self):
+        build = self.builder()
+        calls = []
+
+        def record_run(root, command, **kwargs):
+            calls.append((pathlib.Path(root), command, kwargs))
+
+        root = self.root / 'rootfs'
+        (root / 'tmp').mkdir(parents=True)
+        with patch.object(build, 'run_target', side_effect=record_run):
+            build.configure_packages(root, ['/packages/python3.12-minimal.deb',
+                                            '/packages/python3-minimal.deb',
+                                            '/packages/python3.deb'], {})
+
+        self.assertEqual(len(calls), 2)
+        command = calls[0][1]
+        self.assertEqual(command[0], 'apt-get')
+        self.assertIn('--reinstall', command)
+        self.assertIn('APT::Sandbox::User=root', command)
+        self.assertIn('--no-install-recommends', command)
+        self.assertNotIn('--unpack', command)
+        self.assertIn('/packages/python3.12-minimal.deb', command)
+        self.assertEqual(calls[0][2]['offline'], True)
+        self.assertEqual(calls[1][1], ['dpkg', '--configure', '-a'])
+        self.assertFalse((root / 'tmp/runtime-offline-apt').exists())
+
+    def test_package_install_restores_files_excluded_by_minimal_base(self):
+        build = self.builder()
+        excludes = self.root / 'etc/dpkg/dpkg.cfg.d/excludes'
+        excludes.parent.mkdir(parents=True)
+        excludes.write_text('path-exclude=/usr/share/locale/*/LC_MESSAGES/*.mo\n')
+        # Observe the configuration consumed by the external installer.
+        def install(root, command, **kwargs):
+            self.assertFalse(excludes.exists(), 'base exclusions leave package symlinks dangling')
+        with patch.object(build, 'run_target', side_effect=install):
+            build.configure_packages(self.root, ['/packages/coreutils.deb'], {})
+
     def test_archive_traversal_and_escaping_links_rejected(self):
         build = self.builder()
         for name, link in [('../escape', ''), ('/escape', ''), ('link', '../../escape')]:
@@ -153,6 +260,15 @@ class PreparationTest(unittest.TestCase):
             with self.subTest(machine=machine):
                 self.assertTrue({425, 426, 427}.issubset(set(build.network_syscalls(machine))))
 
+    def test_offline_filter_allows_private_socketpair_ipc(self):
+        build = self.builder()
+        result = subprocess.run([sys.executable, '-c',
+                                 'import socket,os; a,b=socket.socketpair(); '
+                                 'os.write(a.fileno(),b"ipc"); '
+                                 'assert os.read(b.fileno(),3)==b"ipc"'],
+                                preexec_fn=build.deny_network, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_payload_smoke_rejects_wrong_codex_version(self):
         build = self.builder()
         self.assertTrue(callable(getattr(build, 'smoke_payloads', None)), 'Codex/helper smoke contract missing')
@@ -186,7 +302,7 @@ class PreparationTest(unittest.TestCase):
         self.assertEqual(paths[0].read_bytes(), data)
         self.assertEqual(list(self.root.glob('*.partial')), [])
 
-    def test_packages_are_unpacked_then_configured_offline(self):
+    def test_packages_are_installed_and_configured_offline(self):
         build = self.builder()
         self.assertTrue(callable(getattr(build, 'configure_packages', None)),
                         'offline package configuration is missing')
@@ -195,7 +311,14 @@ class PreparationTest(unittest.TestCase):
         with patch.object(build, 'run_target') as run_target:
             build.configure_packages(self.root, package_paths, lock)
         self.assertEqual(run_target.call_args_list, [
-            unittest.mock.call(self.root, ['dpkg', '--unpack', *package_paths], lock=lock, offline=True),
+            unittest.mock.call(
+                self.root,
+                ['apt-get', '--yes', '--reinstall', '--no-install-recommends',
+                 '-o', 'APT::Sandbox::User=root',
+                 '-o', 'Dir::Etc::sourcelist=/tmp/runtime-offline-apt/sources.list',
+                 '-o', 'Dir::Etc::sourceparts=/tmp/runtime-offline-apt/parts',
+                 'install', *package_paths],
+                lock=lock, offline=True),
             unittest.mock.call(self.root, ['dpkg', '--configure', '-a'], lock=lock, offline=True),
         ])
 
@@ -208,6 +331,7 @@ class PreparationTest(unittest.TestCase):
             build.run_target(self.root, ['/bin/true'], lock=lock, offline=False)
         target_call = next(call for call in run.call_args_list if call.args[0][1:2] == ['-0'])
         self.assertEqual(target_call.args[0][0], '/locked/proot')
+        self.assertEqual(target_call.args[0][1:3], ['-0', '-l'])
         self.assertIn('-q', target_call.args[0])
         self.assertIn('/locked/qemu', target_call.args[0])
         child_environment = target_call.kwargs['env']
