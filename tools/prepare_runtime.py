@@ -4,6 +4,30 @@ import argparse, hashlib, io, json, os, pathlib, shutil, subprocess, tarfile, ur
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CACHE = ROOT / '.runtime'
 
+def bundle_id(manifest):
+    identity = {'abi': manifest['abi'], 'recipeVersion': manifest['recipeVersion'],
+                'resources': {item['name']: item['sha256'] for item in manifest['resources']},
+                'nativeLibraries': {item['name']: item['sha256'] for item in manifest['nativeLibraries']}}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+def resource_manifest(abi, recipe, resources, native, required_paths):
+    arch = 'aarch64' if abi == 'arm64-v8a' else 'x86_64'
+    manifest = {'schemaVersion': 2, 'abi': abi, 'recipeVersion': recipe,
+                'codexBinary': f'codex-{arch}-unknown-linux-musl',
+                'resources': [{'name': name, 'sha256': digest(path), 'sizeBytes': path.stat().st_size,
+                               'expandedBytes': expanded} for name, (path, expanded) in resources.items()],
+                'nativeLibraries': [{'name': name, 'sha256': digest(path)} for name, path in native.items()],
+                'requiredPaths': required_paths}
+    manifest['bundleId'] = bundle_id(manifest)
+    for entry in manifest['resources']:
+        entry['url'] = ('https://github.com/hoshiyomiX/coding-sachet-app/releases/download/runtime-'
+                        + manifest['bundleId'] + '-' + abi + '/' + entry['name'])
+    return manifest
+
+def expanded_size(path):
+    with tarfile.open(path, 'r:*') as archive:
+        return sum(member.size for member in archive if member.isfile())
+
 def digest(path):
     with open(path, 'rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()
@@ -35,11 +59,37 @@ def deb_data(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--abi', choices=('arm64-v8a', 'x86_64'), default='arm64-v8a')
-    abi = parser.parse_args().abi
+    parser.add_argument('--verify-reproducible', action='store_true', help='build twice and require identical rootfs digests')
+    args = parser.parse_args()
+    abi = args.abi
     CACHE.mkdir(exist_ok=True)
     lockfile = 'runtime-lock.json' if abi == 'arm64-v8a' else 'runtime-lock-x86_64.json'
     lock = json.loads((ROOT / lockfile).read_text())
     paths = {k: download(k, v, abi) for k, v in lock.items()}
+    try:
+        from tools.build_runtime_rootfs import build_rootfs, RECIPE, REQUIRED_PATHS
+    except ModuleNotFoundError:
+        from build_runtime_rootfs import build_rootfs, RECIPE, REQUIRED_PATHS
+    tools_lock = ROOT / ('runtime-tools-lock.json' if abi == 'arm64-v8a' else 'runtime-tools-lock-x86_64.json')
+    output = CACHE / abi / 'configured'
+    base_archive = paths['rootfs']
+    paths['rootfs'] = build_rootfs(abi, base_archive, tools_lock, output)
+    if args.verify_reproducible:
+        first = digest(paths['rootfs'])
+        paths['rootfs'] = build_rootfs(abi, base_archive, tools_lock, output)
+        if digest(paths['rootfs']) != first:
+            raise RuntimeError('configured rootfs is not reproducible')
+    # Execute pinned Codex/helper against the configured guest before publishing
+    # local APK inputs. No resource is marked ready on smoke failure.
+    try:
+        from tools.build_runtime_rootfs import extract_rootfs, smoke_payloads
+    except ModuleNotFoundError:
+        from build_runtime_rootfs import extract_rootfs, smoke_payloads
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='payload-smoke-', dir=output) as temporary:
+        guest = pathlib.Path(temporary)
+        extract_rootfs(paths['rootfs'], guest)
+        smoke_payloads(guest, abi, paths, '0.174.0')
     assets = ROOT / 'app/src/main/assets/runtime'; assets.mkdir(parents=True, exist_ok=True)
     # AAPT treats .gz assets specially. Opaque names preserve the exact pinned bytes.
     for old in ('rootfs.tar.gz', 'codex.tar.gz'):
@@ -65,7 +115,15 @@ def main():
                         target.chmod(0o755); outputs[output] = digest(target)
     for output in wanted.values():
         if not (native / output).is_file(): raise RuntimeError('Missing native library: ' + output)
-    (assets / 'manifest.json').write_text(json.dumps(outputs, indent=2))
+    resources = {name + '.bin': (assets / (name + '.bin'), expanded_size(paths[name]))
+                 for name in ('rootfs', 'codex', 'code-mode-host')}
+    manifest = resource_manifest(abi, RECIPE, resources, {name: native / name for name in wanted.values()}, REQUIRED_PATHS)
+    (assets / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    try:
+        from tools.validate_runtime import validate
+    except ModuleNotFoundError:
+        from validate_runtime import validate
+    validate(ROOT, abi)
     print('READY: assets/runtime and jniLibs/' + abi)
 
 if __name__ == '__main__': main()
