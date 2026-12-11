@@ -347,6 +347,63 @@ class EngineTest {
         assertEquals("plan", request["collaborationMode"]!!.jsonObject["mode"]!!.jsonPrimitive.content)
         assertEquals(JsonNull, request["collaborationMode"]!!.jsonObject["settings"]!!.jsonObject["developer_instructions"])
     }
+    @Test fun reasoningSummaryIsTransientBoundedAndIndependentFromAnswer() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        assertEquals(TurnPhase.Waiting, engine.state.value.turnProgress.phase)
+        process.emit("""{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":1,"delta":"second"}}""")
+        waitForCondition { engine.state.value.turnProgress.reasoningSummary == "second" }
+        process.emit("""{"method":"item/reasoning/summaryPartAdded","params":{"itemId":"r","summaryIndex":1}}""")
+        process.emit("""{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":0,"delta":"first"}}""")
+        process.emit("""{"method":"item/reasoning/textDelta","params":{"itemId":"r","delta":"PRIVATE_REASONING"}}""")
+        process.emit("""{"method":"item/agentMessage/delta","params":{"delta":"answer"}}""")
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Answering }
+        assertEquals("first\n\nsecond", engine.state.value.turnProgress.reasoningSummary)
+        assertFalse(engine.state.value.session!!.messages.any { it.text.contains("first") || it.text.contains("PRIVATE_REASONING") })
+        val summaryBefore = engine.state.value.turnProgress.reasoningSummary
+        process.emit("""{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"stale","itemId":"r","summaryIndex":0,"delta":"STALE"}}""")
+        process.emit("""{"method":"item/started","params":{"item":{"id":"cmd","type":"commandExecution","command":"ls"}}}""")
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Working }
+        assertEquals(summaryBefore, engine.state.value.turnProgress.reasoningSummary)
+        process.emit("""{"method":"item/started","params":{"item":{"id":"other","type":"commandExecution","command":"pwd"}}}""")
+        process.emit("""{"method":"item/completed","params":{"item":{"id":"cmd","type":"commandExecution"}}}""")
+        waitForCondition { engine.state.value.tools.any { it.id == "cmd" && it.status == "completed" } }
+        assertEquals(TurnPhase.Working, engine.state.value.turnProgress.phase)
+        process.emit(buildJsonObject { put("method", "item/reasoning/summaryTextDelta"); putJsonObject("params") {
+            put("itemId", "r"); put("summaryIndex", 1); put("delta", "😀".repeat(6000))
+        } }.toString())
+        waitForCondition { engine.state.value.turnProgress.reasoningSummary.endsWith("[dipotong]") }
+        assertTrue(engine.state.value.turnProgress.reasoningSummary.toByteArray(Charsets.UTF_8).size <= 16 * 1024)
+        assertFalse(engine.state.value.turnProgress.reasoningSummary.contains('\uFFFD'))
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+        process.emit("""{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":0,"delta":"late"}}""")
+        engine.disconnect()
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+    }
+    @Test fun stoppingOrNativeErrorClearsSummaryBeforeTerminalEvent() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        val event = """{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":0,"delta":"summary"}}"""
+        process.emit(event)
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Thinking }
+        process.emit("""{"method":"error","params":{"error":{"message":"failed"}}}""")
+        waitForCondition { engine.state.value.error != null }
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+        process.emit(event)
+        process.emit("""{"method":"item/agentMessage/delta","params":{"delta":"after error"}}""")
+        waitForCondition { engine.state.value.session!!.messages.last().text.contains("after error") }
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+        assertFalse(host.saved.values.toString().contains("summary"))
+        assertFalse(host.turnEvents.toString().contains("summary"))
+        engine.disconnect()
+        engine.send("again")
+        host.processes.last().emit(event)
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Thinking }
+        engine.stop()
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+    }
     @Test fun nativeQuestionsAndToolEventsUseActualRpcEnvelopes() = fixture { engine, host, _ ->
         engine.send("hello")
         val process = host.processes.single()

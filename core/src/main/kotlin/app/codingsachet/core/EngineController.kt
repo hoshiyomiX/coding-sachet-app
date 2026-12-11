@@ -26,6 +26,7 @@ data class AppState(
     val selectedProject: String? = null,
     val runtimeProgress: String = "", val storageInfo: String = "",
     val runtimeSetup: RuntimeSetupProgress? = null,
+    val turnProgress: TurnProgress = TurnProgress(),
 )
 
 interface EngineHost {
@@ -736,7 +737,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             } catch (e: Exception) {
                 mutable.update { it.copy(error = safeError(e)) }
             } finally {
-                mutable.update { it.copy(busy = false, metadataLoading = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet(), nativeThreadMethods = emptySet()) }
+                reasoningSummaries.clear()
+                mutable.update { it.copy(turnProgress = TurnProgress(), busy = false, metadataLoading = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet(), nativeThreadMethods = emptySet()) }
                 taskSessionId = null; taskSnapshotId = null; closingOperation = null; host.stopService(); shuttingDown = false
                 dirtyTools.clear()
                 taskThreadId = null; acceptedTurnId = null; pendingTurnEvents.clear(); pendingEventChars = 0
@@ -776,7 +778,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         taskThreadId = null; acceptedTurnId = null; pendingTurnEvents.clear(); pendingEventChars = 0
         taskSessionId = state.value.session?.id
         taskSnapshotId = null
-        mutable.update { it.copy(busy = true, error = null, activity = emptyList(), tools = emptyList(), userInput = null, providerLink = LinkState.CHECKING) }
+        reasoningSummaries.clear()
+        progressStopped = false
+        mutable.update { it.copy(turnProgress = TurnProgress(TurnPhase.Waiting), busy = true, error = null, activity = emptyList(), tools = emptyList(), userInput = null, providerLink = LinkState.CHECKING) }
         try {
             ensureConnected(); val client = rpc ?: error("Bridge belum siap")
             state.value.session?.selectedModel?.let { selected ->
@@ -863,6 +867,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     suspend fun stop() {
+        eventLock.withLock {
+            progressStopped = true
+            reasoningSummaries.clear()
+            mutable.update { it.copy(turnProgress = TurnProgress()) }
+        }
         if (installing) {
             operation?.cancel()
             mutable.update { it.copy(info = "Pembatalan runtime diminta; langkah aktivasi yang aman akan diselesaikan terlebih dahulu.") }
@@ -942,6 +951,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
         return true
     }
+    private val reasoningSummaries = ReasoningSummaries()
+    private var progressStopped = false
+
     private suspend fun processEvent(client: RpcClient, event: JsonObject) {
         if (rpc !== client) return
         val method = event["method"]?.jsonPrimitive?.content ?: return
@@ -985,6 +997,15 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             return
         }
         when (method) {
+            "item/reasoning/summaryPartAdded", "item/reasoning/summaryTextDelta" -> {
+                if (progressStopped) return
+                val item = params["itemId"]?.jsonPrimitive?.contentOrNull ?: return
+                val index = params["summaryIndex"]?.jsonPrimitive?.longOrNull ?: return
+                if (index < 0) return
+                val summary = if (method.endsWith("summaryTextDelta")) reasoningSummaries.append(item, index,
+                    visibleText(params["delta"]?.jsonPrimitive?.contentOrNull.orEmpty())) else state.value.turnProgress.reasoningSummary
+                mutable.update { it.copy(turnProgress = TurnProgress(TurnPhase.Thinking, summary)) }
+            }
             "turn/started" -> {
                 val id = (params["turn"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull ?: return
                 turnId = id
@@ -1010,11 +1031,14 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     text = (messages.last().text + delta).let { if (apiKey.isEmpty()) it else it.replace(apiKey, "[redacted]") })
                 val candidate = previous.copy(messages = messages)
                 mutable.update { s ->
-                    s.copy(providerLink = LinkState.STREAMING, session = candidate)
+                    s.copy(providerLink = LinkState.STREAMING, session = candidate,
+                        turnProgress = if (progressStopped) TurnProgress() else s.turnProgress.copy(phase = TurnPhase.Answering))
                 }; checkpoint(client)
             }
             "item/started", "item/completed" -> {
                 val item = params["item"] as? JsonObject
+                val itemType = item?.get("type")?.jsonPrimitive?.contentOrNull
+                if (itemType == "reasoning") return
                 if (item?.get("type")?.jsonPrimitive?.contentOrNull == "contextCompaction") {
                     mutable.update { it.copy(session = it.session?.copy(contextUsage = null, compaction = CompactionState(
                         if (method == "item/completed") "completed" else "running", true, acceptedTurnId, item["id"]?.jsonPrimitive?.contentOrNull))) }
@@ -1026,7 +1050,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     val updated = NativeChat.item(previous, complete, apiKey).map { tool ->
                         if (tool.id == item["id"]?.jsonPrimitive?.contentOrNull) tool.copy(threadId = taskThreadId.orEmpty(), turnId = acceptedTurnId.orEmpty(), messagePosition = taskMessageIndex ?: -1) else tool
                     }
-                    mutable.update { it.copy(tools = updated) }
+                    mutable.update { it.copy(tools = updated, turnProgress = if (progressStopped) TurnProgress()
+                        else if (itemType in setOf("commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "plan"))
+                            it.turnProgress.copy(phase = if (updated.any { tool -> tool.status == "inProgress" }) TurnPhase.Working else TurnPhase.Waiting)
+                        else it.turnProgress) }
                     updated.find { it.id == item["id"]?.jsonPrimitive?.contentOrNull }?.let { recordTool(it, client) }
                 }
                 val kind = item?.get("type")?.jsonPrimitive?.content ?: "activity"
@@ -1036,6 +1063,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     error = if (status == "failed" || status == "declined") "Tool $kind $status. Periksa dukungan sandbox/runtime sebelum melanjutkan." else it.error) }
             }
             "turn/completed" -> {
+                progressStopped = true
+                reasoningSummaries.clear()
+                mutable.update { it.copy(turnProgress = TurnProgress()) }
                 watchdog?.cancel(); finishSnapshot()
                 val turn = params["turn"] as? JsonObject
                 val status = turn?.get("status")?.jsonPrimitive?.content ?: "unknown"
@@ -1060,6 +1090,9 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 if (!turnStartPending) { operation = null; taskSessionId = null; taskSnapshotId = null; mutable.update { it.copy(busy = false, session = it.session?.let(::boundWindow)) }; host.foreground(false) }
             }
             "error" -> {
+                progressStopped = true
+                reasoningSummaries.clear()
+                mutable.update { it.copy(turnProgress = TurnProgress()) }
                 val failure = params["error"] as? JsonObject
                 val code = (failure?.get("code") as? JsonPrimitive)?.intOrNull
                 val message = (failure?.get("message") as? JsonPrimitive)?.contentOrNull ?: "Codex melaporkan error"

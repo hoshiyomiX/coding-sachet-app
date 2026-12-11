@@ -76,7 +76,6 @@ import kotlinx.coroutines.launch
                         }
                     } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                          RichMarkdownMessage(shown, message.partial)
-                        if (message.partial && message.text.isEmpty()) Label("Sedang bekerja…", color = Muted, size = 13)
                     }
                 }
                 if ((state.session?.messageOffset ?: 0) + messages.size < (state.session?.totalMessages ?: 0)) item(key = "latest") {
@@ -122,6 +121,7 @@ import kotlinx.coroutines.launch
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
+        ThinkingIndicator(state.turnProgress)
         Composer(engine, state, prompt, {
             prompt = it.take(32_000)
             if (editing == null) state.session?.let { session -> engine.updateDraft(session.id, prompt) }
