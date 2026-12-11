@@ -27,3 +27,16 @@ Implementasi source, lock, dan tes Task 1 sudah disiapkan. **Gerbang penerimaan 
 - `python3 -m unittest discover -s tools` menjalankan 50 tes tetapi 14 tes APK gagal membuat fixture karena `build-tools/35.0.0/aapt2` tidak tersedia. Suite fokus Task 1 dan suite signing di atas lulus.
 
 Build runtime kedua ABI perlu dijalankan pada Linux/CI yang mendukung konfigurasi paket target sebelum resource dipublikasikan atau Task 1 dianggap memenuhi seluruh acceptance criteria.
+
+## Fix round 1
+
+- Memperbaiki validasi entry point ELF executable: entry kini wajib berada pada byte file-backed (`p_filesz`) dari PT_LOAD yang executable, bukan hanya pada rentang memori (`p_memsz`). Fixture regresi juga kini menulis ELF malformed ke disk sebelum validasi.
+- `python3 -m unittest tools.test_validate_runtime.ConfiguredRootfsTest.test_executable_elf_entry_must_be_file_backed -v` — 1 tes lulus (`OK`).
+- `python3 -m unittest tools.test_prepare_runtime tools.test_validate_runtime -v` — 43 tes lulus, 0 gagal (`Ran 43 tests ... OK`).
+- `python3 -m py_compile tools/build_runtime_rootfs.py tools/prepare_runtime.py tools/validate_runtime.py tools/test_prepare_runtime.py tools/test_validate_runtime.py && git diff --check` — exit 0, tanpa output.
+- Validasi kedua lock melalui `build.validate_lock` — `runtime-tools-lock.json` lulus dengan 134 pin paket; `runtime-tools-lock-x86_64.json` lulus dengan 134 pin paket.
+
+Blocker build rootfs yang masih tersisa untuk **kedua ABI** (build tidak dijalankan pada round ini):
+
+- `arm64-v8a`: konfigurasi paket di Android/PRoot masih berhenti ketika dpkg membuat backup link (`Permission denied`), sehingga belum ada rootfs terkonfigurasi, smoke test lengkap, atau bukti reproduksibilitas.
+- `x86_64`: QEMU dan Docker tidak tersedia di lingkungan ini, sehingga rootfs target tidak dapat dikonfigurasi atau diuji.

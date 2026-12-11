@@ -14,8 +14,8 @@ import pathlib
 import platform
 import re
 import shutil
-import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import uuid
@@ -24,6 +24,15 @@ RECIPE = 'configured-rootfs-v1'
 ARCH = {'arm64-v8a': 'arm64', 'x86_64': 'amd64'}
 REQUIRED_PATHS = ['usr/bin/' + name for name in ('git', 'curl', 'python3', 'rg', 'patch', 'bwrap')] + [
     'etc/ssl/certs/ca-certificates.crt', 'usr/share/coding-sachet/packages.json', 'var/lib/dpkg/status']
+ANDROID_SYSTEM_LIBRARIES = frozenset({
+    'libaaudio.so', 'libandroid.so', 'libbinder_ndk.so', 'libcamera2ndk.so', 'libc.so',
+    'libdl.so', 'libEGL.so', 'libGLESv1_CM.so', 'libGLESv2.so', 'libjnigraphics.so',
+    'liblog.so', 'libm.so', 'libmediandk.so', 'libnativewindow.so', 'libneuralnetworks.so',
+    'libOpenSLES.so', 'libsync.so', 'libvulkan.so', 'libz.so',
+})
+TARGET_ENV = {'PATH': '/usr/bin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8',
+              'LC_ALL': 'C.UTF-8', 'TZ': 'UTC', 'SOURCE_DATE_EPOCH': '0',
+              'DEBIAN_FRONTEND': 'noninteractive'}
 
 
 def sha256(path):
@@ -59,6 +68,71 @@ def validate_lock(lock, abi):
                 or not isinstance(entry.get('sizeBytes'), int) or entry['sizeBytes'] <= 0):
             raise ValueError('incomplete or duplicate package pin: ' + name)
         seen.add(name)
+    validate_executor(lock, abi)
+
+
+def validate_executor(lock, abi):
+    """Resolve only the exact host executors declared by the package lock."""
+    if lock.get('abi') != abi:
+        raise ValueError('executor lock ABI mismatch')
+    executor = lock.get('toolchain', {}).get('executor')
+    if not isinstance(executor, dict):
+        raise ValueError('locked executor identity missing')
+
+    python_pin = executor.get('hostPython', {})
+    python_path = pathlib.Path(sys.executable).resolve()
+    python_version = platform.python_version()
+    if python_pin.get('implementation') != platform.python_implementation():
+        raise ValueError('host Python implementation does not match lock')
+    if python_pin.get('version') != python_version:
+        raise ValueError('host Python version does not match lock')
+    if python_pin.get('policy') != 'exact-version-and-sha256' or python_pin.get('sha256') != sha256(python_path):
+        raise ValueError('host Python SHA-256 or identity policy does not match lock')
+
+    proot_pin = executor.get('proot', {})
+    proot_path = shutil.which('proot')
+    if not proot_path:
+        raise ValueError('locked PRoot executable is unavailable')
+    proot_path = str(pathlib.Path(proot_path).resolve())
+    proot_version = executor_version(proot_path, 'PRoot')
+    if proot_pin.get('version') != proot_version:
+        raise ValueError('PRoot version does not match lock')
+    if proot_pin.get('policy') != 'exact-version-and-sha256' or proot_pin.get('sha256') != sha256(proot_path):
+        raise ValueError('PRoot SHA-256 or identity policy does not match lock')
+
+    qemu_pin = executor.get('qemu', {})
+    qemu_setting = os.environ.get('RUNTIME_QEMU')
+    qemu_path = None
+    if qemu_pin.get('policy') == 'disabled':
+        if qemu_setting:
+            raise ValueError('QEMU is disabled by the executor lock')
+    elif qemu_pin.get('policy') == 'optional-pinned':
+        if qemu_setting:
+            qemu_path = shutil.which(qemu_setting) if not pathlib.Path(qemu_setting).is_absolute() else qemu_setting
+            if not qemu_path or not pathlib.Path(qemu_path).is_file():
+                raise ValueError('locked QEMU executable is unavailable')
+            qemu_path = str(pathlib.Path(qemu_path).resolve())
+            if executor_version(qemu_path, 'QEMU') != qemu_pin.get('version'):
+                raise ValueError('QEMU version does not match lock')
+            if qemu_pin.get('sha256') != sha256(qemu_path):
+                raise ValueError('QEMU SHA-256 does not match lock')
+        elif not re.fullmatch('[0-9a-f]{64}', qemu_pin.get('sha256', '')) or not qemu_pin.get('version'):
+            raise ValueError('optional QEMU identity is incomplete in lock')
+    else:
+        raise ValueError('unsupported QEMU identity policy in lock')
+    return {'proot': proot_path, 'qemu': qemu_path}
+
+
+def executor_version(path, label):
+    result = subprocess.run([path, '--version'], env=TARGET_ENV, check=True,
+                            capture_output=True, text=True)
+    output = result.stdout + '\n' + result.stderr
+    match = re.search(r'(?i)version\s+(\d+(?:\.\d+)+)', output)
+    if not match and label == 'PRoot':
+        match = re.search(r'(?<![\d.])(\d+\.\d+\.\d+\.\d+)(?![\d.])', output)
+    if not match:
+        raise ValueError(label + ' version cannot be determined')
+    return match.group(1)
 
 
 def extract_rootfs(archive_path, destination):
@@ -144,12 +218,11 @@ def deny_network():
         raise OSError(ctypes.get_errno(), 'cannot enforce offline configuration')
 
 
-def run_target(root, command, *, offline=True, capture=False):
-    proot = shutil.which('proot')
-    if not proot:
-        raise RuntimeError('target execution requires PRoot (and QEMU for a foreign ABI)')
+def run_target(root, command, *, lock, offline=True, capture=False):
+    executors = validate_executor(lock, lock['abi'])
+    proot = executors['proot']
     args = [proot, '-0', '-r', str(root), '-b', '/dev', '-b', '/proc', '-w', '/']
-    emulator = os.environ.get('RUNTIME_QEMU')
+    emulator = executors['qemu']
     if emulator:
         args += ['-q', emulator]
     args += ['/usr/bin/env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
@@ -157,19 +230,16 @@ def run_target(root, command, *, offline=True, capture=False):
              'DEBIAN_FRONTEND=noninteractive', 'SOURCE_DATE_EPOCH=0', *command]
     # The target is untrusted maintainer code. Do not pass caller credentials or
     # proxy settings to PRoot itself (the guest also receives an explicit env -i).
-    env = {'PATH': '/usr/bin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8',
-           'LC_ALL': 'C.UTF-8', 'TZ': 'UTC', 'SOURCE_DATE_EPOCH': '0',
-           'DEBIAN_FRONTEND': 'noninteractive'}
-    result = subprocess.run(args, env=env, check=True, text=True,
+    result = subprocess.run(args, env=TARGET_ENV, check=True, text=True,
                             stdout=subprocess.PIPE if capture else None,
                             preexec_fn=deny_network if offline else None)
     return result.stdout if capture else None
 
 
-def configure_packages(root, package_paths):
+def configure_packages(root, package_paths, lock):
     """Unpack the fully verified closure, then run maintainer configuration offline."""
-    run_target(root, ['dpkg', '--unpack', *package_paths], offline=True)
-    run_target(root, ['dpkg', '--configure', '-a'], offline=True)
+    run_target(root, ['dpkg', '--unpack', *package_paths], lock=lock, offline=True)
+    run_target(root, ['dpkg', '--configure', '-a'], lock=lock, offline=True)
 
 
 def fetch_package(entry, cache):
@@ -215,15 +285,15 @@ def normalize(root):
             shutil.rmtree(path)
 
 
-def smoke(root):
+def smoke(root, lock):
     commands = [('/bin/sh', '-ec', 'mkdir -p /tmp/runtime-git; cd /tmp/runtime-git; git init -q; git status --porcelain'),
                 ('curl', '--version'), ('python3', '-c', 'import ssl,sqlite3,json; assert ssl.create_default_context().get_ca_certs()'),
                 ('rg', '--version'), ('patch', '--version'), ('bwrap', '--version')]
     for command in commands:
-        run_target(root, list(command))
+        run_target(root, list(command), lock=lock)
 
 
-def smoke_payloads(root, abi, archives, version):
+def smoke_payloads(root, abi, archives, version, lock):
     arch = 'aarch64' if abi == 'arm64-v8a' else 'x86_64'
     binary_dir = pathlib.Path(root) / 'tmp/payload-smoke'
     binary_dir.mkdir(parents=True, exist_ok=True)
@@ -236,10 +306,10 @@ def smoke_payloads(root, abi, archives, version):
                 with archive.extractfile(member) as source, (binary_dir / binary).open('wb') as target:
                     shutil.copyfileobj(source, target)
                 (binary_dir / binary).chmod(0o755)
-        output = run_target(root, ['/tmp/payload-smoke/codex', '--version'], capture=True)
+        output = run_target(root, ['/tmp/payload-smoke/codex', '--version'], lock=lock, capture=True)
         if output.strip() != 'codex-cli ' + version:
             raise ValueError('Codex unexpected version: ' + output.strip())
-        output = run_target(root, ['/tmp/payload-smoke/codex-code-mode-host', '--help'], capture=True)
+        output = run_target(root, ['/tmp/payload-smoke/codex-code-mode-host', '--help'], lock=lock, capture=True)
         if '--listen' not in output:
             raise ValueError('Code Mode host --help contract failed')
     finally:
@@ -265,11 +335,12 @@ def build_rootfs(abi, base_archive, package_lock, output_dir):
         (root / 'packages').mkdir()
         for path in packages:
             shutil.copyfile(path, root / 'packages' / path.name)
-        configure_packages(root, ['/packages/' + p.name for p in packages])
-        audit = run_target(root, ['dpkg', '--audit'], capture=True)
+        configure_packages(root, ['/packages/' + p.name for p in packages], lock)
+        audit = run_target(root, ['dpkg', '--audit'], lock=lock, capture=True)
         if audit.strip():
             raise ValueError('dpkg --audit: ' + audit)
-        status = run_target(root, ['dpkg-query', '-W', '-f=${Package}\t${Version}\t${Architecture}\t${Status}\n'], capture=True)
+        status = run_target(root, ['dpkg-query', '-W', '-f=${Package}\t${Version}\t${Architecture}\t${Status}\n'],
+                            lock=lock, capture=True)
         actual = {}
         for line in status.splitlines():
             name, version, architecture, state = line.split('\t', 3)
@@ -282,7 +353,7 @@ def build_rootfs(abi, base_archive, package_lock, output_dir):
         metadata = root / 'usr/share/coding-sachet/packages.json'
         metadata.parent.mkdir(parents=True, exist_ok=True)
         metadata.write_text(json.dumps(lock, sort_keys=True, indent=2) + '\n')
-        smoke(root)
+        smoke(root, lock)
         normalize(root)
         try:
             from tools.validate_runtime import validate_tree

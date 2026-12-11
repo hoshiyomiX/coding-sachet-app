@@ -71,6 +71,7 @@ def main():
     except ModuleNotFoundError:
         from build_runtime_rootfs import build_rootfs, RECIPE, REQUIRED_PATHS
     tools_lock = ROOT / ('runtime-tools-lock.json' if abi == 'arm64-v8a' else 'runtime-tools-lock-x86_64.json')
+    tools_lock_data = json.loads(tools_lock.read_text())
     output = CACHE / abi / 'configured'
     base_archive = paths['rootfs']
     paths['rootfs'] = build_rootfs(abi, base_archive, tools_lock, output)
@@ -89,7 +90,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='payload-smoke-', dir=output) as temporary:
         guest = pathlib.Path(temporary)
         extract_rootfs(paths['rootfs'], guest)
-        smoke_payloads(guest, abi, paths, '0.174.0')
+        smoke_payloads(guest, abi, paths, '0.174.0', tools_lock_data)
     assets = ROOT / 'app/src/main/assets/runtime'; assets.mkdir(parents=True, exist_ok=True)
     # AAPT treats .gz assets specially. Opaque names preserve the exact pinned bytes.
     for old in ('rootfs.tar.gz', 'codex.tar.gz'):

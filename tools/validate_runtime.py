@@ -5,6 +5,7 @@ import hashlib
 import json
 import pathlib
 import re
+import ssl
 import struct
 import tarfile
 import tempfile
@@ -38,50 +39,96 @@ def resolve_guest(root, relative):
     return root.joinpath(*parts)
 
 
-def elf_dependencies(path, machine):
+def elf_dependencies(path, machine, *, executable=False):
     with path.open('rb') as source:
         header = source.read(64)
         if not header.startswith(b'\x7fELF'):
             return None
-        if len(header) != 64 or header[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', header, 18)[0] != machine:
+        if len(header) != 64 or header[:6] != b'\x7fELF\x02\x01':
             raise ValueError(str(path) + ': wrong ELF ABI')
-        offset = struct.unpack_from('<Q', header, 32)[0]
-        size, count = struct.unpack_from('<HH', header, 54)
-        if count and size != 56:
-            raise ValueError(str(path) + ': invalid ELF program headers')
+        file_size = source.seek(0, 2)
+        elf_type, elf_machine, version = struct.unpack_from('<HHI', header, 16)
+        entry_point, offset = struct.unpack_from('<QQ', header, 24)
+        elf_header_size, size, count = struct.unpack_from('<HHH', header, 52)
+        if elf_machine != machine:
+            raise ValueError(str(path) + ': wrong ELF ABI')
+        if elf_type not in (2, 3) or version != 1 or elf_header_size != 64:
+            raise ValueError(str(path) + ': invalid ELF type, version, or header size')
+        if not count or size != 56 or offset < 64 or offset + size * count > file_size or count > 4096:
+            raise ValueError(str(path) + ': invalid ELF program header table')
         segments = []
         for index in range(count):
             source.seek(offset + index * size)
             data = source.read(56)
             if len(data) != 56:
                 raise ValueError(str(path) + ': truncated ELF')
-            segments.append(struct.unpack('<IIQQQQQQ', data))
+            segment = struct.unpack('<IIQQQQQQ', data)
+            kind, flags, file_offset, address, physical, length, memory, alignment = segment
+            if kind in (1, 2, 3) and (file_offset > file_size or length > file_size - file_offset):
+                raise ValueError(str(path) + ': ELF segment exceeds file bounds')
+            if kind == 1 and (memory < length or memory == 0):
+                raise ValueError(str(path) + ': invalid ELF load segment')
+            segments.append(segment)
+        loads = [segment for segment in segments if segment[0] == 1]
+        executable_loads = [segment for segment in loads if segment[1] & 1]
+        if not loads:
+            raise ValueError(str(path) + ': ELF has no loadable program segments')
+        def entry_in_segment(segment, file_backed):
+            end = segment[3] + (segment[5] if file_backed else segment[6])
+            return segment[3] <= entry_point < end
+
+        if executable and (not executable_loads or not entry_point or not any(
+                entry_in_segment(segment, file_backed=True) for segment in executable_loads)):
+            raise ValueError(str(path) + ': ELF executable entry is not in an executable load segment')
+        if entry_point and not any(entry_in_segment(segment, file_backed=False)
+                                   for segment in executable_loads):
+            raise ValueError(str(path) + ': ELF entry point is outside executable load segments')
         interpreter, needed = None, []
         dynamic = []
         for kind, flags, file_offset, address, physical, length, memory, alignment in segments:
             if kind == 3:
+                if interpreter is not None or length < 2 or length > 4096:
+                    raise ValueError(str(path) + ': invalid ELF interpreter segment')
                 source.seek(file_offset)
-                interpreter = source.read(length).rstrip(b'\0').decode()
+                raw_interpreter = source.read(length)
+                if len(raw_interpreter) != length or not raw_interpreter.endswith(b'\0') or b'\0' in raw_interpreter[:-1]:
+                    raise ValueError(str(path) + ': invalid ELF interpreter string')
+                interpreter = raw_interpreter[:-1].decode()
             elif kind == 2:
+                if not length or length % 16:
+                    raise ValueError(str(path) + ': invalid ELF dynamic table')
                 source.seek(file_offset)
+                terminated = False
                 for _ in range(length // 16):
                     entry = source.read(16)
                     if len(entry) != 16:
                         raise ValueError(str(path) + ': truncated ELF dynamic table')
                     tag, value = struct.unpack('<QQ', entry)
                     if tag == 0:
+                        terminated = True
                         break
                     dynamic.append((tag, value))
-        string_address = next((value for tag, value in dynamic if tag == 5), None)
-        if string_address is not None:
-            string_offset = next((s[2] + string_address - s[3] for s in segments
-                                  if s[0] == 1 and s[3] <= string_address < s[3] + s[5]), None)
+                if not terminated:
+                    raise ValueError(str(path) + ': unterminated ELF dynamic table')
+        if any(tag == 1 for tag, _ in dynamic):
+            string_address = next((value for tag, value in dynamic if tag == 5), None)
+            string_size = next((value for tag, value in dynamic if tag == 10), None)
+            if string_address is None or string_size is None or string_size <= 0:
+                raise ValueError(str(path) + ': ELF dependencies have no valid string table')
+            string_offset = next((s[2] + string_address - s[3] for s in loads
+                                  if s[3] <= string_address < s[3] + s[5]
+                                  and string_size <= s[5] - (string_address - s[3])), None)
             if string_offset is None:
                 raise ValueError(str(path) + ': invalid ELF string table')
             for tag, value in dynamic:
                 if tag == 1:
+                    if value >= string_size:
+                        raise ValueError(str(path) + ': invalid ELF dependency string offset')
                     source.seek(string_offset + value)
-                    needed.append(source.read(4096).split(b'\0', 1)[0].decode())
+                    name = source.read(min(4096, string_size - value)).split(b'\0', 1)[0].decode()
+                    if not name:
+                        raise ValueError(str(path) + ': empty ELF dependency name')
+                    needed.append(name)
         return interpreter, needed
 
 
@@ -98,8 +145,16 @@ def validate_tree(root, abi, required_paths=None):
         if relative.startswith('usr/bin/'):
             if not path.stat().st_mode & 0o111:
                 raise ValueError(relative + ': tool is not executable')
-            if elf_dependencies(path, ARCH[abi][1]) is None:
+            if elf_dependencies(path, ARCH[abi][1], executable=True) is None:
                 raise ValueError(relative + ': expected executable ELF')
+    ca_bundle = resolve_guest(root, 'etc/ssl/certs/ca-certificates.crt')
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(ca_bundle))
+        if not context.get_ca_certs():
+            raise ValueError('ca-certificates bundle contains no parseable certificates')
+    except (OSError, ssl.SSLError) as error:
+        raise ValueError('ca-certificates bundle cannot be parsed: ' + str(error)) from None
     package_manifest = json.loads((root / 'usr/share/coding-sachet/packages.json').read_text())
     pins = {entry['name']: (entry['version'], entry['architecture']) for entry in package_manifest['packages']}
     if not pins:
@@ -153,10 +208,10 @@ def validate_tree(root, abi, required_paths=None):
 def validate_v2(root, abi, assets, native, manifest):
     try:
         from tools.prepare_runtime import bundle_id, expanded_size
-        from tools.build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS
+        from tools.build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS, ANDROID_SYSTEM_LIBRARIES
     except ModuleNotFoundError:
         from prepare_runtime import bundle_id, expanded_size
-        from build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS
+        from build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS, ANDROID_SYSTEM_LIBRARIES
     arch, machine = ARCH[abi]
     if manifest['abi'] != abi or manifest['codexBinary'] != f'codex-{arch}-unknown-linux-musl':
         raise ValueError('manifest ABI or Codex binary does not match runtimeAbi')
@@ -165,6 +220,8 @@ def validate_v2(root, abi, assets, native, manifest):
     if set(manifest['requiredPaths']) != set(REQUIRED_PATHS):
         raise ValueError('manifest requiredPaths incomplete')
     resources, libraries = manifest['resources'], manifest['nativeLibraries']
+    native_names = {entry['name'] for entry in libraries}
+    native_dependencies = {}
     if len(resources) != 3 or {r['name'] for r in resources} != {'rootfs.bin', 'codex.bin', 'code-mode-host.bin'}:
         raise ValueError('manifest resources incomplete')
     if len(libraries) != len(NATIVE) or {r['name'] for r in libraries} != set(NATIVE):
@@ -186,6 +243,7 @@ def validate_v2(root, abi, assets, native, manifest):
                 raise ValueError('wrong native ELF ABI: ' + name) from None
             if dependencies is None:
                 raise ValueError('wrong native ELF ABI: ' + name)
+            native_dependencies[name] = dependencies[1]
         else:
             expected_url = ('https://github.com/hoshiyomiX/coding-sachet-app/releases/download/runtime-'
                             + manifest['bundleId'] + '-' + abi + '/' + name)
@@ -193,6 +251,11 @@ def validate_v2(root, abi, assets, native, manifest):
                 raise ValueError('unexpected resource URL: ' + name)
             if path.stat().st_size != entry['sizeBytes'] or expanded_size(path) != entry['expandedBytes']:
                 raise ValueError('resource size mismatch: ' + name)
+    for name, needed in native_dependencies.items():
+        for dependency in needed:
+            if dependency in native_names or dependency in ANDROID_SYSTEM_LIBRARIES:
+                continue
+            raise ValueError(name + ': unresolved native dependency ' + dependency)
     with tempfile.TemporaryDirectory(prefix='validate-runtime-') as temporary:
         tree = pathlib.Path(temporary)
         extract_rootfs(assets / 'rootfs.bin', tree)

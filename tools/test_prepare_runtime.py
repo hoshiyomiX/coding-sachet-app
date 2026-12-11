@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import subprocess
 import sys
+import json
 import concurrent.futures
 from unittest.mock import patch
 
@@ -26,6 +27,49 @@ class PreparationTest(unittest.TestCase):
                              'configured rootfs builder is missing')
         from tools import build_runtime_rootfs
         return build_runtime_rootfs
+
+    def runtime_lock(self):
+        return json.loads((pathlib.Path(__file__).resolve().parents[1] / 'runtime-tools-lock.json').read_text())
+
+    def test_locked_host_python_identity_is_enforced(self):
+        build = self.builder()
+        lock = self.runtime_lock()
+        lock['toolchain']['executor']['hostPython']['version'] = '0.0.0'
+        self.assertTrue(callable(getattr(build, 'validate_executor', None)), 'locked executor validation is missing')
+        with self.assertRaisesRegex(ValueError, 'host Python.*version'):
+            build.validate_executor(lock, 'arm64-v8a')
+
+    def test_locked_proot_digest_is_enforced(self):
+        build = self.builder()
+        lock = self.runtime_lock()
+        lock['toolchain']['executor']['proot']['sha256'] = '0' * 64
+        self.assertTrue(callable(getattr(build, 'validate_executor', None)), 'locked executor validation is missing')
+        with self.assertRaisesRegex(ValueError, 'PRoot.*SHA-256'):
+            build.validate_executor(lock, 'arm64-v8a')
+
+    def test_qemu_override_is_rejected_when_lock_disables_qemu(self):
+        build = self.builder()
+        lock = self.runtime_lock()
+        self.assertTrue(callable(getattr(build, 'validate_executor', None)), 'locked executor validation is missing')
+        with patch.dict(os.environ, {'RUNTIME_QEMU': '/tmp/unlocked-qemu'}):
+            with self.assertRaisesRegex(ValueError, 'QEMU.*disabled'):
+                build.validate_executor(lock, 'arm64-v8a')
+
+    def test_optional_qemu_must_match_locked_version_and_digest(self):
+        build = self.builder()
+        self.assertTrue(callable(getattr(build, 'validate_executor', None)), 'locked executor validation is missing')
+        lock = self.runtime_lock()
+        qemu = self.root / 'qemu-aarch64'
+        qemu.write_text(f'#!{sys.executable}\nprint("qemu-aarch64 version 8.2.0")\n')
+        qemu.chmod(0o755)
+        pin = lock['toolchain']['executor']['qemu']
+        pin.update({'policy': 'optional-pinned', 'version': '8.2.0',
+                    'sha256': hashlib.sha256(qemu.read_bytes()).hexdigest()})
+        with patch.dict(os.environ, {'RUNTIME_QEMU': str(qemu)}):
+            self.assertEqual(build.validate_executor(lock, 'arm64-v8a')['qemu'], str(qemu.resolve()))
+            pin['sha256'] = '0' * 64
+            with self.assertRaisesRegex(ValueError, 'QEMU SHA-256'):
+                build.validate_executor(lock, 'arm64-v8a')
 
     def test_archive_is_stable_despite_source_time_and_order(self):
         build = self.builder()
@@ -125,7 +169,7 @@ class PreparationTest(unittest.TestCase):
             archives[name] = path
         with patch.object(build, 'run_target', return_value='codex-cli 0.1.0\n'):
             with self.assertRaisesRegex(ValueError, 'Codex.*version'):
-                build.smoke_payloads(self.root, 'arm64-v8a', archives, '0.174.0')
+                build.smoke_payloads(self.root, 'arm64-v8a', archives, '0.174.0', self.runtime_lock())
 
     def test_concurrent_package_fetches_use_independent_partials(self):
         build = self.builder()
@@ -147,19 +191,26 @@ class PreparationTest(unittest.TestCase):
         self.assertTrue(callable(getattr(build, 'configure_packages', None)),
                         'offline package configuration is missing')
         package_paths = ['/packages/libc6.deb', '/packages/git.deb']
+        lock = self.runtime_lock()
         with patch.object(build, 'run_target') as run_target:
-            build.configure_packages(self.root, package_paths)
+            build.configure_packages(self.root, package_paths, lock)
         self.assertEqual(run_target.call_args_list, [
-            unittest.mock.call(self.root, ['dpkg', '--unpack', *package_paths], offline=True),
-            unittest.mock.call(self.root, ['dpkg', '--configure', '-a'], offline=True),
+            unittest.mock.call(self.root, ['dpkg', '--unpack', *package_paths], lock=lock, offline=True),
+            unittest.mock.call(self.root, ['dpkg', '--configure', '-a'], lock=lock, offline=True),
         ])
 
     def test_target_executor_does_not_inherit_caller_secrets(self):
         build = self.builder()
+        lock = self.runtime_lock()
         with patch.dict(os.environ, {'TASK1_PRIVATE_TEST_VALUE': 'must-not-cross-boundary'}), \
+                patch.object(build, 'validate_executor', return_value={'proot': '/locked/proot', 'qemu': '/locked/qemu'}), \
                 patch.object(build.subprocess, 'run') as run:
-            build.run_target(self.root, ['/bin/true'], offline=False)
-        child_environment = run.call_args.kwargs['env']
+            build.run_target(self.root, ['/bin/true'], lock=lock, offline=False)
+        target_call = next(call for call in run.call_args_list if call.args[0][1:2] == ['-0'])
+        self.assertEqual(target_call.args[0][0], '/locked/proot')
+        self.assertIn('-q', target_call.args[0])
+        self.assertIn('/locked/qemu', target_call.args[0])
+        child_environment = target_call.kwargs['env']
         self.assertNotIn('TASK1_PRIVATE_TEST_VALUE', child_environment)
         self.assertNotIn('LD_PRELOAD', child_environment)
 

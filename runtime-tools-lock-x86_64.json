@@ -4,8 +4,23 @@
   "snapshot": "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/",
   "baseSha256": "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86",
   "toolchain": {
-    "executor": "PRoot 5.1.107.104; target dpkg and apt pinned in packages",
-    "archive": "Python 3.12+ tarfile GNU_FORMAT + gzip level 9; recipe configured-rootfs-v1",
+    "executor": {
+      "hostPython": {
+        "implementation": "CPython",
+        "version": "3.14.10",
+        "policy": "exact-version-and-sha256",
+        "sha256": "3bb14754d30d7ba58b2ab90d7b39799371cf308c493efd80c0f20a105698e055"
+      },
+      "proot": {
+        "version": "5.1.107.104",
+        "policy": "exact-version-and-sha256",
+        "sha256": "4fa812a21d9459ab9ac36eab0aec25de7e67f9c5e14e23dc9bb36942698dbb99"
+      },
+      "qemu": {
+        "policy": "disabled"
+      }
+    },
+    "archive": "CPython 3.14.10 tarfile GNU_FORMAT + gzip level 9; host interpreter locked by exact version and SHA-256",
     "resolver": "download pinned package URLs; verify SHA-256 and sizeBytes before offline dpkg --unpack and dpkg --configure -a"
   },
   "packages": [

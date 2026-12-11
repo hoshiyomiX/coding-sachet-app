@@ -7,6 +7,8 @@ import tempfile
 import unittest
 import io
 import tarfile
+import ssl
+import base64
 
 from tools import prepare_runtime
 from tools import build_runtime_rootfs
@@ -15,6 +17,59 @@ try:
     from tools import validate_runtime as validator
 except ModuleNotFoundError:
     import validate_runtime as validator
+
+
+def valid_ca_certificate():
+    certificates = ssl.create_default_context().get_ca_certs(binary_form=True)
+    if not certificates:
+        raise RuntimeError('test host has no trusted CA certificates')
+    encoded = base64.b64encode(certificates[0])
+    lines = [encoded[index:index + 64] for index in range(0, len(encoded), 64)]
+    return b'-----BEGIN CERTIFICATE-----\n' + b'\n'.join(lines) + b'\n-----END CERTIFICATE-----\n'
+
+
+def minimal_elf(machine, needed=(), interpreter=None):
+    """Small structurally executable ELF fixture with optional DT_NEEDED entries."""
+    code = (b'\x00\x00\x80\xd2\xa8\x0b\x80\xd2\x01\x00\x00\xd4'
+            if machine == 183 else b'\xb8\x3c\x00\x00\x00\x31\xff\x0f\x05')
+    phnum = 1 + bool(needed) + bool(interpreter)
+    code_offset = 64 + phnum * 56
+    dynamic_offset = (code_offset + len(code) + 7) & ~7
+    names = [name.encode() + b'\0' for name in needed]
+    dynamic_count = len(needed) + 3 if needed else 0
+    strtab_offset = dynamic_offset + dynamic_count * 16
+    end = strtab_offset + sum(map(len, names)) if needed else code_offset + len(code)
+    interpreter_bytes = interpreter.encode() + b'\0' if interpreter else b''
+    interpreter_offset = end
+    size = end + len(interpreter_bytes)
+    data = bytearray(size)
+    data[:7] = b'\x7fELF\x02\x01\x01'
+    base = 0x400000
+    struct.pack_into('<HHIQQQIHHHHHH', data, 16, 2, machine, 1,
+                     base + code_offset, 64, 0, 0, 64, 56, phnum, 0, 0, 0)
+    data[code_offset:code_offset + len(code)] = code
+    struct.pack_into('<IIQQQQQQ', data, 64, 1, 5, 0, base, base, len(data), len(data), 0x1000)
+    if needed:
+        entries = [(5, base + strtab_offset), (10, sum(map(len, names)))]
+        offset = 0
+        for name in names:
+            entries.append((1, offset)); offset += len(name)
+        entries.append((0, 0))
+        for index, entry in enumerate(entries):
+            struct.pack_into('<QQ', data, dynamic_offset + index * 16, *entry)
+        cursor = strtab_offset
+        for name in names:
+            data[cursor:cursor + len(name)] = name; cursor += len(name)
+        segment = (2, 4, dynamic_offset, base + dynamic_offset, base + dynamic_offset,
+                   len(entries) * 16, len(entries) * 16, 8)
+        struct.pack_into('<IIQQQQQQ', data, 120, *segment)
+    if interpreter:
+        index = 2 if needed else 1
+        data[interpreter_offset:interpreter_offset + len(interpreter_bytes)] = interpreter_bytes
+        segment = (3, 4, interpreter_offset, base + interpreter_offset, base + interpreter_offset,
+                   len(interpreter_bytes), len(interpreter_bytes), 1)
+        struct.pack_into('<IIQQQQQQ', data, 64 + index * 56, *segment)
+    return data
 
 
 class RuntimeContractTest(unittest.TestCase):
@@ -32,9 +87,7 @@ class RuntimeContractTest(unittest.TestCase):
         manifest = {'_abi': abi, '_codexBinary': f'codex-{arch}-unknown-linux-musl'}
         lock = {}
         for name in ('rootfs.bin', 'codex.bin', 'code-mode-host.bin', *validator.NATIVE):
-            data = bytearray(32)
-            data[:6] = b'\x7fELF\x02\x01'
-            struct.pack_into('<H', data, 18, machine)
+            data = minimal_elf(machine)
             (native if name in validator.NATIVE else assets).joinpath(name).write_bytes(data)
             manifest[name] = hashlib.sha256(data).hexdigest()
             if name.endswith('.bin'):
@@ -110,7 +163,8 @@ class RuntimeContractTest(unittest.TestCase):
         for relative in build_runtime_rootfs.REQUIRED_PATHS:
             path = tree / relative; path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fixture')
-        elf = bytearray(64); elf[:6] = b'\x7fELF\x02\x01'; struct.pack_into('<H', elf, 18, 183)
+        (tree / 'etc/ssl/certs/ca-certificates.crt').write_bytes(valid_ca_certificate())
+        elf = minimal_elf(183)
         for name in ('git', 'curl', 'python3', 'rg', 'patch', 'bwrap'):
             binary = tree / 'usr/bin' / name
             binary.write_bytes(elf); binary.chmod(0o755)
@@ -159,6 +213,35 @@ class RuntimeContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'wrong native ELF ABI'):
             validator.validate(self.root, 'arm64-v8a')
 
+    def test_manifest_v2_missing_native_dependency_is_rejected(self):
+        assets, native, manifest = self.v2_fixture()
+        data = minimal_elf(183, ('libnotshipped.so',))
+        (native / 'libproot.so').write_bytes(data)
+        entry = next(item for item in manifest['nativeLibraries'] if item['name'] == 'libproot.so')
+        entry['sha256'] = hashlib.sha256(data).hexdigest()
+        manifest['bundleId'] = prepare_runtime.bundle_id(manifest)
+        for resource in manifest['resources']:
+            resource['url'] = ('https://github.com/hoshiyomiX/coding-sachet-app/releases/download/runtime-'
+                               + manifest['bundleId'] + '-arm64-v8a/' + resource['name'])
+        (assets / 'manifest.json').write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'libproot.so.*libnotshipped.so'):
+            validator.validate(self.root, 'arm64-v8a')
+
+    def test_manifest_v2_accepts_packaged_and_supported_android_dependencies(self):
+        for dependency in ('libtalloc.so', 'liblog.so'):
+            with self.subTest(dependency=dependency):
+                assets, native, manifest = self.v2_fixture()
+                data = minimal_elf(183, (dependency,))
+                (native / 'libproot.so').write_bytes(data)
+                entry = next(item for item in manifest['nativeLibraries'] if item['name'] == 'libproot.so')
+                entry['sha256'] = hashlib.sha256(data).hexdigest()
+                manifest['bundleId'] = prepare_runtime.bundle_id(manifest)
+                for resource in manifest['resources']:
+                    resource['url'] = ('https://github.com/hoshiyomiX/coding-sachet-app/releases/download/runtime-'
+                                       + manifest['bundleId'] + '-arm64-v8a/' + resource['name'])
+                (assets / 'manifest.json').write_text(json.dumps(manifest))
+                validator.validate(self.root, 'arm64-v8a')
+
 
 class ConfiguredRootfsTest(unittest.TestCase):
     def setUp(self):
@@ -174,8 +257,8 @@ class ConfiguredRootfsTest(unittest.TestCase):
                      'var/lib/dpkg/status'):
             path = self.root / name; path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fixture')
-        data = bytearray(64); data[:6] = b'\x7fELF\x02\x01'
-        struct.pack_into('<H', data, 18, 183)
+        (self.root / 'etc/ssl/certs/ca-certificates.crt').write_bytes(valid_ca_certificate())
+        data = minimal_elf(183)
         for name in ('git', 'curl', 'python3', 'rg', 'patch', 'bwrap'):
             binary = self.root / 'usr/bin' / name
             binary.write_bytes(data); binary.chmod(0o755)
@@ -191,6 +274,33 @@ class ConfiguredRootfsTest(unittest.TestCase):
 
     def test_complete_fixture(self):
         self.validate()
+
+    def test_elf_without_program_headers_is_rejected(self):
+        path = self.root / 'usr/bin/git'
+        malformed = bytearray(path.read_bytes())
+        struct.pack_into('<H', malformed, 56, 0)
+        path.write_bytes(malformed)
+        with self.assertRaisesRegex(ValueError, 'ELF.*(type|program|load|entry)'):
+            self.validate()
+
+    def test_executable_elf_without_load_segment_is_rejected(self):
+        path = self.root / 'usr/bin/git'
+        malformed = bytearray(path.read_bytes())
+        struct.pack_into('<I', malformed, 64, 0)
+        path.write_bytes(malformed)
+        with self.assertRaisesRegex(ValueError, 'ELF.*loadable'):
+            self.validate()
+
+    def test_executable_elf_entry_must_be_file_backed(self):
+        path = self.root / 'usr/bin/git'
+        malformed = bytearray(path.read_bytes())
+        file_size = len(malformed)
+        virtual_base = struct.unpack_from('<Q', malformed, 80)[0]
+        struct.pack_into('<Q', malformed, 24, virtual_base + file_size + 1)
+        struct.pack_into('<Q', malformed, 104, file_size + 32)
+        path.write_bytes(malformed)
+        with self.assertRaisesRegex(ValueError, 'ELF executable entry'):
+            self.validate()
 
     def test_missing_tool_names_component(self):
         (self.root / 'usr/bin/git').unlink()
@@ -228,47 +338,32 @@ class ConfiguredRootfsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'ca-certificates'):
             self.validate()
 
+    def test_nonempty_unparseable_ca_bundle_is_rejected(self):
+        (self.root / 'etc/ssl/certs/ca-certificates.crt').write_text('not a PEM certificate')
+        with self.assertRaisesRegex(ValueError, 'ca-certificates.*(parse|certificate|PEM)'):
+            self.validate()
+
     def test_wrong_elf_abi(self):
-        data = bytearray(64); data[:6] = b'\x7fELF\x02\x01'
+        data = bytearray(minimal_elf(183))
         struct.pack_into('<H', data, 18, 62)
         (self.root / 'usr/bin/git').write_bytes(data)
         with self.assertRaisesRegex(ValueError, 'git.*ABI'):
             self.validate()
 
     def test_missing_elf_interpreter(self):
-        data = bytearray(160); data[:6] = b'\x7fELF\x02\x01'
-        struct.pack_into('<H', data, 18, 183)
-        struct.pack_into('<Q', data, 32, 64)
-        struct.pack_into('<HH', data, 54, 56, 1)
-        interpreter = b'/lib/ld-missing.so\0'
-        struct.pack_into('<IIQQQQQQ', data, 64, 3, 0, 120, 0, 0, len(interpreter), len(interpreter), 1)
-        data[120:120+len(interpreter)] = interpreter
+        data = minimal_elf(183, interpreter='/lib/ld-missing.so')
         (self.root / 'usr/bin/git').write_bytes(data)
         with self.assertRaisesRegex(ValueError, 'git.*ld-missing'):
             self.validate()
 
     def test_missing_shared_dependency(self):
-        data = bytearray(280); data[:6] = b'\x7fELF\x02\x01'
-        struct.pack_into('<H', data, 18, 183)
-        struct.pack_into('<Q', data, 32, 64)
-        struct.pack_into('<HH', data, 54, 56, 2)
-        struct.pack_into('<IIQQQQQQ', data, 64, 1, 0, 0, 0, 0, 280, 280, 1)
-        struct.pack_into('<IIQQQQQQ', data, 120, 2, 0, 176, 176, 176, 48, 48, 1)
-        struct.pack_into('<QQQQQQ', data, 176, 5, 224, 1, 0, 0, 0)
-        data[224:239] = b'libmissing.so\0\0'
+        data = minimal_elf(183, ('libmissing.so',))
         (self.root / 'usr/bin/git').write_bytes(data)
         with self.assertRaisesRegex(ValueError, 'git.*libmissing.so'):
             self.validate()
 
     def test_non_elf_shared_dependency_is_rejected(self):
-        data = bytearray(280); data[:6] = b'\x7fELF\x02\x01'
-        struct.pack_into('<H', data, 18, 183)
-        struct.pack_into('<Q', data, 32, 64)
-        struct.pack_into('<HH', data, 54, 56, 2)
-        struct.pack_into('<IIQQQQQQ', data, 64, 1, 0, 0, 0, 0, 280, 280, 1)
-        struct.pack_into('<IIQQQQQQ', data, 120, 2, 0, 176, 176, 176, 48, 48, 1)
-        struct.pack_into('<QQQQQQ', data, 176, 5, 224, 1, 0, 0, 0)
-        data[224:239] = b'libmissing.so\0\0'
+        data = minimal_elf(183, ('libmissing.so',))
         (self.root / 'usr/bin/git').write_bytes(data)
         library = self.root / 'usr/lib/libmissing.so'
         library.parent.mkdir(parents=True, exist_ok=True)
