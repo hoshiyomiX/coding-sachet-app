@@ -29,12 +29,12 @@ Metadata sesi menggunakan JSON privat dengan `AtomicFile` (maksimum 100 sesi, 8 
 
 ## Persiapan dan pemeriksaan
 
-Gunakan JDK 21, Android SDK platform 36, dan Gradle wrapper 8.13. Python 3.11+ dan curl diperlukan untuk persiapan runtime. Unduhan runtime/cache/binary tidak dimasukkan ke git.
+Gunakan JDK 21, Android SDK platform 36, dan Gradle wrapper 8.13. Builder runtime memerlukan CPython, PRoot, dan QEMU opsional dengan versi **dan SHA-256 tepat** dalam `runtime-tools-lock*.json`; lock saat ini berasal dari Termux ARM64. Python/curl host lain tidak dapat menggantikannya. Unduhan runtime/cache/binary tidak dimasukkan ke git.
 
 ```sh
-python tools/prepare_runtime.py
+python3 tools/prepare_runtime.py --abi arm64-v8a
 ./gradlew -PcoreOnly :core:test
-./gradlew :app:compileDebugKotlin
+./gradlew :app:compileStandaloneDebugKotlin :app:compileMinimalDebugKotlin
 python3 -m unittest discover -s tools -p 'test_*.py' -v
 ```
 
@@ -49,9 +49,15 @@ python tools/stream_probe.py --interrupt
 python tools/stream_probe.py --tool
 ```
 
-Lihat `docs/VALIDATION.md` untuk bukti dan keterbatasan pengujian. Workflow `.github/workflows/android-build.yml` menjalankan matrix `arm64-v8a` dan `x86_64` pada push ke main atau workflow_dispatch. Setiap job menyiapkan runtime khusus ABI, menjalankan tes core, membangun APK debug dan release signed tanpa universal APK, lalu memeriksa ABI ELF, checksum runtime, dan versi kedua APK. Signature release diverifikasi dengan `apksigner`, fingerprint sertifikat harus cocok dengan keystore, dan manifest release tidak boleh debuggable. Prerelease diterbitkan hanya setelah kedua job berhasil, dengan tag `v0.1.0-dev.N`, judul `Coding Sachet #N`, dan `versionCode=N` (nomor run workflow). Empat APK: `coding-sachet-0.1.0-dev.N-<abi>.apk` (debug) dan `coding-sachet-0.1.0-dev.N-<abi>-release.apk` untuk masing-masing ABI, serta `SHA256SUMS.txt`. Unduh dari Releases pada repo privat menggunakan akun yang memiliki akses. Build type release tetap merupakan prerelease eksperimental; ini tidak menyelesaikan blocker runtime.
+Lihat `docs/VALIDATION.md` untuk bukti dan keterbatasan pengujian. Workflow menargetkan delapan APK: `arm64-v8a` / `x86_64` × `standalone` / `minimal` × `debug` / `release`. Nama: `coding-sachet-0.1.0-dev.N-<abi>-<standalone|minimal>-<debug|release>.apk`, dengan `SHA256SUMS.txt`, tag `v0.1.0-dev.N`, dan `versionCode=N`. Runtime dipersiapkan sekali per ABI lalu dipakai empat varian. Build Ubuntu memeriksa APK akhir, metadata, native ELF, checksum, kesetaraan manifest/native antardistribusi, fingerprint release, dan manifest non-debuggable.
 
-Release selalu mengaktifkan minify/obfuscation R8 dan resource shrinking, termasuk ketika dibangun lokal tanpa konfigurasi signing. Debug tetap tidak diminify. Aturan Android optimized dan consumer rules library dipakai bersama aturan aplikasi terarah di `app/proguard-rules.pro`. CI menolak release tanpa `mapping.txt` dan menyimpan mapping per ABI sebagai artifact `coding-sachet-<abi>-r8-N` selama 90 hari untuk retrace crash. Unduh dan arsipkan mapping build yang didistribusikan sebelum artifact kedaluwarsa.
+Tahap persiapan membutuhkan runner terisolasi berlabel `coding-sachet-runtime-termux-arm64` yang benar-benar menyediakan executor terpin dan dukungan Actions; runner ini belum diprovisikan/diverifikasi. Workflow tidak mengganti pin otomatis pada Ubuntu. Hanya job publikasi memiliki `contents:write`. Resource pada tag `runtime-<bundleId>-<abi>` diterbitkan terlebih dahulu; unduhan ulang **tanpa token/login** wajib cocok SHA-256 dan ukuran manifest sebelum APK boleh terbit. Asset yang sudah ada dengan bytes berbeda menggagalkan publikasi, tanpa `--clobber`; resource lama harus dipertahankan untuk APK lama. Repo privat/URL 404 tidak memenuhi gate minimal. URL aktual masih 404 saat pemeriksaan lokal; belum ada publikasi yang diklaim berhasil.
+
+Standalone memuat tiga arsip runtime untuk setup offline; minimal mengunduhnya melalui HTTPS saat setup awal. Keduanya menyertakan native bootstrap, manifest, dan lisensi yang sama. Cache diverifikasi ulang berdasarkan ABI/bundle/hash; kegagalan atau pembatalan membuang `.part` dan mempertahankan resource lengkap yang valid. Retry mengunduh ulang resource yang belum lengkap; repair memakai cache valid dan staging baru, lalu probe tool sebelum aktivasi atomik. Runtime lama dipertahankan jika setup gagal. Pergantian flavor dengan ABI, bundle, dan sertifikat yang sama memakai instalasi/runtime yang sama; debug dan release memakai sertifikat berbeda, sehingga tidak dapat saling upgrade langsung.
+
+Resource hasil build terverifikasi: ARM64 total unduhan 214.270.734 byte, expanded 577.319.194 byte; x86_64 213.449.384 byte dan 552.375.780 byte. Preflight ruang meminta resource compressed yang belum ada di cache + seluruh expanded + cadangan 100 MiB: sekitar 855 MiB ARM64 atau 831 MiB x86_64 saat cache kosong, selain runtime lama dan data proyek. Perkiraan APK awal ARM64 Task 2: minimal 27.720.957 byte dan standalone 240.778.413 byte; ini angka build debug sebelum perubahan UI berikutnya, bukan ukuran release final. Minimal tetap memerlukan koneksi provider untuk chat; resource offline tidak menjadikan provider offline. Ketersediaan tool dan keberhasilan sandbox diperiksa terpisah; PRoot tidak mengatasi batas namespace/kernel Android.
+
+Release selalu mengaktifkan minify/obfuscation R8 dan resource shrinking, termasuk ketika dibangun lokal tanpa konfigurasi signing. Debug tetap tidak diminify. CI menolak release tanpa `mapping.txt` dan menyimpan mapping **per flavor dan ABI** sebagai artifact `coding-sachet-<abi>-r8-N` selama 90 hari. Unduh dan arsipkan mapping build yang didistribusikan sebelum artifact kedaluwarsa.
 
 ### Signing release di GitHub Actions
 
@@ -66,14 +72,15 @@ Tambahkan empat repository Actions secrets melalui Settings → Secrets and vari
 
 Gunakan keystore release yang sama untuk kedua ABI dan build selanjutnya. CI tidak membuat key baru setiap run dan tidak memakai debug key sebagai pengganti. Jika secret belum lengkap atau base64 tidak valid, workflow berhenti sebelum build/publikasi. Key didecode dengan permission `0600` ke `RUNNER_TEMP`, dipakai melalui environment Gradle, lalu dihapus pada langkah `always()`. Key/password tidak dimasukkan ke repository, artifact, atau Gradle command line. Simpan backup keystore dan password secara terpisah; kehilangan key menghalangi upgrade dengan identitas signing yang sama.
 
-Build release lokal memakai environment `ANDROID_KEYSTORE_PATH` (path ke file keystore), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, dan `ANDROID_KEY_PASSWORD`, lalu `./gradlew :app:assembleRelease -PruntimeAbi=arm64-v8a`. Semua empat environment harus diisi bersama. Tanpa environment signing, Gradle lokal tetap dapat membuat release unsigned; workflow CI mewajibkan credentials dan menolak output tanpa signature yang benar.
+Build release lokal memakai environment `ANDROID_KEYSTORE_PATH` (path ke file keystore), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, dan `ANDROID_KEY_PASSWORD`, lalu `./gradlew :app:assembleStandaloneRelease :app:assembleMinimalRelease -PruntimeAbi=arm64-v8a`. Semua empat environment harus diisi bersama. Tanpa environment signing, Gradle lokal tetap dapat membuat release unsigned; workflow CI mewajibkan credentials dan menolak output tanpa signature yang benar.
 
 Untuk build satu ABI secara lokal, pasangkan parameter persiapan dan Gradle:
 
 ```sh
-python tools/prepare_runtime.py --abi x86_64
-./gradlew :core:test :app:assembleDebug -PruntimeAbi=x86_64 -PbuildNumber=4
-python tools/verify_apk.py app/build/outputs/apk/debug/app-x86_64-debug.apk --abi x86_64 --build-number 4
+RUNTIME_QEMU=/path/to/pinned/qemu-x86_64 python3 tools/prepare_runtime.py --abi x86_64
+./gradlew :core:test :app:assembleMinimalDebug -PruntimeAbi=x86_64 -PbuildNumber=4
+# Resolve the actual APK filename from app/build/outputs/apk/minimal/debug/output-metadata.json.
+python3 tools/verify_apk.py /path/from/output-metadata.apk --abi x86_64 --distribution minimal --build-number 4
 ```
 
 Default lokal adalah ARM64. Jangan memakai assets hasil persiapan ABI lain; installer dan verifikasi CI menolak ketidakcocokan. Blocker sandbox yang tercatat belum terselesaikan. Signing debug dapat berubah antar-run CI. Debug dan release menggunakan application ID yang sama tetapi key berbeda: perpindahan dari debug ke release memerlukan backup lalu uninstall aplikasi debug; upgrade antar-release membutuhkan key yang sama. Tidak ada release produksi atau signing key pribadi yang disertakan.

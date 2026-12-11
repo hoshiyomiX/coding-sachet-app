@@ -33,9 +33,6 @@ import kotlinx.coroutines.launch
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val messages = state.session?.messages.orEmpty()
-    val draft = remember { QuestionDraft() }
-    val requestId = state.userInput?.id?.toString()
-    var answers by remember(requestId) { mutableStateOf(draft.answersFor(requestId)) }
     var follow by remember { mutableStateOf(true) }
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (moving, forward) ->
@@ -78,8 +75,7 @@ import kotlinx.coroutines.launch
                             }
                         }
                     } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                         RichMarkdownMessage(shown, message.partial)
-                        if (message.partial && message.text.isEmpty()) Label("Sedang bekerja…", color = Muted, size = 13)
+                         RichMarkdownMessage(shown, message.partial, follow) { follow = it }
                     }
                 }
                 if ((state.session?.messageOffset ?: 0) + messages.size < (state.session?.totalMessages ?: 0)) item(key = "latest") {
@@ -87,18 +83,6 @@ import kotlinx.coroutines.launch
                         follow = true; engine.run { loadLatestMessages() }
                     }
                 }
-                state.userInput?.let { input -> item(key = "question-${input.id}") { NativeQuestions(engine, input, answers) { question, value ->
-                    draft.answer(input.id.toString(), question, value); answers = draft.answersFor(input.id.toString())
-                } } }
-                items(state.approvals) { approval -> Card {
-                    Label("Persetujuan diperlukan", size = 15)
-                    
-                    SelectionContainer { Label(approval.details, mono = true, size = 12) }
-                    Row {
-                        if (approval.decisions.any { it == "decline" || it == "cancel" }) QuietControl(if ("decline" in approval.decisions) "Tolak" else "Batalkan") { engine.run { approve(approval, false) } }
-                        if ("accept" in approval.decisions) QuietControl("Izinkan sekali", selected = true) { engine.run { approve(approval, true) } }
-                    }
-                } }
                 state.error?.let { error -> item(key = "error") {
                     Box(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
                         ErrorNotice(error, engine::clearError)
@@ -137,6 +121,7 @@ import kotlinx.coroutines.launch
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
+        ThinkingIndicator(state.turnProgress)
         Composer(engine, state, prompt, {
             prompt = it.take(32_000)
             if (editing == null) state.session?.let { session -> engine.updateDraft(session.id, prompt) }
@@ -162,20 +147,6 @@ import kotlinx.coroutines.launch
         }
         QuietControl("Batal") { confirmEdit = false }
     } }
-}
-
-@Composable private fun NativeQuestions(engine: Engine, input: NativeInput, answers: Map<String, String>, onAnswer: (String, String) -> Unit) {
-    key(input.id.toString()) {
-        Card {
-            Label("Konfirmasi rencana", size = 16)
-            input.questions.forEach { question ->
-                Label(question.header, color = Muted, size = 12); Label(question.question)
-                question.options.forEach { option -> QuietControl(option, selected = answers[question.id] == option, maxLines = Int.MAX_VALUE) { onAnswer(question.id, option) } }
-                Field("Jawaban", answers[question.id].orEmpty(), { onAnswer(question.id, it) }, secret = question.secret, multiline = true)
-            }
-            QuietControl("Kirim jawaban", input.questions.all { !answers[it.id].isNullOrBlank() }, selected = true) { engine.run { answerNative(answers) } }
-        }
-    }
 }
 
 @Composable private fun Composer(engine: Engine, state: AppState, prompt: String, onText: (String) -> Unit, send: () -> Unit, budget: ComposerBudget) {

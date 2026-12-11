@@ -1,6 +1,7 @@
 package app.codingsachet.core
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.*
 import java.net.URI
 
 @Serializable data class Provider(val baseUrl: String = "https://api.xingchiapi.com", val model: String = "") {
@@ -56,10 +57,12 @@ enum class LinkState { UNKNOWN, CHECKING, CONNECTED, STREAMING, DISCONNECTED }
     val preview: String = "",
 )
 data class Activity(val kind: String, val detail: String)
-data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: String, val details: String,
-    val decisions: Set<String> = setOf("accept", "decline")) {
+data class ApprovalAction(val id: String, val label: String, val payload: JsonElement)
+data class Approval(val id: JsonElement, val method: String, val details: String,
+    val decisions: Set<String> = setOf("accept", "decline"),
+    val actions: List<ApprovalAction> = decisions.map { ApprovalAction(it, it, JsonPrimitive(it)) }) {
     fun decision(accept: Boolean): String = if (accept) {
-        decisions.firstOrNull { it == "accept" || it.startsWith("accept") }
+        decisions.firstOrNull { it == "accept" }
             ?: error("Keputusan penerimaan tidak tersedia")
     } else when { "decline" in decisions -> "decline"; "cancel" in decisions -> "cancel"; else -> error("Keputusan penolakan tidak tersedia") }
     fun decision(choice: String): String = requireNotNull(decisions.firstOrNull { it == choice }) { "Keputusan tidak tersedia: $choice" }
@@ -67,16 +70,60 @@ data class Approval(val id: kotlinx.serialization.json.JsonElement, val method: 
         fun from(id: kotlinx.serialization.json.JsonElement, method: String, params: kotlinx.serialization.json.JsonObject): Approval {
             fun text(key: String) = (params[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
             val offered = params["availableDecisions"] as? kotlinx.serialization.json.JsonArray
-            val choices = offered?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }?.toSet()
-                ?: setOf("accept", "decline", "cancel")
+            val command = method == "item/commandExecution/requestApproval"
+            val human = text("kind") == "humanCommand"
+            val strings = if (human) listOf("accept", "decline", "cancel") else listOf("accept", "acceptForSession", "decline", "cancel")
+            fun exec(value: JsonElement) = buildJsonObject { put("acceptWithExecpolicyAmendment", buildJsonObject { put("execpolicy_amendment", value) }) }
+            fun network(value: JsonElement) = buildJsonObject { put("applyNetworkPolicyAmendment", buildJsonObject { put("network_policy_amendment", value) }) }
+            fun valid(payload: JsonElement): Boolean {
+                if (payload is JsonPrimitive) return payload.isString && payload.content in strings
+                if (!command || human || payload !is JsonObject || payload.size != 1) return false
+                val amendment = payload["acceptWithExecpolicyAmendment"] as? JsonObject
+                if (amendment != null) {
+                    val args = amendment["execpolicy_amendment"] as? JsonArray ?: return false
+                    return amendment.keys == setOf("execpolicy_amendment") && args.all { it is JsonPrimitive && it.isString }
+                }
+                val envelope = payload["applyNetworkPolicyAmendment"] as? JsonObject ?: return false
+                val rule = envelope["network_policy_amendment"] as? JsonObject ?: return false
+                return envelope.keys == setOf("network_policy_amendment") && rule.keys == setOf("action", "host") &&
+                    (rule["action"] as? JsonPrimitive)?.takeIf { it.isString }?.content in setOf("allow", "deny") &&
+                    !(rule["host"] as? JsonPrimitive)?.takeIf { it.isString }?.content.isNullOrBlank()
+            }
+            val candidates = offered?.toList() ?: buildList {
+                addAll(strings.map(::JsonPrimitive))
+                if (command && !human) {
+                    (params["proposedExecpolicyAmendment"] as? JsonArray)?.let { add(exec(it)) }
+                    (params["proposedNetworkPolicyAmendments"] as? JsonArray)?.forEach { add(network(it)) }
+                }
+            }
+            val actions = candidates.filter(::valid).distinct().map { payload ->
+                val value = (payload as? JsonPrimitive)?.content
+                val label = when (value) {
+                    "accept" -> "Izinkan sekali"
+                    "acceptForSession" -> if (command) "Izinkan selama sesi ini" else "Izinkan perubahan file ini selama sesi"
+                    "decline" -> "Tolak dan lanjutkan"
+                    "cancel" -> "Tolak dan hentikan giliran"
+                    else -> if ((payload as JsonObject).containsKey("acceptWithExecpolicyAmendment")) {
+                        val prefix = payload.getValue("acceptWithExecpolicyAmendment").jsonObject.getValue("execpolicy_amendment").jsonArray
+                        "Izinkan dan simpan perubahan kebijakan command: " + prefix.joinToString(" ") { it.jsonPrimitive.content }.ifEmpty { "(prefix kosong)" }
+                    }
+                        else {
+                            val rule = payload.getValue("applyNetworkPolicyAmendment").jsonObject.getValue("network_policy_amendment").jsonObject
+                            "Simpan kebijakan jaringan ${rule.getValue("action").jsonPrimitive.content}: ${rule.getValue("host").jsonPrimitive.content}"
+                        }
+                }
+                ApprovalAction(value ?: payload.toString(), label, payload)
+            }
+            val choices = actions.mapNotNull { (it.payload as? JsonPrimitive)?.content }.toSet()
             val detail = buildString {
-                if (method == "item/commandExecution/requestApproval") appendLine("Eksekusi command memerlukan izin tambahan; dapat berjalan di luar sandbox.")
+                if (command && !human) appendLine("Eksekusi command memerlukan izin tambahan; dapat berjalan di luar sandbox.")
+                if (human) appendLine("Keputusan manusia diperlukan sebelum melanjutkan command.")
                 text("reason").takeIf { it.isNotBlank() }?.let { appendLine(it) }
                 text("cwd").takeIf { it.isNotBlank() }?.let { appendLine("Direktori: $it") }
                 text("command").takeIf { it.isNotBlank() }?.let { appendLine(it) }
                 if (method == "item/fileChange/requestApproval") appendLine("Izinkan perubahan file yang diajukan. Periksa Changes sebelum melanjutkan.")
             }
-            return Approval(id, method, detail, choices)
+            return Approval(id, method, detail, choices, actions)
         }
     }
 }

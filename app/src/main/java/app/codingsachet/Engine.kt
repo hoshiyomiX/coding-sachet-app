@@ -33,11 +33,11 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override suspend fun history() = stores.history()
     override suspend fun deleteSession(id: String) = stores.deleteSession(id)
     override suspend fun snapshotReferences() = stores.snapshotReferences()
-    override suspend fun install(progress: (String) -> Unit) = installer.install(progress)
+    override suspend fun install(progress: (RuntimeSetupProgress) -> Unit, repair: Boolean) = installer.install(progress, repair)
     override fun maintenanceDirectory() = File(context.filesDir, "runtime-maintenance").apply { mkdirs() }
     override suspend fun inspectRuntime(): RuntimeHealth = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val process = runtime.launch(maintenanceDirectory(), Provider(), "", listOf("/bin/sh", "-lc", RuntimeHealth.command))
-        inspectRuntimeProcess(process, AppDiagnostics::runtimeLine, runtime::terminate)
+        check(installer.ready) { "Runtime belum siap" }
+        RuntimeProbe(context, installer).inspect()
     }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>) = runtime.launch(project, provider, key, command)
     override fun terminateProcess(process: Process) = runtime.terminate(process)

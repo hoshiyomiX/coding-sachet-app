@@ -22,12 +22,19 @@ fun diagnosticUtf8Chunks(text: String): List<String> {
 /** Drain while waiting: full pipes must not block a probe or hide its failure reason. */
 suspend fun inspectRuntimeProcess(process: Process, onLine: (String) -> Unit,
     terminate: (Process) -> Unit, timeoutMillis: Long = 30_000): RuntimeHealth = coroutineScope {
-    var toolsReady = false; var sandboxReady = false
+    val output = StringBuilder()
+    var toolsReady = false
+    var sandboxReady = false
     val reader = async(Dispatchers.IO) {
         readDiagnosticLines(process.inputStream) { line ->
             onLine(line)
             if (line == "TOOLS_READY") toolsReady = true
             if (line == "SANDBOX_READY") sandboxReady = true
+            if (line == "SANDBOX_CHECK" && output.length > 2000) {
+                output.setLength(2000)
+                output.appendLine()
+            }
+            if (output.length < 64 * 1024) output.appendLine(line.take(4000))
         }
     }
     try {
@@ -36,7 +43,10 @@ suspend fun inspectRuntimeProcess(process: Process, onLine: (String) -> Unit,
         reader.await()
         check(exited) { "Pemeriksaan tools/sandbox timeout" }
         check(process.exitValue() == 0) { "Pemeriksaan runtime gagal: exit=${process.exitValue()}" }
-        RuntimeHealth(toolsReady, sandboxReady)
+        val health = RuntimeHealth.parse(output.toString())
+        health.copy(toolsReady = toolsReady, sandboxReady = sandboxReady,
+            toolsReason = if (toolsReady) null else health.toolsReason,
+            sandboxReason = if (sandboxReady) null else health.sandboxReason)
     } finally {
         withContext(NonCancellable + Dispatchers.IO) { terminate(process); runCatching { process.inputStream.close() } }
         reader.cancel()

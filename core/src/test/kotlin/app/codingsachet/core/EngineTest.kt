@@ -23,12 +23,14 @@ class ScriptedProcess : Process() {
     var initializeError = false
     var holdMethod: String? = null
     var stderrText = ""
+    var failAnswers = false
     var closeEntered: CountDownLatch? = null
     var closeRelease: CountDownLatch? = null
     private val stdin = object : ByteArrayOutputStream() {
         override fun flush() {
             if (size() == 0) return
             val obj = Json.parseToJsonElement(toString("UTF-8").trim()).jsonObject; reset()
+            if (failAnswers && obj["method"] == null && obj["result"] != null) throw IOException("answer failed")
             requests += obj
             val method = obj["method"]?.jsonPrimitive?.content ?: return
             if (obj["id"] == null || method == holdMethod || (method == "turn/start" && holdTurn) ||
@@ -118,9 +120,11 @@ class TestHost : EngineHost {
     override suspend fun history() = saved.values.toList().reversed()
     override suspend fun deleteSession(id: String) { saved.remove(id) }
     override suspend fun snapshotReferences() = saved.values.mapNotNull { it.snapshot }.toSet()
-    override suspend fun install(progress: (String) -> Unit) {
+    var health: RuntimeHealth? = RuntimeHealth(true, false, sandboxReason = "Operation not permitted")
+    override suspend fun inspectRuntime() = health
+    override suspend fun install(progress: (RuntimeSetupProgress) -> Unit, repair: Boolean) {
         installCalls++
-        progress("Mengunduh runtime…")
+        progress(RuntimeSetupProgress(RuntimeSetupStage.Acquiring, "rootfs.bin", 50, 100))
         try { installGate?.await() }
         catch (e: CancellationException) { installCancelled = true; throw e }
         installFailure?.let { throw it }
@@ -206,7 +210,7 @@ class EngineTest {
         waitForCondition { host.runtimeLines.size == 2 }
         assertEquals(listOf("bwrap: Operation not permitted", "final failure"), host.runtimeLines.toList())
     }
-    @Test fun missingRuntimeInstallsAtStartupAndAutomaticallyInstallsToolsForExistingProject() = fixture(
+    @Test fun missingRuntimeInstallsWithoutProjectAndNeverStartsPackageManager() = fixture(
         createProject = false,
         prepare = { host ->
             host.ready = false
@@ -215,42 +219,40 @@ class EngineTest {
     ) { engine, host, _ ->
         waitForCondition { !engine.state.value.loading && !engine.state.value.busy }
         assertEquals(1, host.installCalls)
-        assertEquals(1, host.toolsInstallCalls)
+        assertEquals(0, host.toolsInstallCalls)
         assertTrue(engine.state.value.runtimeReady)
-        assertTrue(engine.state.value.runtimeProgress.contains("Tools siap"))
-        assertTrue(host.toolsCommand?.last()?.startsWith("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -f install -y && DEBIAN_FRONTEND=noninteractive dpkg --configure -a && DEBIAN_FRONTEND=noninteractive apt-get install") == true)
+        assertTrue(engine.state.value.runtimeHealth?.toolsReady == true)
+        assertFalse(engine.state.value.runtimeHealth!!.sandboxReady)
+        assertNull(host.toolsCommand)
     }
 
-    @Test fun stopCancelsAutomaticToolsInstallAfterRuntimeInstall() = fixture(
+    @Test fun readyRuntimeStartupDoesNotReacquireResources() = fixture(
         createProject = false,
         prepare = { host ->
-            host.ready = false
-            host.blockToolsInstall = true
+            host.ready = true
             host.saved["existing"] = ChatSession("existing", "demo")
         },
     ) { engine, host, _ ->
-        waitForCondition { (host.toolsProcess as? BlockingToolProcess)?.started?.count == 0L }
-        engine.stop()
-        assertTrue((host.toolsProcess as BlockingToolProcess).destroyed, "stop must terminate the active package process")
-        waitForCondition { !engine.state.value.busy }
+        waitForCondition { !engine.state.value.loading }
+        assertEquals(0, host.installCalls)
+        assertEquals(0, host.toolsInstallCalls)
     }
 
-    @Test fun stopDuringToolProcessLaunchIsRememberedAndStopsItOnceStarted() = fixture(
+    @Test fun repairCancellationUsesSameResourceInstallationOperation() = fixture(
         createProject = false,
         prepare = { host ->
-            host.ready = false
-            host.blockToolsInstall = true
-            host.saved["existing"] = ChatSession("existing", "demo")
-            host.toolsLaunchEntered = CountDownLatch(1)
-            host.toolsLaunchRelease = CountDownLatch(1)
+            host.ready = true
+            host.installGate = CompletableDeferred()
         },
     ) { engine, host, _ ->
-        waitForCondition { host.toolsLaunchEntered?.count == 0L }
+        waitForCondition { !engine.state.value.loading }
+        val repair = launch { engine.setupTools() }
+        waitForCondition { host.installCalls == 1 }
         engine.stop()
-        assertTrue(engine.state.value.runtimeProgress.contains("Menghentikan"))
-        host.toolsLaunchRelease!!.countDown()
-        waitForCondition { (host.toolsProcess as? BlockingToolProcess)?.stoppedWhileReading == true }
+        repair.join()
         waitForCondition { !engine.state.value.busy }
+        assertTrue(host.installCancelled)
+        assertEquals(0, host.toolsInstallCalls)
     }
 
     @Test fun stopCancelsCancellableRuntimeInstallation() = fixture(
@@ -268,10 +270,11 @@ class EngineTest {
         assertNull(engine.state.value.error)
     }
 
-    @Test fun failedToolsOutputUsesHostTerminationToCleanTaggedProcesses() = fixture { engine, host, _ ->
-        host.failToolsOutput = true
-        assertFailsWith<IOException> { engine.setupTools() }
-        assertTrue(host.toolsTerminationCalls > 0)
+    @Test fun unknownHealthCannotReportSuccessfulSetup() = fixture { engine, host, _ ->
+        host.health = null
+        assertFailsWith<IllegalStateException> { engine.setupTools() }
+        assertEquals(0, host.toolsInstallCalls)
+        assertEquals(RuntimeSetupStage.Failed, engine.state.value.runtimeSetup?.stage)
     }
 
     @Test fun startupInstallFailureIsVisibleAndCanBeRetriedWithoutDuplicateInstall() = fixture(
@@ -288,15 +291,16 @@ class EngineTest {
         waitForCondition { !engine.state.value.loading && !engine.state.value.busy }
         assertEquals(1, host.installCalls)
         assertFalse(engine.state.value.runtimeReady)
-        assertTrue(engine.state.value.error.orEmpty().contains("network unavailable"))
+        assertNull(engine.state.value.error, "Setup errors belong in the runtime panel, not the chat transcript")
+        assertTrue(engine.state.value.runtimeSetup?.reason.orEmpty().contains("network unavailable"))
 
         host.installFailure = null
         engine.clearError()
         engine.install()
         assertEquals(2, host.installCalls)
         assertTrue(engine.state.value.runtimeReady)
-        assertTrue(engine.state.value.runtimeProgress.contains("Tools siap"))
-        assertEquals(1, host.toolsInstallCalls)
+        assertEquals(RuntimeSetupStage.Ready, engine.state.value.runtimeSetup?.stage)
+        assertEquals(0, host.toolsInstallCalls)
     }
 
     @Test fun discoveryLoadingIsIndependentAndDisconnectCancelsIt() = fixture { engine, host, _ ->
@@ -343,6 +347,75 @@ class EngineTest {
         assertEquals("plan", request["collaborationMode"]!!.jsonObject["mode"]!!.jsonPrimitive.content)
         assertEquals(JsonNull, request["collaborationMode"]!!.jsonObject["settings"]!!.jsonObject["developer_instructions"])
     }
+    @Test fun reasoningSummaryRedactsCredentialsSplitAcrossDeltas() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        for (delta in listOf("prefix test-", "key suffix")) {
+            process.emit(buildJsonObject { put("method", "item/reasoning/summaryTextDelta"); putJsonObject("params") {
+                put("itemId", "r"); put("summaryIndex", 0); put("delta", delta)
+            } }.toString())
+        }
+        process.emit("""{"method":"item/agentMessage/delta","params":{"delta":"barrier"}}""")
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Answering }
+        assertEquals("prefix [redacted] suffix", engine.state.value.turnProgress.reasoningSummary)
+    }
+    @Test fun reasoningSummaryIsTransientBoundedAndIndependentFromAnswer() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        assertEquals(TurnPhase.Waiting, engine.state.value.turnProgress.phase)
+        process.emit("""{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":1,"delta":"second"}}""")
+        waitForCondition { engine.state.value.turnProgress.reasoningSummary == "second" }
+        process.emit("""{"method":"item/reasoning/summaryPartAdded","params":{"itemId":"r","summaryIndex":1}}""")
+        process.emit("""{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":0,"delta":"first"}}""")
+        process.emit("""{"method":"item/reasoning/textDelta","params":{"itemId":"r","delta":"PRIVATE_REASONING"}}""")
+        process.emit("""{"method":"item/agentMessage/delta","params":{"delta":"answer"}}""")
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Answering }
+        assertEquals("first\n\nsecond", engine.state.value.turnProgress.reasoningSummary)
+        assertFalse(engine.state.value.session!!.messages.any { it.text.contains("first") || it.text.contains("PRIVATE_REASONING") })
+        val summaryBefore = engine.state.value.turnProgress.reasoningSummary
+        process.emit("""{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"stale","itemId":"r","summaryIndex":0,"delta":"STALE"}}""")
+        process.emit("""{"method":"item/started","params":{"item":{"id":"cmd","type":"commandExecution","command":"ls"}}}""")
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Working }
+        assertEquals(summaryBefore, engine.state.value.turnProgress.reasoningSummary)
+        process.emit("""{"method":"item/started","params":{"item":{"id":"other","type":"commandExecution","command":"pwd"}}}""")
+        process.emit("""{"method":"item/completed","params":{"item":{"id":"cmd","type":"commandExecution"}}}""")
+        waitForCondition { engine.state.value.tools.any { it.id == "cmd" && it.status == "completed" } }
+        assertEquals(TurnPhase.Working, engine.state.value.turnProgress.phase)
+        process.emit(buildJsonObject { put("method", "item/reasoning/summaryTextDelta"); putJsonObject("params") {
+            put("itemId", "r"); put("summaryIndex", 1); put("delta", "😀".repeat(6000))
+        } }.toString())
+        waitForCondition { engine.state.value.turnProgress.reasoningSummary.endsWith("[dipotong]") }
+        assertTrue(engine.state.value.turnProgress.reasoningSummary.toByteArray(Charsets.UTF_8).size <= 16 * 1024)
+        assertFalse(engine.state.value.turnProgress.reasoningSummary.contains('\uFFFD'))
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+        process.emit("""{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":0,"delta":"late"}}""")
+        engine.disconnect()
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+    }
+    @Test fun stoppingOrNativeErrorClearsSummaryBeforeTerminalEvent() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        val event = """{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":0,"delta":"summary"}}"""
+        process.emit(event)
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Thinking }
+        process.emit("""{"method":"error","params":{"error":{"message":"failed"}}}""")
+        waitForCondition { engine.state.value.error != null }
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+        process.emit(event)
+        process.emit("""{"method":"item/agentMessage/delta","params":{"delta":"after error"}}""")
+        waitForCondition { engine.state.value.session!!.messages.last().text.contains("after error") }
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+        assertFalse(host.saved.values.toString().contains("summary"))
+        assertFalse(host.turnEvents.toString().contains("summary"))
+        engine.disconnect()
+        engine.send("again")
+        host.processes.last().emit(event)
+        waitForCondition { engine.state.value.turnProgress.phase == TurnPhase.Thinking }
+        engine.stop()
+        assertEquals(TurnProgress(), engine.state.value.turnProgress)
+    }
     @Test fun nativeQuestionsAndToolEventsUseActualRpcEnvelopes() = fixture { engine, host, _ ->
         engine.send("hello")
         val process = host.processes.single()
@@ -351,10 +424,53 @@ class EngineTest {
         process.emit("""{"id":"question","method":"item/tool/requestUserInput","params":{"questions":[{"id":"q","header":"Scope","question":"Which?","options":[{"label":"Small","description":"One file"}]}]}}""")
         waitForCondition { engine.state.value.userInput != null }
         assertEquals("files", engine.state.value.tools.single().output)
-        engine.answerNative(mapOf("q" to "Small"))
+        val input = engine.state.value.userInput!!
+        process.failAnswers = true
+        assertFails { engine.answerNative(input, mapOf("q" to "Small")) }
+        assertSame(input, engine.state.value.userInput)
+        process.failAnswers = false
+        engine.answerNative(input, mapOf("q" to "Small"))
         val answer = process.requests.single { it["id"]?.jsonPrimitive?.content == "question" }
         assertEquals(NativeChat.answers(mapOf("q" to "Small")), answer["result"])
         assertNull(engine.state.value.userInput)
+        assertFails { engine.answerNative(input, mapOf("q" to "Small")) }
+        process.emit("""{"id":"unanswered","method":"item/tool/requestUserInput","params":{"questions":[{"id":"q","question":"Still active?"}]}}""")
+        waitForCondition { engine.state.value.userInput != null }
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertNull(engine.state.value.userInput)
+    }
+    @Test fun approvalSendsExactPolicyOncePreservesQueueAndRejectsStaleActions() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        val policy = Json.parseToJsonElement("""{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}""")
+        process.emit("""{"id":"first","method":"item/commandExecution/requestApproval","params":{"command":"git status","availableDecisions":[$policy,"cancel"]}}""")
+        process.emit("""{"id":"second","method":"item/fileChange/requestApproval","params":{}}""")
+        waitForCondition { engine.state.value.approvals.size == 2 }
+        val first = engine.state.value.approvals.first()
+        val messages = engine.state.value.session!!.messages
+        assertFails { engine.approve(first, ApprovalAction("fake", "fake", JsonPrimitive("acceptForSession"))) }
+        process.failAnswers = true
+        assertFails { engine.approve(first, first.actions.first()) }
+        assertSame(first, engine.state.value.approvals.first())
+        process.failAnswers = false
+        engine.approve(first, first.actions.first())
+        assertEquals(buildJsonObject { put("decision", policy) }, process.requests.single { it["id"] == JsonPrimitive("first") }["result"])
+        assertFails { engine.approve(first, first.actions.first()) }
+        assertEquals(1, engine.state.value.approvals.size)
+        assertEquals(messages, engine.state.value.session!!.messages)
+        val stale = engine.state.value.approvals.single()
+        engine.disconnect()
+        assertFails { engine.approve(stale, stale.actions.first()) }
+        engine.send("again")
+        val replacement = host.processes.last()
+        replacement.emit("""{"id":"second","method":"item/fileChange/requestApproval","params":{}}""")
+        waitForCondition { engine.state.value.approvals.size == 1 }
+        assertFails { engine.approve(stale, stale.actions.first()) }
+        assertTrue(replacement.requests.none { it["result"] != null && it["id"] == stale.id })
+        val current = engine.state.value.approvals.single()
+        engine.approve(current, current.actions.first())
+        assertTrue(engine.state.value.approvals.isEmpty())
     }
     @Test fun compactLoadsThreadOnNewProcess() = fixture { engine, host, _ ->
         engine.send("hello")
@@ -715,6 +831,31 @@ class EngineTest {
         assertEquals(listOf("turn_begin", "turn_interrupt", "turn_complete"), host.turnEvents.map { it["event"]!!.jsonPrimitive.content })
         assertEquals("disconnected", host.turnEvents.last()["status"]!!.jsonPrimitive.content)
         assertEquals(0, host.turnEvents.last()["deltaCount"]!!.jsonPrimitive.int)
+    }
+    @Test fun eachObservedDeltaIsPublishedBeforeNextChunkAndCompletionEvenWithPersistenceBlocked() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        val observedAt = mutableListOf<Long>()
+        host.saveEntered = CompletableDeferred(); host.saveRelease = CompletableDeferred()
+        var expected = ""
+        try {
+            for (chunk in listOf("first ", "```kotlin\n", "x".repeat(17_000), "\n```\nlast")) {
+                expected += chunk
+                process.emit(buildJsonObject {
+                    put("method", "item/agentMessage/delta"); putJsonObject("params") { put("delta", chunk) }
+                }.toString())
+                waitForCondition { engine.state.value.session!!.messages.last().text == expected }
+                observedAt += System.nanoTime()
+                assertTrue(engine.state.value.busy)
+                assertTrue(engine.state.value.session!!.messages.last().partial)
+                assertNotEquals(expected, host.saved[engine.state.value.session!!.id]!!.messages.last().text)
+            }
+            assertTrue(observedAt.zipWithNext().all { (a, b) -> a <= b })
+        } finally { host.saveRelease!!.complete(Unit) }
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertEquals(expected, engine.state.value.session!!.messages.last().text)
+        assertEquals(expected, host.saved[engine.state.value.session!!.id]!!.messages.last().text)
     }
     @Test fun streamCheckpointsAreBatchedAndCompletionFlushesFinalText() = fixture { engine, host, _ ->
         engine.send("hello"); val before = host.saves
