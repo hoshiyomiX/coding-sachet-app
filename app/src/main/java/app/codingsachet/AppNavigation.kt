@@ -45,6 +45,9 @@ import kotlinx.coroutines.*
 
 @Composable private fun SachetShell(engine: Engine, stores: Stores, appearance: String) {
     val state by engine.state.collectAsStateWithLifecycle()
+    val runtimeActive = state.busy && state.runtimeSetup?.stage in setOf(RuntimeSetupStage.Acquiring,
+        RuntimeSetupStage.Verifying, RuntimeSetupStage.Extracting, RuntimeSetupStage.CheckingTools)
+    val showRuntimeSetup = !state.runtimeReady || runtimeActive || state.runtimeSetup?.stage in setOf(RuntimeSetupStage.Failed, RuntimeSetupStage.Cancelled)
     var destination by rememberSaveable { mutableStateOf("chat") }
     var settings by rememberSaveable { mutableStateOf<String?>(null) }
     var drawer by rememberSaveable { mutableStateOf(false) }
@@ -94,10 +97,11 @@ import kotlinx.coroutines.*
             state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Label("Memuat Coding Sachet…") }
             !state.configured -> Column(Modifier.fillMaxSize()) {
                 SectionTitle("Coding Sachet")
-                if (!state.runtimeReady || (state.busy && state.runtimeProgress.isNotBlank()) || state.runtimeProgress.contains("gagal")) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (showRuntimeSetup) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Label(state.runtimeProgress.ifBlank { if (state.busy) "Memasang runtime…" else "Runtime belum siap" }, color = Muted, size = 13)
                     ErrorNotice(state.error, engine::clearError)
-                    Action("Coba lagi pemasangan runtime", !state.busy, accent = true) { engine.run { install() } }
+                    Action("Coba lagi pemasangan runtime", !state.busy, accent = true) { engine.run { if (state.runtimeReady) setupTools() else install() } }
+                    if (runtimeActive) Action("Batalkan pemasangan") { engine.run { stop() } }
                 }
                 ProviderScreen(engine, state, Modifier.weight(1f)) { settings = null }
             }
@@ -119,12 +123,14 @@ import kotlinx.coroutines.*
                     }
                 }
                 Divider()
-                if (!state.runtimeReady || (state.busy && state.runtimeProgress.isNotBlank()) || state.runtimeProgress.contains("gagal")) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (showRuntimeSetup) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Label(state.runtimeProgress.ifBlank { if (state.busy) "Memasang runtime…" else "Pasang runtime untuk mulai coding" }, Modifier.weight(1f), color = Muted, size = 12)
                         QuietControl("Runtime") { openSettings("runtime") }
                     }
                     ErrorNotice(state.error, engine::clearError)
+                    if (runtimeActive) Action("Batalkan pemasangan") { engine.run { stop() } }
+                    else Action("Coba lagi", !state.busy) { engine.run { if (state.runtimeReady) setupTools() else install() } }
                 }
                 if (state.session == null) Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     SectionTitle(if (state.selectedProject == null) "Pilih proyek untuk mulai" else "Belum ada chat di proyek ini")

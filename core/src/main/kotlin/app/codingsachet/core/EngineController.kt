@@ -25,6 +25,7 @@ data class AppState(
     val searchTerm: String = "", val searchArchived: Boolean = false,
     val selectedProject: String? = null,
     val runtimeProgress: String = "", val storageInfo: String = "",
+    val runtimeSetup: RuntimeSetupProgress? = null,
 )
 
 interface EngineHost {
@@ -49,7 +50,7 @@ interface EngineHost {
     suspend fun tool(id: String, thread: String, turn: String, item: String): NativeTool? = null
     suspend fun deleteSession(id: String)
     suspend fun snapshotReferences(): Set<String>
-    suspend fun install(progress: (String) -> Unit)
+    suspend fun install(progress: (RuntimeSetupProgress) -> Unit, repair: Boolean = false)
     suspend fun inspectRuntime(): RuntimeHealth? = null
     fun maintenanceDirectory(): File? = null
     fun launch(project: File, provider: Provider, key: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process
@@ -76,10 +77,6 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var streamChars = 0
     private var watchdog: Job? = null
     private var installing = false
-    private val toolsProcessLock = Any()
-    private var toolsProcess: Process? = null
-    private var toolsStarting = false
-    private var toolsStopRequested = false
     private val connectionLock = Mutex()
     private val shutdownLock = Mutex()
     private var operation: Job? = null
@@ -125,7 +122,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 if (!host.ready) {
                     try { install() }
                     catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { host.diagnosticError(e); mutable.update { it.copy(error = safeError(e)) } }
+                    catch (e: Exception) { host.diagnosticError(e) }
                 } else {
                     val health = host.inspectRuntime()
                     mutable.update { it.copy(runtimeHealth = health) }
@@ -141,7 +138,11 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private fun safeError(e: Throwable): String = (e.message ?: "Operasi gagal").replace(apiKey.takeIf { it.isNotEmpty() } ?: "\u0000", "[redacted]").take(800)
     fun run(action: suspend EngineController.() -> Unit) { scope.launch {
         try { action() } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { host.diagnosticError(e); mutable.update { it.copy(error = safeError(e)) } }
+        catch (e: Exception) {
+            host.diagnosticError(e)
+            if (state.value.runtimeSetup?.let { it.stage == RuntimeSetupStage.Failed && it.reason == safeError(e) } != true)
+                mutable.update { it.copy(error = safeError(e)) }
+        }
     } }
     private suspend fun idleMutation(disconnectFirst: Boolean = true, action: suspend () -> Unit) = coroutineScope {
         check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
@@ -285,80 +286,36 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
         storeSession(session.copy(pendingCompaction = null, contextUsage = null, compaction = session.compaction.copy(phase = phase)))
     }
-    suspend fun install() = idleMutation {
+    suspend fun install() = idleMutation { installOperation(false) }
+    suspend fun setupTools() = idleMutation { installOperation(true) }
+    private fun setupProgress(progress: RuntimeSetupProgress) {
+        mutable.update { it.copy(runtimeSetup = progress, runtimeProgress = progress.display()) }
+    }
+    private suspend fun installOperation(repair: Boolean) {
         installing = true
         mutable.update { it.copy(error = null) }
         host.diagnostic("runtime_start")
         try {
             host.foreground(true)
-            host.install { text -> mutable.update { it.copy(runtimeProgress = text) } }
-            mutable.update { it.copy(runtimeReady = host.ready, runtimeProgress = if (host.ready) "Runtime siap" else "Runtime belum siap") }
+            host.install(::setupProgress, repair)
+            check(host.ready) { "Runtime belum siap setelah pemasangan" }
+            setupProgress(RuntimeSetupProgress(RuntimeSetupStage.CheckingTools))
+            val health = host.inspectRuntime()
+            mutable.update { it.copy(runtimeReady = host.ready, runtimeHealth = health) }
+            check(health?.toolsReady == true) { health?.toolsReason ?: "Hasil pemeriksaan coding tools tidak tersedia" }
+            setupProgress(RuntimeSetupProgress(RuntimeSetupStage.Ready))
             host.diagnostic("runtime_end")
-            if (host.ready) setupToolsOperation()
         } catch (e: CancellationException) {
-            mutable.update { it.copy(runtimeProgress = "Pemasangan runtime dibatalkan") }
+            setupProgress(RuntimeSetupProgress(RuntimeSetupStage.Cancelled))
             throw e
         } catch (e: Exception) {
-            mutable.update { it.copy(runtimeProgress = if (host.ready) "Runtime siap; coding tools gagal" else "Pemasangan runtime gagal") }
+            setupProgress(RuntimeSetupProgress(RuntimeSetupStage.Failed, reason = safeError(e)))
             throw e
         } finally {
             installing = false
             mutable.update { it.copy(runtimeReady = host.ready) }
             host.stopService()
         }
-    }
-    suspend fun setupTools() = idleMutation {
-        setupToolsOperation()
-    }
-    private suspend fun setupToolsOperation() {
-        val directory = host.maintenanceDirectory() ?: (state.value.selectedProject ?: state.value.session?.project)?.let { workspace.project(it) }
-            ?: error("Direktori setup runtime tidak tersedia")
-        mutable.update { it.copy(busy = true, error = null, runtimeProgress = "Memasang git, curl, Python, ripgrep dan patch…") }
-        host.diagnostic("runtime_start")
-        try {
-            host.foreground(true)
-            withContext(Dispatchers.IO) {
-                synchronized(toolsProcessLock) { toolsStarting = true; toolsStopRequested = false }
-                val process = try {
-                    host.launch(directory, state.value.provider, "", listOf("/bin/sh", "-lc", "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -f install -y && DEBIAN_FRONTEND=noninteractive dpkg --configure -a && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git curl ca-certificates python3 ripgrep patch bubblewrap"))
-                } catch (e: Exception) {
-                    synchronized(toolsProcessLock) { toolsStarting = false; toolsStopRequested = false }
-                    throw e
-                }
-                val stopImmediately = synchronized(toolsProcessLock) {
-                    toolsProcess = process
-                    toolsStarting = false
-                    toolsStopRequested
-                }
-                if (stopImmediately) host.terminateProcess(process)
-                var deadline: Job? = null
-                try {
-                    currentCoroutineContext().ensureActive()
-                    deadline = scope.launch { delay(10 * 60 * 1000L); withContext(Dispatchers.IO) { host.terminateProcess(process) } }
-                    readDiagnosticLines(process.inputStream, host::diagnosticStderr)
-                    val exitCode = process.waitFor()
-                    val stopped = synchronized(toolsProcessLock) { toolsStopRequested }
-                    check(exitCode == 0) {
-                        if (stopped) "Setup tools dihentikan. Coba lagi untuk memulihkan konfigurasi paket." else "Setup tools gagal. Periksa jaringan/storage dan coba lagi."
-                    }
-                } finally {
-                    deadline?.cancel()
-                    try {
-                        host.terminateProcess(process)
-                    } finally {
-                        ProcessTransport(process).close()
-                        synchronized(toolsProcessLock) { toolsProcess = null; toolsStarting = false; toolsStopRequested = false }
-                    }
-                }
-            }
-            val health = host.inspectRuntime()
-            mutable.update { it.copy(runtimeHealth = health) }
-            check(health?.toolsReady != false) { "Paket terpasang tetapi verifikasi coding tools gagal. Coba setup kembali." }
-            mutable.update { it.copy(runtimeProgress = "Tools siap: git, curl, Python, ripgrep, patch") }; host.diagnostic("runtime_end")
-        } catch (e: Exception) {
-            mutable.update { it.copy(runtimeProgress = "Pemasangan coding tools gagal") }
-            throw e
-        } finally { host.stopService() }
     }
     suspend fun newProject(name: String) = idleMutation {
         withContext(Dispatchers.IO) { workspace.project(name) }
@@ -902,23 +859,6 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     suspend fun stop() {
-        val (process, startingTools) = synchronized(toolsProcessLock) {
-            when {
-                toolsProcess != null -> { toolsStopRequested = true; toolsProcess to false }
-                toolsStarting -> { toolsStopRequested = true; null to true }
-                else -> null to false
-            }
-        }
-        if (process != null) { withContext(Dispatchers.IO) { host.terminateProcess(process) }; return }
-        if (startingTools) {
-            mutable.update {
-                it.copy(
-                    info = "Permintaan hentikan dicatat; proses coding tools akan dihentikan saat mulai.",
-                    runtimeProgress = "Menghentikan coding tools saat proses mulai…",
-                )
-            }
-            return
-        }
         if (installing) {
             operation?.cancel()
             mutable.update { it.copy(info = "Pembatalan runtime diminta; langkah aktivasi yang aman akan diselesaikan terlebih dahulu.") }

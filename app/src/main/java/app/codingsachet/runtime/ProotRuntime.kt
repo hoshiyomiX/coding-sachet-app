@@ -6,8 +6,6 @@ import app.codingsachet.diagnostics.AppDiagnostics
 import kotlinx.coroutines.*
 import java.io.File
 import android.net.ConnectivityManager
-import java.security.KeyStore
-import android.util.Base64
 import android.os.Process as AndroidProcess
 import java.util.UUID
 import java.util.WeakHashMap
@@ -18,6 +16,10 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
     fun launch(project: File, provider: Provider, apiKey: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process {
         AppDiagnostics.registerSecret(apiKey)
         check(installer.ready) { "Runtime belum dipasang" }
+        return launchGuest(installer.rootfs, project, provider, apiKey, command)
+    }
+
+    internal fun launchGuest(guest: File, project: File, provider: Provider, apiKey: String, command: List<String>): Process {
         val native = context.applicationInfo.nativeLibraryDir
         check(File(native, "libproot.so").canExecute()) { "Binary proot tidak dibundel. Jalankan tools/prepare_runtime.py sebelum build CI." }
         // APK extraction only accepts lib*.so names; the ELF dependency uses .so.2.
@@ -26,21 +28,8 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
         if (command.first() == "/usr/local/bin/codex") File(installer.codexHome, "config.toml").writeText(provider.config())
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
         val servers = connectivity.activeNetwork?.let { connectivity.getLinkProperties(it)?.dnsServers }.orEmpty()
-        if (servers.isNotEmpty()) File(installer.rootfs, "etc/resolv.conf").writeText(servers.joinToString("\n", postfix = "\n") { "nameserver ${it.hostAddress?.substringBefore('%')}" })
-        val certificates = File(installer.rootfs, "etc/ssl/certs/ca-certificates.crt")
-        if (!certificates.isFile) {
-            certificates.parentFile!!.mkdirs()
-            val store = KeyStore.getInstance("AndroidCAStore").apply { load(null) }
-            certificates.bufferedWriter().use { writer ->
-                store.aliases().toList().forEach { alias ->
-                    val cert = store.getCertificate(alias) ?: return@forEach
-                    writer.appendLine("-----BEGIN CERTIFICATE-----")
-                    writer.appendLine(Base64.encodeToString(cert.encoded, Base64.NO_WRAP).chunked(64).joinToString("\n"))
-                    writer.appendLine("-----END CERTIFICATE-----")
-                }
-            }
-        }
-        val args = listOf("$native/libproot.so", "--link2symlink", "-0", "-r", installer.rootfs.path,
+        if (servers.isNotEmpty()) File(guest, "etc/resolv.conf").writeText(servers.joinToString("\n", postfix = "\n") { "nameserver ${it.hostAddress?.substringBefore('%')}" })
+        val args = listOf("$native/libproot.so", "--link2symlink", "-0", "-r", guest.path,
             "-b", "/dev", "-b", "/proc", "-b", "${project.path}:/workspace",
             "-b", "${installer.codexHome.path}:/codex-home", "-w", "/workspace") + command
         val processToken = UUID.randomUUID().toString()

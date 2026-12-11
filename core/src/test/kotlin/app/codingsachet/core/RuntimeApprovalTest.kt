@@ -11,7 +11,7 @@ class RuntimeApprovalTest {
             python3() { echo 'Python 3'; }
             rg() { echo 'ripgrep version'; }
             patch() { :; }
-            bwrap() { echo 'bwrap: Operation not permitted' >&2; return 1; }
+            bwrap() { if [ "${'$'}1" = '--version' ]; then echo 'bubblewrap 0.9'; return 0; fi; echo 'bwrap: Operation not permitted' >&2; return 1; }
         """.trimIndent()
         val process = ProcessBuilder("sh", "-c", setup + "\n" + RuntimeHealth.command).redirectErrorStream(true).start()
         val output = process.inputStream.bufferedReader().use { it.readText() }
@@ -19,6 +19,7 @@ class RuntimeApprovalTest {
         assertTrue(output.contains("bwrap: Operation not permitted"), output)
         assertTrue(RuntimeHealth.parse(output).toolsReady)
         assertFalse(RuntimeHealth.parse(output).sandboxReady)
+        assertTrue(RuntimeHealth.parse(output).sandboxReason.orEmpty().contains("Operation not permitted"))
     }
     @Test fun approvalUsesOfferedCancelAndShowsOnlyRelevantFields() {
         val a = Approval.from(JsonPrimitive(1), "item/commandExecution/requestApproval", Json.parseToJsonElement("""{"command":"git status","cwd":"/workspace","reason":"Periksa repo","threadId":"internal","availableDecisions":["accept","cancel"]}""").jsonObject)
@@ -31,6 +32,8 @@ class RuntimeApprovalTest {
         val health = RuntimeHealth.parse("TOOLS_MISSING\nSANDBOX_UNAVAILABLE\n")
         assertFalse(health.toolsReady)
         assertFalse(health.sandboxReady)
+        assertFalse(RuntimeHealth.parse("").toolsReady)
+        assertNotNull(RuntimeHealth.parse("").toolsReason)
     }
     @Test fun approvalExposesAllOfferedDecisionsWithoutRawProtocolPayload() {
         val a = Approval.from(JsonPrimitive(1), "item/commandExecution/requestApproval", Json.parseToJsonElement("""{"command":"git status","availableDecisions":["accept","acceptForSession","acceptWithExecpolicyAmendment","cancel"]}""").jsonObject)

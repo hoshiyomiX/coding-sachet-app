@@ -1,0 +1,17 @@
+package app.codingsachet.core
+
+enum class RuntimeSetupStage { Acquiring, Verifying, Extracting, CheckingTools, Ready, Failed, Cancelled }
+
+data class RuntimeSetupProgress(val stage: RuntimeSetupStage, val resourceName: String? = null,
+    val bytesDone: Long = 0, val totalBytes: Long = 0, val reason: String? = null) {
+    fun display(): String = when (stage) {
+        RuntimeSetupStage.Acquiring -> "Menyiapkan $resourceName · $bytesDone / $totalBytes byte" +
+            if (totalBytes > 0) " (${(100.0 * bytesDone / totalBytes).toInt()}%)" else ""
+        RuntimeSetupStage.Verifying -> "Memverifikasi ${resourceName.orEmpty()}…"
+        RuntimeSetupStage.Extracting -> "Mengekstrak ${resourceName.orEmpty()}…"
+        RuntimeSetupStage.CheckingTools -> "Memeriksa coding tools…"
+        RuntimeSetupStage.Ready -> "Runtime dan coding tools siap"
+        RuntimeSetupStage.Failed -> "Pemasangan runtime gagal: ${reason.orEmpty()}"
+        RuntimeSetupStage.Cancelled -> "Pemasangan runtime dibatalkan"
+    }
+}

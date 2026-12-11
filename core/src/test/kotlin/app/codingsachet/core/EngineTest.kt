@@ -118,9 +118,11 @@ class TestHost : EngineHost {
     override suspend fun history() = saved.values.toList().reversed()
     override suspend fun deleteSession(id: String) { saved.remove(id) }
     override suspend fun snapshotReferences() = saved.values.mapNotNull { it.snapshot }.toSet()
-    override suspend fun install(progress: (String) -> Unit) {
+    var health: RuntimeHealth? = RuntimeHealth(true, false, sandboxReason = "Operation not permitted")
+    override suspend fun inspectRuntime() = health
+    override suspend fun install(progress: (RuntimeSetupProgress) -> Unit, repair: Boolean) {
         installCalls++
-        progress("Mengunduh runtime…")
+        progress(RuntimeSetupProgress(RuntimeSetupStage.Acquiring, "rootfs.bin", 50, 100))
         try { installGate?.await() }
         catch (e: CancellationException) { installCancelled = true; throw e }
         installFailure?.let { throw it }
@@ -206,7 +208,7 @@ class EngineTest {
         waitForCondition { host.runtimeLines.size == 2 }
         assertEquals(listOf("bwrap: Operation not permitted", "final failure"), host.runtimeLines.toList())
     }
-    @Test fun missingRuntimeInstallsAtStartupAndAutomaticallyInstallsToolsForExistingProject() = fixture(
+    @Test fun missingRuntimeInstallsWithoutProjectAndNeverStartsPackageManager() = fixture(
         createProject = false,
         prepare = { host ->
             host.ready = false
@@ -215,42 +217,40 @@ class EngineTest {
     ) { engine, host, _ ->
         waitForCondition { !engine.state.value.loading && !engine.state.value.busy }
         assertEquals(1, host.installCalls)
-        assertEquals(1, host.toolsInstallCalls)
+        assertEquals(0, host.toolsInstallCalls)
         assertTrue(engine.state.value.runtimeReady)
-        assertTrue(engine.state.value.runtimeProgress.contains("Tools siap"))
-        assertTrue(host.toolsCommand?.last()?.startsWith("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -f install -y && DEBIAN_FRONTEND=noninteractive dpkg --configure -a && DEBIAN_FRONTEND=noninteractive apt-get install") == true)
+        assertTrue(engine.state.value.runtimeHealth?.toolsReady == true)
+        assertFalse(engine.state.value.runtimeHealth!!.sandboxReady)
+        assertNull(host.toolsCommand)
     }
 
-    @Test fun stopCancelsAutomaticToolsInstallAfterRuntimeInstall() = fixture(
+    @Test fun readyRuntimeStartupDoesNotReacquireResources() = fixture(
         createProject = false,
         prepare = { host ->
-            host.ready = false
-            host.blockToolsInstall = true
+            host.ready = true
             host.saved["existing"] = ChatSession("existing", "demo")
         },
     ) { engine, host, _ ->
-        waitForCondition { (host.toolsProcess as? BlockingToolProcess)?.started?.count == 0L }
-        engine.stop()
-        assertTrue((host.toolsProcess as BlockingToolProcess).destroyed, "stop must terminate the active package process")
-        waitForCondition { !engine.state.value.busy }
+        waitForCondition { !engine.state.value.loading }
+        assertEquals(0, host.installCalls)
+        assertEquals(0, host.toolsInstallCalls)
     }
 
-    @Test fun stopDuringToolProcessLaunchIsRememberedAndStopsItOnceStarted() = fixture(
+    @Test fun repairCancellationUsesSameResourceInstallationOperation() = fixture(
         createProject = false,
         prepare = { host ->
-            host.ready = false
-            host.blockToolsInstall = true
-            host.saved["existing"] = ChatSession("existing", "demo")
-            host.toolsLaunchEntered = CountDownLatch(1)
-            host.toolsLaunchRelease = CountDownLatch(1)
+            host.ready = true
+            host.installGate = CompletableDeferred()
         },
     ) { engine, host, _ ->
-        waitForCondition { host.toolsLaunchEntered?.count == 0L }
+        waitForCondition { !engine.state.value.loading }
+        val repair = launch { engine.setupTools() }
+        waitForCondition { host.installCalls == 1 }
         engine.stop()
-        assertTrue(engine.state.value.runtimeProgress.contains("Menghentikan"))
-        host.toolsLaunchRelease!!.countDown()
-        waitForCondition { (host.toolsProcess as? BlockingToolProcess)?.stoppedWhileReading == true }
+        repair.join()
         waitForCondition { !engine.state.value.busy }
+        assertTrue(host.installCancelled)
+        assertEquals(0, host.toolsInstallCalls)
     }
 
     @Test fun stopCancelsCancellableRuntimeInstallation() = fixture(
@@ -268,10 +268,11 @@ class EngineTest {
         assertNull(engine.state.value.error)
     }
 
-    @Test fun failedToolsOutputUsesHostTerminationToCleanTaggedProcesses() = fixture { engine, host, _ ->
-        host.failToolsOutput = true
-        assertFailsWith<IOException> { engine.setupTools() }
-        assertTrue(host.toolsTerminationCalls > 0)
+    @Test fun unknownHealthCannotReportSuccessfulSetup() = fixture { engine, host, _ ->
+        host.health = null
+        assertFailsWith<IllegalStateException> { engine.setupTools() }
+        assertEquals(0, host.toolsInstallCalls)
+        assertEquals(RuntimeSetupStage.Failed, engine.state.value.runtimeSetup?.stage)
     }
 
     @Test fun startupInstallFailureIsVisibleAndCanBeRetriedWithoutDuplicateInstall() = fixture(
@@ -288,15 +289,16 @@ class EngineTest {
         waitForCondition { !engine.state.value.loading && !engine.state.value.busy }
         assertEquals(1, host.installCalls)
         assertFalse(engine.state.value.runtimeReady)
-        assertTrue(engine.state.value.error.orEmpty().contains("network unavailable"))
+        assertNull(engine.state.value.error, "Setup errors belong in the runtime panel, not the chat transcript")
+        assertTrue(engine.state.value.runtimeSetup?.reason.orEmpty().contains("network unavailable"))
 
         host.installFailure = null
         engine.clearError()
         engine.install()
         assertEquals(2, host.installCalls)
         assertTrue(engine.state.value.runtimeReady)
-        assertTrue(engine.state.value.runtimeProgress.contains("Tools siap"))
-        assertEquals(1, host.toolsInstallCalls)
+        assertEquals(RuntimeSetupStage.Ready, engine.state.value.runtimeSetup?.stage)
+        assertEquals(0, host.toolsInstallCalls)
     }
 
     @Test fun discoveryLoadingIsIndependentAndDisconnectCancelsIt() = fixture { engine, host, _ ->
