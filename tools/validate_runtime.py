@@ -216,7 +216,7 @@ def validate_tree(root, abi, required_paths=None):
                 raise ValueError(str(path.relative_to(root)) + ': dependency is not an ELF shared library: ' + name)
 
 
-def validate_v2(root, abi, assets, native, manifest):
+def validate_v2(root, abi, assets, native, manifest, distribution='standalone'):
     try:
         from tools.prepare_runtime import bundle_id, expanded_size
         from tools.build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS, ANDROID_SYSTEM_LIBRARIES
@@ -224,6 +224,10 @@ def validate_v2(root, abi, assets, native, manifest):
         from prepare_runtime import bundle_id, expanded_size
         from build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS, ANDROID_SYSTEM_LIBRARIES
     arch, machine = ARCH[abi]
+    if manifest.get('schemaVersion') != 2:
+        raise ValueError('runtime schemaVersion must be 2')
+    if distribution not in ('standalone', 'minimal'):
+        raise ValueError('unknown runtime distribution')
     if manifest['abi'] != abi or manifest['codexBinary'] != f'codex-{arch}-unknown-linux-musl':
         raise ValueError('manifest ABI or Codex binary does not match runtimeAbi')
     if manifest['bundleId'] != bundle_id(manifest):
@@ -242,6 +246,17 @@ def validate_v2(root, abi, assets, native, manifest):
         path = (native if name in NATIVE else assets) / name
         if not re.fullmatch('[0-9a-f]{64}', entry['sha256']):
             raise ValueError('invalid SHA256: ' + name)
+        if name not in NATIVE:
+            expected_url = ('https://github.com/hoshiyomiX/coding-sachet-app/releases/download/runtime-'
+                            + manifest['bundleId'] + '-' + abi + '/' + name)
+            if entry['url'] != expected_url:
+                raise ValueError('unexpected resource URL: ' + name)
+            if any(type(entry.get(key)) is not int or entry[key] <= 0 for key in ('sizeBytes', 'expandedBytes')):
+                raise ValueError('invalid resource size: ' + name)
+            if distribution == 'minimal':
+                if path.exists():
+                    raise ValueError('minimal contains runtime payload: ' + name)
+                continue
         if not path.is_file() or not path.stat().st_size:
             raise ValueError('missing or empty runtime input: ' + name)
         with path.open('rb') as source:
@@ -256,10 +271,6 @@ def validate_v2(root, abi, assets, native, manifest):
                 raise ValueError('wrong native ELF ABI: ' + name)
             native_dependencies[name] = dependencies[1]
         else:
-            expected_url = ('https://github.com/hoshiyomiX/coding-sachet-app/releases/download/runtime-'
-                            + manifest['bundleId'] + '-' + abi + '/' + name)
-            if entry['url'] != expected_url:
-                raise ValueError('unexpected resource URL: ' + name)
             if path.stat().st_size != entry['sizeBytes'] or expanded_size(path) != entry['expandedBytes']:
                 raise ValueError('resource size mismatch: ' + name)
     for name, needed in native_dependencies.items():
@@ -270,17 +281,32 @@ def validate_v2(root, abi, assets, native, manifest):
             if provider in native_names or dependency in ANDROID_SYSTEM_LIBRARIES:
                 continue
             raise ValueError(name + ': unresolved native dependency ' + dependency)
-    with tempfile.TemporaryDirectory(prefix='validate-runtime-') as temporary:
-        tree = pathlib.Path(temporary)
-        extract_rootfs(assets / 'rootfs.bin', tree)
-        validate_tree(tree, abi, manifest['requiredPaths'])
+    if distribution == 'standalone':
+        with tempfile.TemporaryDirectory(prefix='validate-runtime-') as temporary:
+            tree = pathlib.Path(temporary)
+            extract_rootfs(assets / 'rootfs.bin', tree)
+            validate_tree(tree, abi, manifest['requiredPaths'])
 
 NATIVE = ('libproot.so', 'libproot-loader.so', 'libtalloc.so', 'libandroid-shmem.so')
 ARCH = {'arm64-v8a': ('aarch64', 183), 'x86_64': ('x86_64', 62)}
 
 
-def validate(root, abi):
+def validate(root, abi, distribution=None):
     root = pathlib.Path(root)
+    if distribution is not None:
+        generated = root / 'app/build/generated/runtime' / abi
+        shared = generated / 'shared/assets/runtime'
+        native = generated / 'shared/jniLibs' / abi
+        manifest = json.loads((shared / 'manifest.json').read_text())
+        if manifest.get('schemaVersion') != 2:
+            raise ValueError('runtime schemaVersion must be 2')
+        if manifest != json.loads((generated / 'verified-bundle.json').read_text()):
+            raise ValueError('descriptor differs from verified bundle metadata')
+        if any((shared / entry['name']).exists() for entry in manifest['resources']):
+            raise ValueError('minimal/shared assets contain runtime payload')
+        assets = generated / 'standalone/assets/runtime' if distribution == 'standalone' else shared
+        validate_v2(root, abi, assets, native, manifest, distribution)
+        return
     arch, machine = ARCH[abi]
     assets = root / 'app/src/main/assets/runtime'
     native = root / 'app/src/main/jniLibs' / abi
@@ -321,9 +347,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1])
     parser.add_argument('--abi', choices=ARCH, required=True)
+    parser.add_argument('--distribution', choices=('standalone', 'minimal'), default='standalone')
     args = parser.parse_args()
     try:
-        validate(args.root, args.abi)
+        validate(args.root, args.abi, args.distribution)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
         parser.exit(1, f'Runtime assets invalid: {error}\nRun python3 tools/prepare_runtime.py --abi {args.abi} before building an APK.\n')
     print('PASS prepared runtime asset contract: ' + args.abi)

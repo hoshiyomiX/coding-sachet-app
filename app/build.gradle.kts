@@ -1,8 +1,55 @@
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.*
+import org.gradle.process.ExecOperations
+import javax.inject.Inject
+
 plugins {
     id("com.android.application") version "8.13.2"
     kotlin("android") version "2.2.10"
     kotlin("plugin.compose") version "2.2.10"
     kotlin("plugin.serialization") version "2.2.10"
+}
+
+abstract class StageRuntimeInputs @Inject constructor(
+    private val execOperations: ExecOperations,
+    private val fileOperations: FileSystemOperations,
+) : DefaultTask() {
+    @get:InputDirectory @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sharedDirectory: DirectoryProperty
+    @get:Optional @get:InputDirectory @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val standaloneDirectory: DirectoryProperty
+    @get:InputFile @get:PathSensitive(PathSensitivity.NONE)
+    abstract val verifiedBundle: RegularFileProperty
+    @get:InputDirectory @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val licensesDirectory: DirectoryProperty
+    @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val validatorScripts: ConfigurableFileCollection
+    @get:Input abstract val abi: Property<String>
+    @get:Input abstract val distribution: Property<String>
+    @get:Internal abstract val repositoryDirectory: DirectoryProperty
+    @get:OutputDirectory abstract val assetsDirectory: DirectoryProperty
+    @get:OutputDirectory abstract val nativeDirectory: DirectoryProperty
+
+    @TaskAction fun stage() {
+        execOperations.exec {
+            workingDir(repositoryDirectory.get().asFile)
+            commandLine("python3", "tools/validate_runtime.py", "--abi", abi.get(), "--distribution", distribution.get())
+        }
+        fileOperations.sync {
+            into(assetsDirectory)
+            from(sharedDirectory.dir("assets"))
+            if (distribution.get() == "standalone") from(standaloneDirectory)
+            from(licensesDirectory) { into("licenses") }
+        }
+        fileOperations.sync {
+            into(nativeDirectory)
+            from(sharedDirectory.dir("jniLibs"))
+        }
+    }
 }
 val runtimeAbi = providers.gradleProperty("runtimeAbi").getOrElse("arm64-v8a")
 require(runtimeAbi in setOf("arm64-v8a", "x86_64")) { "Unsupported runtime ABI: $runtimeAbi" }
@@ -31,6 +78,22 @@ android {
         buildConfigField("String", "BUILD_REVISION", "\"${buildRevision.take(40).filter { it.isLetterOrDigit() }}\"")
     }
     splits { abi { isEnable = true; reset(); include(runtimeAbi); isUniversalApk = false } }
+    flavorDimensions += "distribution"
+    productFlavors {
+        listOf("standalone", "minimal").forEach { distribution ->
+            create(distribution) {
+                dimension = "distribution"
+                buildConfigField("String", "RUNTIME_DISTRIBUTION", "\"$distribution\"")
+                manifestPlaceholders["runtimeDistribution"] = distribution
+            }
+        }
+    }
+    // Runtime inputs are registered per variant below; legacy source trees must
+    // never leak a payload or a second ABI into the minimal APK.
+    sourceSets.getByName("main") {
+        assets.setSrcDirs(emptyList<String>())
+        jniLibs.setSrcDirs(emptyList<String>())
+    }
     buildTypes.getByName("release") {
         isMinifyEnabled = true
         isShrinkResources = true
@@ -56,18 +119,23 @@ android {
     lint { disable += "ExpiredTargetSdkVersion" }
 }
 kotlin { jvmToolchain(21); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
-// Validate only packaging inputs: compilation and JVM tests can run without the large runtime assets.
-val validateRuntimeAssets by tasks.registering(Exec::class) {
-    group = "verification"
-    description = "Validate the prepared runtime manifest, pinned archives and native ABI before APK packaging"
-    workingDir(rootProject.projectDir)
-    commandLine("python3", "tools/validate_runtime.py", "--abi", runtimeAbi)
-}
-tasks.configureEach {
-    if ((name.startsWith("merge") && name.endsWith("Assets")) ||
-        (name.startsWith("package") && name.endsWith("Apk"))) {
-        dependsOn(validateRuntimeAssets)
+androidComponents.onVariants { variant ->
+    val distribution = variant.productFlavors.single { it.first == "distribution" }.second
+    val prepared = layout.buildDirectory.dir("generated/runtime/$runtimeAbi")
+    val stage = tasks.register<StageRuntimeInputs>("stage${variant.name.replaceFirstChar { it.uppercase() }}Runtime") {
+        sharedDirectory.set(prepared.map { it.dir("shared") })
+        if (distribution == "standalone") standaloneDirectory.set(prepared.map { it.dir("standalone/assets") })
+        verifiedBundle.set(prepared.map { it.file("verified-bundle.json") })
+        licensesDirectory.set(layout.projectDirectory.dir("src/main/assets/licenses"))
+        validatorScripts.from(rootProject.fileTree("tools") { include("*.py"); exclude("test_*.py") })
+        abi.set(runtimeAbi)
+        this.distribution.set(distribution)
+        repositoryDirectory.set(rootProject.layout.projectDirectory)
+        assetsDirectory.set(layout.buildDirectory.dir("generated/runtimeVariants/$runtimeAbi/${variant.name}/assets"))
+        nativeDirectory.set(layout.buildDirectory.dir("generated/runtimeVariants/$runtimeAbi/${variant.name}/jniLibs"))
     }
+    variant.sources.assets?.addGeneratedSourceDirectory(stage, StageRuntimeInputs::assetsDirectory)
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(stage, StageRuntimeInputs::nativeDirectory)
 }
 dependencies {
     implementation(project(":core"))

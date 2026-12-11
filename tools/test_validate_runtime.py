@@ -9,6 +9,7 @@ import io
 import tarfile
 import ssl
 import base64
+import shutil
 
 from tools import prepare_runtime
 from tools import build_runtime_rootfs
@@ -198,6 +199,60 @@ class RuntimeContractTest(unittest.TestCase):
                                                      build_runtime_rootfs.REQUIRED_PATHS)
         (assets / 'manifest.json').write_text(json.dumps(manifest))
         return assets, native, manifest
+
+    def generated_fixture(self):
+        assets, native, manifest = self.v2_fixture()
+        generated = self.root / 'app/build/generated/runtime/arm64-v8a'
+        shared = generated / 'shared/assets/runtime'
+        payloads = generated / 'standalone/assets/runtime'
+        shared.mkdir(parents=True); payloads.mkdir(parents=True)
+        for path in assets.iterdir():
+            shutil.copyfile(path, (payloads if path.suffix == '.bin' else shared) / path.name)
+        shutil.copytree(native, generated / 'shared/jniLibs/arm64-v8a')
+        (generated / 'verified-bundle.json').write_text(json.dumps(manifest))
+        return generated, shared, payloads, manifest
+
+    def test_generated_distributions_share_descriptor_and_minimal_needs_no_archives(self):
+        generated, shared, payloads, _ = self.generated_fixture()
+        validator.validate(self.root, 'arm64-v8a', distribution='standalone')
+        shutil.rmtree(payloads)
+        validator.validate(self.root, 'arm64-v8a', distribution='minimal')
+
+    def test_publication_separates_payloads_and_replaces_stale_outputs(self):
+        assets, native, manifest = self.v2_fixture()
+        notices = assets / 'notices'; notices.mkdir(); (notices / 'copyright.txt').write_text('license')
+        (native / 'libstale.so').write_bytes(b'stale untracked input')
+        prepared = self.root / 'app/build/generated/runtime/arm64-v8a'
+        prepared.mkdir(parents=True); (prepared / 'stale.bin').write_bytes(b'stale')
+        prepare_runtime.publish_prepared(self.root, 'arm64-v8a', assets, native, manifest)
+        self.assertFalse((prepared / 'stale.bin').exists())
+        self.assertFalse((prepared / 'shared/jniLibs/arm64-v8a/libstale.so').exists())
+        shared = prepared / 'shared/assets/runtime'
+        self.assertEqual((shared / 'notices/copyright.txt').read_text(), 'license')
+        self.assertFalse(list(shared.glob('*.bin')))
+        self.assertEqual({p.name for p in (prepared / 'standalone/assets/runtime').iterdir()},
+                         {'rootfs.bin', 'codex.bin', 'code-mode-host.bin'})
+        validator.validate(self.root, 'arm64-v8a', distribution='standalone')
+        validator.validate(self.root, 'arm64-v8a', distribution='minimal')
+
+    def test_minimal_rejects_payload_leaked_into_shared_assets(self):
+        _, shared, payloads, _ = self.generated_fixture()
+        shutil.copyfile(payloads / 'codex.bin', shared / 'codex.bin')
+        with self.assertRaisesRegex(ValueError, 'minimal.*payload'):
+            validator.validate(self.root, 'arm64-v8a', distribution='minimal')
+
+    def test_minimal_rejects_descriptor_different_from_verified_bundle(self):
+        _, shared, _, manifest = self.generated_fixture()
+        manifest['resources'][0]['sizeBytes'] += 1
+        (shared / 'manifest.json').write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'verified bundle'):
+            validator.validate(self.root, 'arm64-v8a', distribution='minimal')
+
+    def test_distributions_reject_v1_even_when_legacy_inputs_exist(self):
+        _, shared, _, _ = self.generated_fixture()
+        (shared / 'manifest.json').write_text(json.dumps({'_abi': 'arm64-v8a'}))
+        with self.assertRaisesRegex(ValueError, 'schema'):
+            validator.validate(self.root, 'arm64-v8a', distribution='minimal')
 
     def test_valid_manifest_v2_is_accepted(self):
         self.v2_fixture()
