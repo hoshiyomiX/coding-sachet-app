@@ -1,12 +1,29 @@
 #!/usr/bin/env python3
 """Real Codex + Android PRoot + local Responses SSE fixture (no real API key)."""
 import http.server, json, pathlib, selectors, subprocess, threading, time, sys, uuid
-from runtime_probe import prepare, WORK
+try:
+    from .runtime_probe import prepare, WORK
+except ImportError:
+    from runtime_probe import prepare, WORK
 
 requests = []
 TOOL = '--tool' in sys.argv
 INTERRUPT = '--interrupt' in sys.argv
 CALL_ID = 'call_' + uuid.uuid4().hex
+
+class StreamBarrier:
+    chunks = ('SACHET_', 'STREAM_', 'OK')
+    def __init__(self):
+        self.gates = [threading.Event() for _ in range(4)]
+        self.gates[0].set()
+        self.sent_at = []
+        self.final_sent = threading.Event()
+    def release(self, index): self.gates[index].set()
+    def release_all(self):
+        for gate in self.gates: gate.set()
+    def wait(self, index):
+        if not self.gates[index].wait(60): raise TimeoutError('stream observer did not release barrier')
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_POST(self):
@@ -26,7 +43,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             ('response.created', {'response':{**response, 'status':'in_progress','output':[]}}),
             ('response.output_item.added', {'output_index':0,'item':{**item,'status':'in_progress','content':[]}}),
             ('response.content_part.added', {'item_id':item['id'],'output_index':0,'content_index':0,'part':{'type':'output_text','text':'','annotations':[]}}),
-            ('response.output_text.delta', {'item_id':item['id'],'output_index':0,'content_index':0,'delta':'SACHET_STREAM_OK'}),
+            *[('response.output_text.delta', {'item_id':item['id'],'output_index':0,'content_index':0,'delta':chunk}) for chunk in StreamBarrier.chunks],
             ('response.output_text.done', {'item_id':item['id'],'output_index':0,'content_index':0,'text':'SACHET_STREAM_OK'}),
             ('response.output_item.done', {'output_index':0,'item':item}),
             ('response.completed', {'response':response}),
@@ -37,7 +54,16 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                       ('response.output_item.done', {'output_index':0,'item':item}),
                       ('response.completed', {'response':response})]
         self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.end_headers()
+        barrier = getattr(self.server, 'stream_barrier', None)
+        chunk_index = 0
         for seq, (kind, data) in enumerate(events):
+            if barrier is not None and item['type'] == 'message':
+                if kind == 'response.output_text.delta':
+                    barrier.wait(chunk_index)
+                    barrier.sent_at.append(time.monotonic_ns())
+                    chunk_index += 1
+                elif kind == 'response.output_text.done': barrier.wait(3)
+                if kind == 'response.completed': barrier.final_sent.set()
             self.wfile.write(('event: '+kind+'\ndata: '+json.dumps({'type':kind,'sequence_number':seq,**data})+'\n\n').encode()); self.wfile.flush()
         self.close_connection = True
 
@@ -46,6 +72,8 @@ def main():
     marker = WORK/'workspace/sachet-tool-probe.txt'
     if TOOL: marker.unlink(missing_ok=True)
     server = http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture)
+    barrier = StreamBarrier()
+    if not TOOL and not INTERRUPT: server.stream_barrier = barrier
     threading.Thread(target=server.serve_forever,daemon=True).start()
     home = WORK / 'codex-home'
     (home/'config.toml').write_text(f'''model = "gpt-5.1-codex"
@@ -98,6 +126,18 @@ requires_openai_auth = false
             assert result['params']['turn']['status'] == 'interrupted', result
             print('PASS real turn/interrupt -> turn/completed status interrupted')
             return
+        observed_at = []
+        if not TOOL:
+            received = ''
+            for index, chunk in enumerate(barrier.chunks):
+                event = until(lambda o:o.get('method') == 'item/agentMessage/delta')
+                received += event['params']['delta']
+                observed_at.append(time.monotonic_ns())
+                assert received == ''.join(barrier.chunks[:index + 1]), received
+                assert not barrier.final_sent.is_set(), 'provider final escaped observer barrier'
+                assert not any(o.get('method') == 'turn/completed' for o in seen)
+                print('INTERMEDIATE', index + 1, 'observed_ns', observed_at[-1], 'provider_final_blocked', flush=True)
+                barrier.release(index + 1)
         result=until(lambda o:o.get('method')=='turn/completed')
         if TOOL:
             for obj in seen:
@@ -116,11 +156,14 @@ requires_openai_auth = false
         print('PASS thread/resume retains thread identity')
         print('PASS Responses SSE through real Codex app-server + PRoot on Android')
         print('REQUEST',json.dumps(requests));print('DELTA',text);print('TURN',result['params']['turn']['status'])
-        (WORK/'stream-result.json').write_text(json.dumps({'requests':requests,'delta':text,'status':result['params']['turn']['status']},indent=2))
+        (WORK/'stream-result.json').write_text(json.dumps({'requests':requests,'delta':text,'status':result['params']['turn']['status'],
+            'fixture_sent_ns':barrier.sent_at, 'rpc_observed_ns':observed_at},indent=2))
     finally:
+        barrier.release_all()
         proc.terminate()
         try:proc.wait(5)
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
         server.shutdown()
+        server.server_close()
 
 if __name__=='__main__': main()

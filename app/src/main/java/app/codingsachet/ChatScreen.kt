@@ -75,7 +75,7 @@ import kotlinx.coroutines.launch
                             }
                         }
                     } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                         RichMarkdownMessage(shown, message.partial)
+                         RichMarkdownMessage(shown, message.partial, follow) { follow = it }
                     }
                 }
                 if ((state.session?.messageOffset ?: 0) + messages.size < (state.session?.totalMessages ?: 0)) item(key = "latest") {

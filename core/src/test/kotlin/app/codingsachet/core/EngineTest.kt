@@ -820,6 +820,31 @@ class EngineTest {
         assertEquals("disconnected", host.turnEvents.last()["status"]!!.jsonPrimitive.content)
         assertEquals(0, host.turnEvents.last()["deltaCount"]!!.jsonPrimitive.int)
     }
+    @Test fun eachObservedDeltaIsPublishedBeforeNextChunkAndCompletionEvenWithPersistenceBlocked() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        val observedAt = mutableListOf<Long>()
+        host.saveEntered = CompletableDeferred(); host.saveRelease = CompletableDeferred()
+        var expected = ""
+        try {
+            for (chunk in listOf("first ", "```kotlin\n", "x".repeat(17_000), "\n```\nlast")) {
+                expected += chunk
+                process.emit(buildJsonObject {
+                    put("method", "item/agentMessage/delta"); putJsonObject("params") { put("delta", chunk) }
+                }.toString())
+                waitForCondition { engine.state.value.session!!.messages.last().text == expected }
+                observedAt += System.nanoTime()
+                assertTrue(engine.state.value.busy)
+                assertTrue(engine.state.value.session!!.messages.last().partial)
+                assertNotEquals(expected, host.saved[engine.state.value.session!!.id]!!.messages.last().text)
+            }
+            assertTrue(observedAt.zipWithNext().all { (a, b) -> a <= b })
+        } finally { host.saveRelease!!.complete(Unit) }
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertEquals(expected, engine.state.value.session!!.messages.last().text)
+        assertEquals(expected, host.saved[engine.state.value.session!!.id]!!.messages.last().text)
+    }
     @Test fun streamCheckpointsAreBatchedAndCompletionFlushesFinalText() = fixture { engine, host, _ ->
         engine.send("hello"); val before = host.saves
         repeat(20) { host.processes.single().emit("""{"method":"item/agentMessage/delta","params":{"delta":"x"}}""") }

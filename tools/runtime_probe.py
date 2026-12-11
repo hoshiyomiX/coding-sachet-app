@@ -22,7 +22,7 @@ def prepare():
             binary.chmod(0o755)
     home = WORK / 'codex-home'; home.mkdir(exist_ok=True)
     # Match the APK installer: the code-mode helper must live beside Codex.
-    with tarfile.open(ROOT / 'app/src/main/assets/runtime/code-mode-host.bin') as tf:
+    with tarfile.open(ROOT / 'app/build/generated/runtime/arm64-v8a/standalone/assets/runtime/code-mode-host.bin') as tf:
         member = next(m for m in tf if m.isfile() and m.name == 'codex-code-mode-host-aarch64-unknown-linux-musl')
         helper = guest / 'usr/local/bin/codex-code-mode-host'
         with tf.extractfile(member) as source, helper.open('wb') as target: shutil.copyfileobj(source, target)

@@ -33,6 +33,17 @@ fun markdownBlocks(text: String): List<MarkdownBlock> {
 
 fun shouldFollowLatest(atBottom: Boolean, scrolling: Boolean): Boolean = atBottom && !scrolling
 
+data class ReplyPaging(val streaming: Boolean, val selected: Int? = null) {
+    private var lastShown = 0
+    fun resolve(count: Int, following: Boolean): Int {
+        lastShown = (if (streaming && selected == null && following) count - 1 else selected ?: lastShown)
+            .coerceIn(0, (count - 1).coerceAtLeast(0))
+        return lastShown
+    }
+    fun select(page: Int) = copy(selected = page)
+    fun resume() = copy(selected = null)
+}
+
 data class ComposerBudget(val composer: Float, val input: Float)
 fun composerBudget(viewport: Float): ComposerBudget {
     val height = minOf(238f, maxOf(156f, viewport.coerceAtLeast(0f) * .7f))

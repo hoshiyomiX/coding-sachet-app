@@ -3,6 +3,19 @@ package app.codingsachet.core
 import kotlin.test.*
 
 class ChatPresentationTest {
+    @Test fun streamingPagerFollowsTailAndPreservesManualSelectionThroughFinalParsing() {
+        var paging = ReplyPaging(streaming = true)
+        val text = "x".repeat(16_000) + "TAIL"
+        assertTrue(markdownTextWindow(text, paging.resolve(2, following = true)).text.contains("TAIL"))
+        assertEquals(1, paging.resolve(3, following = false), "manual scroll keeps the page already on screen")
+        paging = paging.select(0)
+        assertEquals(0, paging.resolve(3, following = false))
+        assertEquals(0, paging.resolve(4, following = false))
+        paging = paging.resume()
+        assertEquals(3, paging.resolve(4, following = true))
+        assertEquals(1, paging.resolve(2, following = true))
+        assertEquals(0, ReplyPaging(streaming = false).resolve(4, following = true))
+    }
     @Test fun inlineTripleBackticksNeverDisappear() {
         assertEquals("```echo hi```", markdownBlocks("```echo hi```").single().text)
         assertEquals("paragraph", markdownBlocks("```echo hi```").single().kind)
