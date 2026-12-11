@@ -1,5 +1,15 @@
 # Validation record
 
+## Standalone/minimal — pekerjaan distribusi aktif
+
+- Task 1–3 diterima: configured rootfs kedua ABI memiliki dua build identik, tool/payload smoke lulus, manifest v2 dan store verified cache tersedia. ARM64 rootfs SHA-256 `8a2c3d4a1ca5a0cfde509aca87fbb551805da069b69e68ee2f4dfbadca001cac`; x86_64 `8dba907d61be2dcc38841fdf8ee89f63978cd6e67d3940657217b5511965f1aa`.
+- Task 4–7 diimplementasikan; acceptance perangkat masih terbuka. Verifikasi terakhir Task 7: 190 tes core, 20 tes aplikasi per flavor, dan 79 tes tooling Python lulus. APK instrumentation memuat tes instalasi/staged probe, approval, Thinking, dan incremental rendering, tetapi belum dieksekusi: SDK lokal tidak menyediakan ADB. Tidak ada klaim bahwa UI/device atau bug buffering pengguna telah diterima.
+- Probe Codex 0.174.0/PRoot nyata mengamati tiga delta berbeda sebelum fixture diizinkan mengirim delta berikutnya/final. StateFlow diuji sebelum completion dengan persistence tertahan. Bukti ini membedakan transport/state dari frame Compose yang masih memerlukan perangkat.
+- Task 8 menambahkan gate anonymous HTTPS dengan fixture TLS nyata: 404, checksum salah, oversized, dan redirect downgrade ditolak; existing asset yang berbeda ditolak sebelum upload. URL resource aktual diperiksa anonim dan mengembalikan HTTP 404. Publikasi resource/APK belum dijalankan.
+- Matriks workflow menargetkan delapan APK, input bersama sekali per ABI, signature release cocok keystore, non-debuggable, dan mapping per flavor/ABI. Executor saat ini dipin ke Termux ARM64; runner Actions khusus masih harus diprovisikan dan diverifikasi, termasuk kompatibilitas runner/action Node. Workflow belum terbukti berjalan end-to-end. Build lokal dengan key sementara membuktikan packaging/signature, bukan signing distribusi.
+
+Gate akhir tetap memerlukan instalasi Android dalam UID aplikasi, seluruh tes Compose, setup standalone tanpa jaringan, minimal cold download/retry/cancellation/cache/repair, perpindahan flavor, provider dan sandbox yang sebenarnya, anonymous public resource sukses, delapan APK final, serta satu review independen seluruh branch. Merge/push belum dilakukan.
+
 ## Riwayat panjang, compaction native dan format jawaban — 9 Desember 2026
 
 - Verifikasi akhir setelah perbaikan review: **151 tes core dan 4 tes ProviderApi lulus**, tanpa failure/error/skip. `:core:test :app:testDebugUnitTest :app:compileDebugKotlin :app:assembleRelease --offline` berhasil dalam 5 menit 5 detik (80 task, 15 dieksekusi), termasuk R8/resource shrinking. APK fixture unsigned berukuran 2.980.795 byte, mapping R8 31.351.754 byte. Fixture tidak berisi assets runtime distribusi; hasil ini membuktikan build, bukan instalasi atau acceptance perangkat. Lisensi CommonMark/autolink pada APK identik dengan sumber.
