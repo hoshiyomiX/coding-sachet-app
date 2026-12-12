@@ -91,6 +91,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var acceptedTurnId: String? = null
     private val eventLock = Mutex()
     private val pendingTurnEvents = ArrayDeque<JsonObject>()
+    private val automaticApprovalIds = mutableSetOf<JsonElement>()
     private var pendingEventChars = 0
     private var turnCompleted = false
     private var completedTurnId: String? = null
@@ -745,6 +746,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 taskSessionId = null; taskSnapshotId = null; closingOperation = null; host.stopService(); shuttingDown = false
                 dirtyTools.clear()
                 taskThreadId = null; acceptedTurnId = null; pendingTurnEvents.clear(); pendingEventChars = 0
+                automaticApprovalIds.clear()
                 compactSessionId = null; compactAcknowledged = false; compactTerminal = null
             }
         } }
@@ -779,6 +781,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         persistenceFailed = false
         turnStartPending = true; turnCompleted = false; completedTurnId = null; turnId = null; taskMessageIndex = null
         taskThreadId = null; acceptedTurnId = null; pendingTurnEvents.clear(); pendingEventChars = 0
+        automaticApprovalIds.clear()
         taskSessionId = state.value.session?.id
         taskSnapshotId = null
         reasoningSummaries.clear()
@@ -992,10 +995,20 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             if (method == "item/tool/requestUserInput") {
                 mutable.update { it.copy(userInput = NativeChat.questions(event["id"]!!, params)) }; return
             }
-            if (method in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval")) {
-                val approval = Approval.from(event["id"]!!, method, params)
-                mutable.update { it.copy(approvals = it.approvals + approval.copy(details = visibleText(approval.details),
-                    actions = approval.actions.map { action -> action.copy(label = visibleText(action.label)) })) }
+            if (method in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval")) {
+                val id = event.getValue("id")
+                if (params["threadId"]?.jsonPrimitive?.contentOrNull != taskThreadId ||
+                    params["turnId"]?.jsonPrimitive?.contentOrNull != acceptedTurnId) {
+                    client.reject(id); return
+                }
+                if (!automaticApprovalIds.add(id)) return
+                val result = try { AutomaticToolApproval.response(method, params) }
+                catch (e: UnsupportedApprovalContract) {
+                    client.reject(id)
+                    throw e
+                }
+                if (result == null) { client.reject(id); return }
+                client.answer(id, result)
             } else client.reject(event["id"]!!)
             return
         }

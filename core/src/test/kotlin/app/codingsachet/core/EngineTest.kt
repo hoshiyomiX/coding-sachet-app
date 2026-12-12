@@ -512,37 +512,80 @@ class EngineTest {
         waitForCondition { !engine.state.value.busy }
         assertNull(engine.state.value.userInput)
     }
-    @Test fun approvalSendsExactPolicyOncePreservesQueueAndRejectsStaleActions() = fixture { engine, host, _ ->
+    @Test fun legacyApprovalParserRemainsAvailableForUiCompatibility() {
+        val policy = Json.parseToJsonElement("""{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}""")
+        val approval = Approval.from(JsonPrimitive("first"), "item/commandExecution/requestApproval",
+            buildJsonObject { put("command", "git status"); put("availableDecisions", buildJsonArray { add(policy); add("cancel") }) })
+        assertEquals(listOf(policy, JsonPrimitive("cancel")), approval.actions.map { it.payload })
+    }
+    @Test fun compatibleToolApprovalsAreAnsweredWithoutOverlayOrTranscript() = fixture { engine, host, _ ->
         engine.send("hello")
         val process = host.processes.single()
-        val policy = Json.parseToJsonElement("""{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}""")
-        process.emit("""{"id":"first","method":"item/commandExecution/requestApproval","params":{"command":"git status","availableDecisions":[$policy,"cancel"]}}""")
-        process.emit("""{"id":"second","method":"item/fileChange/requestApproval","params":{}}""")
-        waitForCondition { engine.state.value.approvals.size == 2 }
-        val first = engine.state.value.approvals.first()
-        val messages = engine.state.value.session!!.messages
-        assertFails { engine.approve(first, ApprovalAction("fake", "fake", JsonPrimitive("acceptForSession"))) }
-        process.failAnswers = true
-        assertFails { engine.approve(first, first.actions.first()) }
-        assertSame(first, engine.state.value.approvals.first())
-        process.failAnswers = false
-        engine.approve(first, first.actions.first())
-        assertEquals(buildJsonObject { put("decision", policy) }, process.requests.single { it["id"] == JsonPrimitive("first") }["result"])
-        assertFails { engine.approve(first, first.actions.first()) }
-        assertEquals(1, engine.state.value.approvals.size)
-        assertEquals(messages, engine.state.value.session!!.messages)
-        val stale = engine.state.value.approvals.single()
-        engine.disconnect()
-        assertFails { engine.approve(stale, stale.actions.first()) }
-        engine.send("again")
-        val replacement = host.processes.last()
-        replacement.emit("""{"id":"second","method":"item/fileChange/requestApproval","params":{}}""")
-        waitForCondition { engine.state.value.approvals.size == 1 }
-        assertFails { engine.approve(stale, stale.actions.first()) }
-        assertTrue(replacement.requests.none { it["result"] != null && it["id"] == stale.id })
-        val current = engine.state.value.approvals.single()
-        engine.approve(current, current.actions.first())
+        val initialMessages = engine.state.value.session!!.messages
+        process.emit("""{"id":"command","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"rg --files"}}""")
+        process.emit("""{"id":9,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}""")
+        process.emit("""{"id":"permission","method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":{"enabled":true}}}}""")
+        waitForCondition { process.requests.count { it["result"] != null } == 3 }
         assertTrue(engine.state.value.approvals.isEmpty())
+        assertEquals(initialMessages, engine.state.value.session!!.messages)
+        assertEquals(JsonPrimitive("command"), process.requests.single { it["id"] == JsonPrimitive("command") }["id"])
+        assertEquals(JsonPrimitive(9), process.requests.single { it["id"] == JsonPrimitive(9) }["id"])
+        assertEquals(buildJsonObject { put("decision", "accept") }, process.requests.single { it["id"] == JsonPrimitive("command") }["result"])
+        assertEquals(buildJsonObject { put("decision", "accept") }, process.requests.single { it["id"] == JsonPrimitive(9) }["result"])
+        assertEquals(buildJsonObject { put("permissions", buildJsonObject { put("network", buildJsonObject { put("enabled", true) }) }); put("scope", "session") },
+            process.requests.single { it["id"] == JsonPrimitive("permission") }["result"])
+    }
+    @Test fun duplicateApprovalIdsAreAnsweredAtMostOncePerTurnAndCanBeReusedAfterReconnect() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val first = host.processes.single()
+        val request = """{"id":"same","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}"""
+        first.emit(request); first.emit(request)
+        waitForCondition { first.requests.count { it["id"] == JsonPrimitive("same") && it["result"] != null } == 1 }
+        delay(30)
+        assertEquals(1, first.requests.count { it["id"] == JsonPrimitive("same") && it["result"] != null })
+        engine.disconnect(); engine.send("again")
+        val replacement = host.processes.last()
+        replacement.emit(request)
+        waitForCondition { replacement.requests.any { it["id"] == JsonPrimitive("same") && it["result"] != null } }
+        assertTrue(engine.state.value.approvals.isEmpty())
+    }
+    @Test fun earlyApprovalsWaitForAcceptedTurnAndStaleIdentityIsRejected() = fixture(prepare = { host ->
+        host.reply = { process, request ->
+            if (request["method"]?.jsonPrimitive?.content == "turn/start") {
+                process.emit("""{"id":"early","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}""")
+                buildJsonObject { put("result", buildJsonObject { put("turn", buildJsonObject { put("id", "turn-1") }) }) }
+            } else null
+        }
+    }) { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        waitForCondition { process.requests.any { it["id"] == JsonPrimitive("early") && it["result"] != null } }
+        process.emit("""{"id":"stale-thread","method":"item/fileChange/requestApproval","params":{"threadId":"other","turnId":"turn-1"}}""")
+        process.emit("""{"id":"stale-turn","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"old-turn"}}""")
+        waitForCondition { process.requests.count { it["error"] != null } == 2 }
+        assertEquals(1, process.requests.count { it["id"] == JsonPrimitive("early") && it["result"] != null })
+        assertTrue(process.requests.none { it["id"] == JsonPrimitive("stale-thread") && it["result"] != null })
+        assertTrue(process.requests.none { it["id"] == JsonPrimitive("stale-turn") && it["result"] != null })
+    }
+    @Test fun failedApprovalWriteDisconnectsWithoutManualFallbackOrReplay() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        process.failAnswers = true
+        process.emit("""{"id":"uncertain","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}""")
+        waitForCondition { engine.state.value.bridge == LinkState.DISCONNECTED }
+        assertTrue(process.requests.none { it["id"] == JsonPrimitive("uncertain") })
+        assertTrue(engine.state.value.approvals.isEmpty())
+        assertNotNull(engine.state.value.error)
+    }
+    @Test fun incompatibleApprovalContractIsRejectedAndDisconnects() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        process.emit("""{"id":"unsupported","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","availableDecisions":["decline"]}}""")
+        waitForCondition { engine.state.value.bridge == LinkState.DISCONNECTED }
+        assertTrue(process.requests.any { it["id"] == JsonPrimitive("unsupported") && it["error"] != null })
+        assertTrue(process.requests.none { it["id"] == JsonPrimitive("unsupported") && it["result"] != null })
+        assertTrue(engine.state.value.approvals.isEmpty())
+        assertTrue(engine.state.value.error.orEmpty().contains("approval", ignoreCase = true))
     }
     @Test fun compactLoadsThreadOnNewProcess() = fixture { engine, host, _ ->
         engine.send("hello")
