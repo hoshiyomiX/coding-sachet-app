@@ -100,6 +100,9 @@ class TestHost : EngineHost {
     var toolsLaunchEntered: CountDownLatch? = null
     var toolsLaunchRelease: CountDownLatch? = null
     var toolsCommand: List<String>? = null
+    var runtimeAccess = RuntimeAccess()
+    var runtimeAccessCalls = 0
+    var accessAtLaunch: RuntimeAccess? = null
     var saveEntered: CompletableDeferred<Unit>? = null
     var saveRelease: CompletableDeferred<Unit>? = null
     var foreground = false
@@ -122,6 +125,10 @@ class TestHost : EngineHost {
     override suspend fun snapshotReferences() = saved.values.mapNotNull { it.snapshot }.toSet()
     var health: RuntimeHealth? = RuntimeHealth(true, false, sandboxReason = "Operation not permitted")
     override suspend fun inspectRuntime() = health
+    override suspend fun prepareRuntimeAccess(retryRoot: Boolean): RuntimeAccess {
+        runtimeAccessCalls++
+        return runtimeAccess
+    }
     override suspend fun install(progress: (RuntimeSetupProgress) -> Unit, repair: Boolean) {
         installCalls++
         progress(RuntimeSetupProgress(RuntimeSetupStage.Acquiring, "rootfs.bin", 50, 100))
@@ -133,6 +140,7 @@ class TestHost : EngineHost {
     override fun foreground(active: Boolean) { foreground = true; workEvents += active }
     override fun stopService() { foreground = false; workEvents += false }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
+        accessAtLaunch = runtimeAccess
         if (command.firstOrNull() == "/bin/sh") {
             toolsInstallCalls++
             toolsCommand = command
@@ -658,6 +666,17 @@ class EngineTest {
         assertEquals(LinkState.DISCONNECTED, engine.state.value.bridge)
         assertTrue(host.processes.flatMap { it.requests }.none { it["method"]?.jsonPrimitive?.content == "turn/start" })
         engine.newChat("other"); assertEquals("other", engine.state.value.session?.project)
+    }
+    @Test fun runtimeAccessIsPreparedBeforeLaunchAndCanBeRetriedWhileIdle() = fixture { engine, host, _ ->
+        host.runtimeAccess = RuntimeAccess(RuntimePrivilege.APP_UID, RootStatus.GRANTED, "host uid verified")
+        engine.connect()
+        assertEquals(1, host.runtimeAccessCalls)
+        assertEquals(RootStatus.GRANTED, engine.state.value.runtimeAccess.rootStatus)
+        assertEquals(RootStatus.GRANTED, host.accessAtLaunch?.rootStatus)
+        host.runtimeAccess = RuntimeAccess(RuntimePrivilege.APP_UID, RootStatus.DENIED, "su denied")
+        engine.refreshRuntimeAccess(retryRoot = true)
+        assertEquals(2, host.runtimeAccessCalls)
+        assertEquals(RootStatus.DENIED, engine.state.value.runtimeAccess.rootStatus)
     }
     @Test fun failedNextSnapshotCannotAdoptManualEditsAsThePreviousBaseline() = fixture { engine, host, dir ->
         val file = File(engine.workspace.project("demo"), "tracked").apply { writeText("original") }

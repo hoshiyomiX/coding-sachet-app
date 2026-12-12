@@ -15,6 +15,8 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     private val stores = Stores(context)
     private val installer = RuntimeInstaller(context)
     private val runtime = ProotRuntime(context, installer)
+    private val rootAccess = RootAccessManager(latch = stores)
+    @Volatile private var access = RuntimeAccess()
     override val ready get() = installer.ready
     override val availableBytes get() = context.filesDir.usableSpace
     override suspend fun provider() = stores.provider().also { AppDiagnostics.registerSecret(it.second) }
@@ -39,6 +41,8 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
         check(installer.ready) { "Runtime belum siap" }
         RuntimeProbe(context, installer).inspect()
     }
+    override suspend fun prepareRuntimeAccess(retryRoot: Boolean): RuntimeAccess = rootAccess.resolve(retryRoot).access.also { access = it }
+    override fun currentRuntimeAccess(): RuntimeAccess = access
     override fun launch(project: File, provider: Provider, key: String, command: List<String>) = runtime.launch(project, provider, key, command)
     override fun terminateProcess(process: Process) = runtime.terminate(process)
     override fun foreground(active: Boolean) { context.startForegroundService(Intent(context, RuntimeService::class.java).setAction(if (active) "ACTIVE" else "IDLE")) }

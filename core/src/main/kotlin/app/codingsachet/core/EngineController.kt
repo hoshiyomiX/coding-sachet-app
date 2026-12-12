@@ -14,6 +14,7 @@ data class AppState(
     val bridge: LinkState = LinkState.UNKNOWN, val providerLink: LinkState = LinkState.UNKNOWN,
     val busy: Boolean = false, val metadataLoading: Boolean = false, val runtimeReady: Boolean = false,
     val runtimeHealth: RuntimeHealth? = null,
+    val runtimeAccess: RuntimeAccess = RuntimeAccess(),
     val activity: List<Activity> = emptyList(), val approvals: List<Approval> = emptyList(),
     val error: String? = null, val info: String = "", val lastEvent: Long? = null,
     val nativeModels: List<NativeModel> = emptyList(), val nativeModes: Set<String> = emptySet(),
@@ -53,6 +54,8 @@ interface EngineHost {
     suspend fun snapshotReferences(): Set<String>
     suspend fun install(progress: (RuntimeSetupProgress) -> Unit, repair: Boolean = false)
     suspend fun inspectRuntime(): RuntimeHealth? = null
+    suspend fun prepareRuntimeAccess(retryRoot: Boolean = false): RuntimeAccess = RuntimeAccess()
+    fun currentRuntimeAccess(): RuntimeAccess = RuntimeAccess()
     fun maintenanceDirectory(): File? = null
     fun launch(project: File, provider: Provider, key: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process
     fun terminateProcess(process: Process) { process.destroyForcibly() }
@@ -297,6 +300,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun install() = idleMutation { installOperation(false) }
     suspend fun setupTools() = idleMutation { installOperation(true) }
+    suspend fun refreshRuntimeAccess(retryRoot: Boolean = false) = idleMutation {
+        val access = host.prepareRuntimeAccess(retryRoot)
+        mutable.update { it.copy(runtimeAccess = access) }
+    }
     private fun setupProgress(progress: RuntimeSetupProgress) {
         mutable.update { it.copy(runtimeSetup = progress, runtimeProgress = progress.display()) }
     }
@@ -677,6 +684,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         val provider = state.value.provider; provider.config()
         host.foreground(true)
         mutable.update { it.copy(bridge = LinkState.CHECKING, providerLink = LinkState.UNKNOWN) }
+        val access = host.prepareRuntimeAccess(false)
+        mutable.update { it.copy(runtimeAccess = access) }
         val epoch = generation
         var launched: Process? = null
         val process = try {

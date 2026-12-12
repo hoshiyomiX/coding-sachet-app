@@ -8,6 +8,7 @@ import android.util.Base64
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import app.codingsachet.core.*
+import app.codingsachet.runtime.RootLatchStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -20,11 +21,12 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 private val Context.settings by preferencesDataStore("provider")
-class Stores(private val context: Context) {
+class Stores(private val context: Context) : RootLatchStore {
     private val base = stringPreferencesKey("baseUrl")
     private val model = stringPreferencesKey("model")
     private val secret = stringPreferencesKey("encryptedKey")
     private val appearance = stringPreferencesKey("appearance")
+    private val rootLatch = stringPreferencesKey("rootProbeLatch")
     val appearanceFlow = context.settings.data.map { it[appearance] ?: "system" }
     suspend fun saveAppearance(value: String) {
         require(value in setOf("system", "light", "dark"))
@@ -65,6 +67,14 @@ class Stores(private val context: Context) {
         context.settings.edit {
             val retained = valid.withLegacyModel(it[model].orEmpty())
             it[base] = retained.baseUrl; it[model] = retained.model; it[secret] = encrypted
+        }
+    }
+    override suspend fun read(): RootStatus? = context.settings.data.first()[rootLatch]?.let { value ->
+        runCatching { RootStatus.valueOf(value) }.getOrNull()?.takeIf { it in setOf(RootStatus.DENIED, RootStatus.TIMED_OUT) }
+    }
+    override suspend fun write(status: RootStatus?) {
+        context.settings.edit { preferences ->
+            if (status == null) preferences.remove(rootLatch) else preferences[rootLatch] = status.name
         }
     }
     suspend fun save(session: ChatSession) { commit(session) }
