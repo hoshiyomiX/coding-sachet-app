@@ -239,7 +239,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         try {
             ensureConnected()
             val client = rpc ?: error("Bridge terputus")
-            client.request("thread/resume", buildJsonObject { put("threadId", thread); put("cwd", "/workspace") })
+            client.request("thread/resume", buildJsonObject {
+                put("threadId", thread); put("cwd", "/workspace")
+                CodexExecutionPolicy.threadOverrides().forEach { (key, value) -> put(key, value) }
+            })
             val original = NativeThreads.turnIds(client, thread)
             storeSession(session.copy(pendingCompaction = PendingCompaction(thread, original),
                 compaction = CompactionState("requested")))
@@ -553,7 +556,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             // Revert requires a loaded thread even though turns/list can read unloaded history.
             client.request("thread/resume", buildJsonObject {
                 put("threadId", session.threadId); put("cwd", "/workspace")
-                put("sandbox", "workspace-write"); put("approvalPolicy", "on-request")
+                CodexExecutionPolicy.threadOverrides().forEach { (key, value) -> put(key, value) }
             })
             val ids = NativeThreads.turnIds(client, session.threadId!!)
             val target = session.messages[messageIndex].nativeTurnId!!
@@ -801,14 +804,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             val thread = if (session.threadId == null) {
                 client.request("thread/start", buildJsonObject {
                     (session.selectedModel ?: state.value.provider.model.takeIf { it.isNotBlank() })?.let { put("model", it) }; put("cwd", "/workspace")
-                    put("approvalPolicy", "on-request"); put("sandbox", if (verification) "read-only" else "workspace-write")
+                    CodexExecutionPolicy.threadOverrides().forEach { (key, value) -> put(key, value) }
                 }).jsonObject["thread"]!!.jsonObject["id"]!!.jsonPrimitive.content
             } else {
                 try {
                     client.request("thread/resume", buildJsonObject {
                         put("threadId", session.threadId!!); put("cwd", "/workspace")
-                        put("sandbox", if (verification) "read-only" else "workspace-write")
-                        put("approvalPolicy", "on-request")
+                        CodexExecutionPolicy.threadOverrides().forEach { (key, value) -> put(key, value) }
                     })
                 } catch (e: RpcFailure) {
                     if (e.message.orEmpty().let { it.contains("no rollout found", ignoreCase = true) || it.contains("thread not found", ignoreCase = true) }) {
@@ -828,6 +830,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     require(session.mode == null || session.mode in state.value.nativeModes) { "Mode native belum tersedia" }
                     NativeChat.turnSettings(metadata, session.effort, session.mode).forEach { (key, value) -> put(key, value) }
                 }
+                CodexExecutionPolicy.turnOverrides().forEach { (key, value) -> put(key, value) }
                 putJsonArray("input") { addJsonObject { put("type", "text"); put("text", text); putJsonArray("text_elements") {} } }
             })
             if (rpc !== client || state.value.session?.id != session.id) return@coroutineScope

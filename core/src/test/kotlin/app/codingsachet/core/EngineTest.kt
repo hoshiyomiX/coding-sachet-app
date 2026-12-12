@@ -347,6 +347,78 @@ class EngineTest {
         assertEquals("plan", request["collaborationMode"]!!.jsonObject["mode"]!!.jsonPrimitive.content)
         assertEquals(JsonNull, request["collaborationMode"]!!.jsonObject["settings"]!!.jsonObject["developer_instructions"])
     }
+    @Test fun newAndResumedThreadsUseFullAccess() = fixture { engine, host, _ ->
+        engine.send("new thread")
+        var process = host.processes.last()
+        var start = process.requests.single { it["method"]?.jsonPrimitive?.content == "thread/start" }["params"]!!.jsonObject
+        var turn = process.requests.single { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", start["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("danger-full-access", start["sandbox"]?.jsonPrimitive?.content)
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+
+        val existing = ChatSession("legacy-thread", "demo", threadId = "thread-legacy")
+        host.saved[existing.id] = existing
+        engine.select(existing)
+        engine.send("resume legacy", verification = true)
+        process = host.processes.last()
+        val resume = process.requests.single { it["method"]?.jsonPrimitive?.content == "thread/resume" }["params"]!!.jsonObject
+        turn = process.requests.last { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", resume["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("danger-full-access", resume["sandbox"]?.jsonPrimitive?.content)
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+    }
+    @Test fun editResendUsesFullAccess() = fixture(prepare = { host ->
+        host.reply = { _, request -> when (request["method"]?.jsonPrimitive?.content) {
+            "thread/turns/list" -> buildJsonObject { put("result", buildJsonObject {
+                putJsonArray("data") { addJsonObject { put("id", "turn-0"); put("status", "completed") } }
+                put("nextCursor", JsonNull)
+            }) }
+            "thread/revert" -> buildJsonObject { put("result", buildJsonObject {
+                put("thread", buildJsonObject { put("id", "thread-legacy") })
+            }) }
+            else -> null
+        } }
+    }) { engine, host, _ ->
+        val existing = ChatSession("legacy-thread", "demo", threadId = "thread-legacy", messages = listOf(
+            Message("user", "old prompt", nativeTurnId = "turn-0", nativeThreadId = "thread-legacy", turnCompleted = true)
+        ))
+        host.saved[existing.id] = existing
+        engine.select(existing)
+        engine.editAndResend(0, "edited prompt", confirmed = true)
+        val process = host.processes.last()
+        val resumes = process.requests.filter { it["method"]?.jsonPrimitive?.content == "thread/resume" }
+        assertEquals(2, resumes.size)
+        resumes.forEach { request ->
+            val params = request["params"]!!.jsonObject
+            assertEquals("never", params["approvalPolicy"]?.jsonPrimitive?.content)
+            assertEquals("danger-full-access", params["sandbox"]?.jsonPrimitive?.content)
+        }
+        val turn = process.requests.single { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+    }
+    @Test fun planAndVerificationTurnsKeepFullAccess() = fixture(prepare = { it.nativeMetadata = true }) { engine, host, _ ->
+        engine.discoverNative()
+        engine.selectNative("native", "high", "plan")
+        engine.send("plan mode", verification = true)
+        var process = host.processes.last()
+        var turn = process.requests.single { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals("plan", turn["collaborationMode"]?.jsonObject?.get("mode")?.jsonPrimitive?.content)
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        engine.send("plan mode without verification", verification = false)
+        process = host.processes.last()
+        turn = process.requests.last { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals("plan", turn["collaborationMode"]?.jsonObject?.get("mode")?.jsonPrimitive?.content)
+    }
     @Test fun reasoningSummaryRedactsCredentialsSplitAcrossDeltas() = fixture { engine, host, _ ->
         engine.send("hello")
         val process = host.processes.single()
