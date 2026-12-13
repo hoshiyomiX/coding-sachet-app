@@ -1,0 +1,30 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fixture</title>
+<style>
+  body { background: #183054; font: 16px sans-serif; margin: 16px }
+  main { min-height: 90vh; background: white; padding: 16px; overflow-wrap: anywhere }
+  form { display: flex; gap: 8px; margin-block: 12px }
+  input { flex: 1; min-width: 0 }
+  button, input { font: inherit; padding: 8px }
+  @media(max-width: 380px) { form { flex-direction: column } }
+</style>
+<main>
+  <a href="/about">About</a>
+  <h1>Count 0</h1>
+  <button hidden>Increment</button>
+  <form><input aria-label="Message"><button>Submit</button></form>
+  <output></output>
+</main>
+<script>
+  const button = document.querySelector('button');
+  let count = 0;
+  setTimeout(() => {
+    button.onclick = () => document.querySelector('h1').textContent = 'Count ' + ++count;
+    button.hidden = false;
+  }, 300);
+  document.querySelector('form').onsubmit = e => {
+    e.preventDefault();
+    document.querySelector('output').textContent = document.querySelector('input').value;
+  };
+</script>

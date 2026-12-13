@@ -23,6 +23,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.codingsachet.core.*
 import app.codingsachet.data.Stores
+import app.codingsachet.browser.PreviewScreen
 import app.codingsachet.diagnostics.AppDiagnostics
 import kotlinx.coroutines.*
 
@@ -181,6 +182,7 @@ import kotlinx.coroutines.*
                 QuietControl("Pengaturan", modifier = Modifier.fillMaxWidth()) { openSettings("settings") }
             }
         }
+        PreviewScreen(engine.previewController)
     }
     if (projects) AppDialog("Proyek", { projects = false }) {
         navigationProjects(state.projects).forEach { project -> QuietControl(project, !state.busy, selected = project == state.selectedProject, modifier = Modifier.fillMaxWidth()) {

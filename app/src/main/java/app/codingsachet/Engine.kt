@@ -10,6 +10,7 @@ import app.codingsachet.data.*
 import app.codingsachet.runtime.*
 import app.codingsachet.diagnostics.AppDiagnostics
 import app.codingsachet.browser.PreviewController
+import app.codingsachet.core.browser.PreviewDevServer
 import java.io.File
 
 private class AndroidEngineHost(private val context: Context) : EngineHost {
@@ -67,7 +68,20 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
         val searchKey = stores.integrationSearchKey()?.also(AppDiagnostics::registerSecret)
         val effective = integration.copy(hasSearchKey = !searchKey.isNullOrBlank())
             .forRuntime(rootPrivilege = runtime.currentAccess().privilege == RuntimePrivilege.ROOT)
-        val browserEnvironment = if (effective.browser) previewController.bind(sessionId, project.name, project)
+        val browserEnvironment = if (effective.browser) previewController.bind(
+            sessionId, project.name, project,
+            devServerFactory = {
+                PreviewDevProcess(
+                    canStart = { runtime.currentAccess().privilege == RuntimePrivilege.APP_UID },
+                    launch = { port ->
+                        runtime.launchGuest(installer.rootfs, project, Provider(), "", listOf(
+                            "/usr/bin/npm", "run", "dev", "--", "--host", "127.0.0.1", "--port", port.toString(), "--strictPort"
+                        ))
+                    },
+                    terminate = runtime::terminate
+                ).start()
+            }
+        )
             else emptyMap<String, String>().also { previewController.close() }
         return runtime.launch(project, provider, key, command, effective,
             effective.launchEnvironment(searchKey, browserEnvironment))
