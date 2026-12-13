@@ -11,6 +11,7 @@ data class NativeModel(val model: String, val label: String, val efforts: List<S
     val outputTruncated: Boolean = false, val totalOutputChars: Long = 0,
     val executionPrivilege: RuntimePrivilege? = null,
     val outputKind: ToolOutputKind = ToolOutputKind.Unknown,
+    val sourceLabel: String? = null,
     @Transient val pendingOutput: String = "")
 data class NativeQuestion(val id: String, val header: String, val question: String, val options: List<String>, val secret: Boolean)
 data class NativeInput(val id: JsonElement, val questions: List<NativeQuestion>)
@@ -51,6 +52,7 @@ object NativeChat {
         val tool = boundedOutput((old ?: NativeTool(id, kind, title, status)).copy(title = sanitize(title, secret).take(1000), status = status,
             exitCode = item["exitCode"]?.jsonPrimitive?.intOrNull ?: old?.exitCode,
             durationMs = item["durationMs"]?.jsonPrimitive?.longOrNull ?: old?.durationMs,
+            sourceLabel = activitySourceLabel(item) ?: old?.sourceLabel,
             outputKind = if (output == null) old?.outputKind ?: projection.kind else projection.kind),
             output ?: old?.let { it.output + it.pendingOutput }.orEmpty(), secret, status != "inProgress", output != null)
         return (if (old == null) previous + tool else previous.map { if (it.id == id) tool else it }).takeLast(100)

@@ -58,6 +58,21 @@ class NativeChatTest {
         val mcp = NativeChat.item(emptyList(), obj("""{"id":"m","type":"mcpToolCall","status":"completed","result":{"content":[],"structuredContent":{"value":"MCP_MARKER"}}}""")).single()
         assertTrue(mcp.output.contains("MCP_MARKER"))
     }
+    @Test fun activitySourceIsExplicitWithoutPersistingNativeQuery() {
+        fun source(item: String): String? {
+            val tool = NativeChat.item(emptyList(), obj(item)).single()
+            return Json.encodeToJsonElement(NativeTool.serializer(), tool).jsonObject["sourceLabel"]
+                ?.jsonPrimitive?.contentOrNull
+        }
+        assertEquals("Native · belum terverifikasi", source("""{"id":"native","type":"webSearch","query":"PRIVATE_QUERY","results":null}"""))
+        assertEquals("Native · belum terverifikasi", source("""{"id":"native-invalid","type":"webSearch","results":"not-an-array"}"""))
+        assertEquals("Native", source("""{"id":"native-result","type":"webSearch","results":[{"title":"PUBLIC_RESULT"}]}"""))
+        assertEquals("MCP · Brave", source("""{"id":"search","type":"mcpToolCall","server":"sachet_research","tool":"search_web","arguments":{"query":"PRIVATE_QUERY"},"result":{"content":[{"type":"text","text":"{\"source\":\"Brave\"}"}]}}"""))
+        assertEquals("HTTPS · MCP", source("""{"id":"read","type":"mcpToolCall","server":"sachet_research","tool":"read_page","result":{"content":[{"type":"text","text":"{\"source\":\"HTTPS\"}"}]}}"""))
+        assertEquals("Browser", source("""{"id":"browser","type":"mcpToolCall","server":"sachet_browser","tool":"browser_open","result":{"content":[]}}"""))
+        assertFalse(Json.encodeToString(NativeTool.serializer(), NativeChat.item(emptyList(), obj("""{"id":"native","type":"webSearch","query":"PRIVATE_QUERY","results":null}""")).single()).contains("PRIVATE_QUERY"))
+        assertEquals("Sumber: Native · belum terverifikasi", toolSourceLine(NativeTool("native", "webSearch", "search", "completed", sourceLabel = "Native · belum terverifikasi")))
+    }
     @Test fun terminalCommandUsesRecordedPrivilege() {
         val tool = NativeTool("command", "commandExecution", "id", "inProgress")
         assertEquals("$ id", terminalCommandLine(tool.copy(executionPrivilege = RuntimePrivilege.APP_UID)))

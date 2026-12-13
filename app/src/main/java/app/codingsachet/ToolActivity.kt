@@ -44,6 +44,7 @@ import app.codingsachet.core.*
         selected?.let { tool -> AppDialog("Aktivitas tool", { selected = null }) {
             Label(tool.title)
             Label(listOfNotNull(tool.status, tool.exitCode?.let { "Exit $it" }, tool.durationMs?.let { "$it ms" }).joinToString(" · "), color = Muted, size = 12)
+            toolSourceLine(tool)?.let { Label(it, color = Muted, size = 12) }
             if (tool.outputTruncated) Label("Output terpotong · menampilkan bagian akhir dari ${tool.totalOutputChars} karakter diterima", color = Muted, size = 12)
             SelectionContainer(Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())) {
                 Label(tool.output.ifEmpty { toolOutputPlaceholder(tool) }, mono = true, size = 12)
