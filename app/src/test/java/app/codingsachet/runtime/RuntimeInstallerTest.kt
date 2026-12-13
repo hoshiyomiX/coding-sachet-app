@@ -137,6 +137,32 @@ class RuntimeInstallerTest {
                 "usr/share/doc/node/LICENSE", "usr/lib/coding-sachet/probe.py", "usr/lib/coding-sachet/mcp/research.py", "usr/lib/coding-sachet/mcp/browser.py",
                 "etc/ssl/certs/ca-certificates.crt", "usr/share/coding-sachet/packages.json", "var/lib/dpkg/status"), id) to payloads
     }
+    @Test fun acquisitionCountsPreparedArchivesOnce() = fixture { root ->
+        val (manifest, payloads) = bundle(root)
+        val lastResource = manifest.resources.last()
+        val store = object : RuntimeResourceStore {
+            override suspend fun acquire(resource: RuntimeResource, progress: (Long, Long) -> Unit): File {
+                if (resource == lastResource) {
+                    progress(0L, resource.sizeBytes)
+                    progress(resource.sizeBytes / 2, resource.sizeBytes)
+                }
+                progress(resource.sizeBytes, resource.sizeBytes)
+                return payloads.getValue(resource.name)
+            }
+        }
+        val installer = RuntimeInstallation(File(root, "runtime"), manifest, store, { Long.MAX_VALUE }, { true }) {
+            RuntimeHealth(true, false, frontendReady = true)
+        }
+        val events = mutableListOf<RuntimeSetupProgress>()
+        installer.install({ events += it })
+        val acquisitions = events.filter { it.stage == RuntimeSetupStage.Acquiring }
+        val sizes = manifest.resources.map { it.sizeBytes }
+        val cached = sizes.take(2).sum()
+        assertEquals(listOf(sizes.first(), cached, cached, cached + sizes.last() / 2, sizes.sum()),
+            acquisitions.map { it.bytesDone })
+        assertTrue(acquisitions.all { it.totalBytes == sizes.sum() })
+    }
+
     @Test fun installationUsesEitherSourceWithoutProjectAndWritesReadyOnlyAfterProbe() = fixture { root ->
         val (manifest, payloads) = bundle(root)
         for (source in listOf("standalone", "minimal")) {

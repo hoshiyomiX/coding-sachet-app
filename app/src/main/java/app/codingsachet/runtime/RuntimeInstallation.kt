@@ -35,12 +35,16 @@ internal class RuntimeInstallation(
                 val required = Math.addExact(Math.addExact(expanded, missing), 100L * 1024 * 1024)
                 check(availableBytes() >= required) { "Storage tidak cukup: perlu $required byte untuk staging dan cadangan 100 MiB" }
                 staging = File(home, "staging").apply { check(deleteRecursively()); check(mkdirs()) }
+                val totalBytes = manifest.resources.fold(0L) { sum, resource -> Math.addExact(sum, resource.sizeBytes) }
+                var verifiedBytes = 0L
                 val archives = manifest.resources.associate { resource ->
-                    val file = store.acquire(resource) { done, total ->
-                        progress(RuntimeSetupProgress(RuntimeSetupStage.Acquiring, resource.name, done, total))
+                    val file = store.acquire(resource) { done, _ ->
+                        val acquiredBytes = verifiedBytes + done.coerceIn(0L, resource.sizeBytes)
+                        progress(RuntimeSetupProgress(RuntimeSetupStage.Acquiring, resource.name, acquiredBytes, totalBytes))
                     }
                     progress(RuntimeSetupProgress(RuntimeSetupStage.Verifying, resource.name))
                     check(verified(file, resource)) { "Checksum resource tidak sesuai: ${resource.name}" }
+                    verifiedBytes += resource.sizeBytes
                     resource.name to file
                 }
                 val guest = File(staging, "rootfs")
