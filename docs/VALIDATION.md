@@ -1,5 +1,18 @@
 # Validation record
 
+## Setup otomatis dan tab Plan/Build — 14 Desember 2026
+
+| Cakupan | Pemeriksaan |
+| --- | --- |
+| Progres runtime | Fixture installer mencakup dua arsip cache diikuti satu transfer. Progres dihitung dari total byte manifest. Tes engine menahan inspeksi akhir untuk memastikan status siap baru muncul setelah pemeriksaan selesai. |
+| Pemulihan setup | Tes engine mencakup percobaan ganda, pemulihan akses, kegagalan membaca pengaturan, pembatalan, dan redaksi pesan installer. |
+| Setup dan chat | Tes JVM mencakup presentasi setiap tahap pemasangan, anggaran tinggi composer saat ruang berkurang, kontras tautan pada kedua tema, serta pemisahan konfigurasi MCP tersimpan dan perubahan formulir. |
+| Gate lokal | 130 tes Python dengan satu skip, 282 tes core, dan 76 tes JVM per flavor. Kedua APK aplikasi dan kedua APK instrumentation ARM64 dirakit. Kedua APK aplikasi lulus `tools/verify_apk.py` untuk build #1. |
+| APK Minimal ARM64 debug | SHA-256 `bf0b74c0162150936db059c036f518638d4afce817d9aa73d576bcf5c7d56366`. |
+| APK Standalone ARM64 debug | SHA-256 `fc504c2f03c195608695c75815368176865796fc0fcf136559670eccace73f9e`. |
+| Penerimaan perangkat | Belum diuji. Pemasangan pertama, gesture coba lagi, fokus saat progres berubah, keyboard, rotasi, TalkBack, ukuran target sentuh, dan tampilan WebView perlu diamati pada perangkat. |
+| Eksekusi x86_64 dan layanan nyata | Belum diuji untuk revisi ini. |
+
 ## Verifikasi Task 6 — runtime, Node, dan browser — 13 Desember 2026
 
 Task 6 menggabungkan verifikasi source, fixture guest, runtime ARM64, APK kedua flavor, dan batas bukti eksternal. Bukti fixture, Termux, assembly, UID APK, dan layanan nyata dipisahkan agar hasil host tidak dibaca sebagai acceptance perangkat atau provider.

@@ -46,9 +46,7 @@ import kotlinx.coroutines.*
 
 @Composable private fun SachetShell(engine: Engine, stores: Stores, appearance: String) {
     val state by engine.state.collectAsStateWithLifecycle()
-    val runtimeActive = state.busy && state.runtimeSetup?.stage in setOf(RuntimeSetupStage.Acquiring,
-        RuntimeSetupStage.Verifying, RuntimeSetupStage.Extracting, RuntimeSetupStage.CheckingTools)
-    val showRuntimeSetup = !state.runtimeReady || runtimeActive || state.runtimeSetup?.stage in setOf(RuntimeSetupStage.Failed, RuntimeSetupStage.Cancelled)
+    val setup = setupPresentation(state, BuildConfig.RUNTIME_DISTRIBUTION == "minimal")
     var destination by rememberSaveable { mutableStateOf("chat") }
     var settings by rememberSaveable { mutableStateOf<String?>(null) }
     var drawer by rememberSaveable { mutableStateOf(false) }
@@ -98,23 +96,23 @@ import kotlinx.coroutines.*
         SinglePageFade(settings ?: destination, Modifier.fillMaxSize()) {
         when {
             state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Label("Memuat Coding Sachet…") }
-            !state.configured -> Column(Modifier.fillMaxSize()) {
-                SectionTitle("Coding Sachet")
-                if (state.error != null) {
-                    ErrorNotice(state.error, engine::clearError)
-                    Action("Coba lagi akses root", !state.busy) { engine.run { refreshRuntimeAccess(retryRoot = true) } }
+            state.startupIssue != null -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                val retryRoot = state.startupIssue == StartupIssue.RuntimeAccess
+                SectionTitle(if (retryRoot) "Pulihkan akses runtime" else "Muat ulang pengaturan")
+                ErrorNotice(state.error)
+                Action(if (retryRoot) "Coba lagi akses root" else "Muat ulang", !state.busy) {
+                    engine.run { refreshRuntimeAccess(retryRoot) }
                 }
-                if (showRuntimeSetup) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Label(state.runtimeProgress.ifBlank { if (state.busy) "Memasang runtime…" else "Runtime belum siap" }, color = Muted, size = 13)
-                    ErrorNotice(state.error, engine::clearError)
-                    Action("Coba lagi pemasangan runtime", !state.busy, accent = true) { engine.run { if (state.runtimeReady) setupTools() else install() } }
-                    if (runtimeActive) Action("Batalkan pemasangan") { engine.run { stop() } }
-                }
-                ProviderScreen(engine, state, Modifier.weight(1f)) { settings = null }
             }
+            !state.configured -> ProviderScreen(engine, state, Modifier.fillMaxSize(), firstRun = true) { settings = null }
             settings != null -> SettingsScreen(engine, state, settings!!, stores, appearance,
                 onPage = { settings = it }, onBack = { settings = if (settings == "settings") null else "settings" })
-            else -> Column(Modifier.fillMaxSize()) {
+            else -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                val hideChatHeader = destination == "chat" && state.session != null &&
+                    WindowInsets.ime.getBottom(LocalDensity.current) > 0 && maxHeight < 256.dp
+                Column(Modifier.fillMaxSize()) {
+                if (!hideChatHeader) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconControl("menu", "Buka navigasi") { drawer = true }
                     Column(Modifier.weight(1f)) {
@@ -124,21 +122,10 @@ import kotlinx.coroutines.*
                     StatusBadge(state) { openSettings("diagnostics") }
                     IconControl("more", "Menu percakapan", state.session != null) { menu = state.session }
                 }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                    listOf("chat" to "Chat", "files" to "Berkas", "changes" to "Perubahan").forEach { (key, label) ->
-                        QuietControl(label, selected = destination == key, modifier = Modifier.weight(1f)) { destination = key }
-                    }
-                }
+                ChatDestinations(destination) { destination = it }
                 Divider()
-                if (showRuntimeSetup) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Label(state.runtimeProgress.ifBlank { if (state.busy) "Memasang runtime…" else "Pasang runtime untuk mulai coding" }, Modifier.weight(1f), color = Muted, size = 12)
-                        QuietControl("Runtime") { openSettings("runtime") }
-                    }
-                    ErrorNotice(state.error, engine::clearError)
-                    if (runtimeActive) Action("Batalkan pemasangan") { engine.run { stop() } }
-                    else Action("Coba lagi", !state.busy) { engine.run { if (state.runtimeReady) setupTools() else install() } }
                 }
+                if (setup.showInChat) RuntimeSetupPanel(setup, compact = true)
                 if (state.session == null) Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     SectionTitle(if (state.selectedProject == null) "Pilih proyek untuk mulai" else "Belum ada chat di proyek ini")
                     Action(if (state.selectedProject == null) "Pilih atau buat proyek" else "Chat baru", accent = true) {
@@ -164,6 +151,7 @@ import kotlinx.coroutines.*
                             SelectionContainer(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Label(changes.ifBlank { "Tidak ada perubahan." }, mono = true, size = 12) }
                         }
                     }
+                }
                 }
             }
         }

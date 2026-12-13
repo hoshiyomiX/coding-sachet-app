@@ -77,10 +77,11 @@ data class CodePageSelections(private val pages: Map<String, Int> = emptyMap(), 
     fun resume() = CodePageSelections()
 }
 
-data class ComposerBudget(val composer: Float, val input: Float)
+data class ComposerBudget(val composer: Float, val input: Float, val padding: Float)
 fun composerBudget(viewport: Float): ComposerBudget {
-    val height = minOf(238f, maxOf(170f, viewport.coerceAtLeast(0f) * .7f))
-    return ComposerBudget(height, height - 130f)
+    val padding = ((viewport - 144f) / 14f).coerceIn(0f, 8f)
+    val input = (viewport - 224f).coerceIn(48f, 108f)
+    return ComposerBudget(96f + 3f * padding + input, input, padding)
 }
 
 /** Request-scoped, memory-only answers, independent of lazy item lifetime. */

@@ -94,7 +94,8 @@ private fun RichBlock.hasPagedCode(): Boolean = (kind == "code" && text.length >
 
 @Composable private fun ReplyInline(spans: List<MarkdownSpan>, headingLevel: Int = 0, alignment: TextAlign = TextAlign.Start) {
     val panel = Panel
-    val annotated = remember(spans, panel) { buildAnnotatedString {
+    val linkColor = LocalChatColors.current.link
+    val annotated = remember(spans, panel, linkColor) { buildAnnotatedString {
         spans.forEach { span ->
             val style = SpanStyle(fontWeight = if (span.bold) FontWeight.Bold else null,
                 fontStyle = if (span.italic) FontStyle.Italic else null,
@@ -103,7 +104,7 @@ private fun RichBlock.hasPagedCode(): Boolean = (kind == "code" && text.length >
                 textDecoration = if (span.strike) TextDecoration.LineThrough else null)
             withStyle(style) {
                 val link = span.link
-                if (link != null) withLink(LinkAnnotation.Url(link, TextLinkStyles(SpanStyle(color = Accent, textDecoration = TextDecoration.Underline)))) { append(span.text) }
+                if (link != null) withLink(LinkAnnotation.Url(link, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)))) { append(span.text) }
                 else append(span.text)
             }
         }

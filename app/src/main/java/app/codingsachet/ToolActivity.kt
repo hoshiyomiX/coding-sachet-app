@@ -28,18 +28,19 @@ import app.codingsachet.core.*
         }
         val count = state.toolCounts[turn] ?: live.size
         Column(Modifier.fillMaxWidth().border(1.dp, Border, RoundedCornerShape(12.dp)).padding(horizontal = 10.dp)) {
-            Label("Aktivitas · $count item" + if (summary.total > 0) " · ${summary.label}" else "", color = Muted, size = 12)
-                ErrorNotice(error)
-                if (page.before != null) QuietControl("Aktivitas sebelumnya") { before = page.before }
-                if (before != null) QuietControl("Aktivitas terbaru") { before = null }
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
-                    val current = live.associateBy { it.id }
-                    val tools = terminalTools(page.items, live, before == null)
-                    items(tools, key = { it.id }) { stored ->
-                        val tool = current[stored.id]?.takeIf { it.totalOutputChars >= stored.totalOutputChars } ?: stored
-                        TerminalToolRow(tool) { selected = tool }
-                    }
+            val detail = if (summary.total > 0) summary.label else "$count item"
+            Label("Aktivitas · $detail", color = Muted, size = 12)
+            ErrorNotice(error)
+            if (page.before != null) QuietControl("Aktivitas sebelumnya") { before = page.before }
+            if (before != null) QuietControl("Aktivitas terbaru") { before = null }
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                val current = live.associateBy { it.id }
+                val tools = terminalTools(page.items, live, before == null)
+                items(tools, key = { it.id }) { stored ->
+                    val tool = current[stored.id]?.takeIf { it.totalOutputChars >= stored.totalOutputChars } ?: stored
+                    TerminalToolRow(tool) { selected = tool }
                 }
+            }
         }
         selected?.let { tool -> AppDialog("Aktivitas tool", { selected = null }) {
             Label(tool.title)

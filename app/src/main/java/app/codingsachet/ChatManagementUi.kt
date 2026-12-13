@@ -1,6 +1,8 @@
 package app.codingsachet
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,12 +71,14 @@ import java.util.Date
 
 @Composable private fun HistoryRow(engine: Engine, state: AppState, session: ChatSession,
     open: (ChatSession) -> Unit, menu: (ChatSession) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    val active = session.id == state.session?.id
+    Row(if (active) Modifier.background(Panel, RoundedCornerShape(12.dp)) else Modifier,
+        verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            QuietControl(engine.visibleText(chatTitle(session)), !state.busy, selected = session.id == state.session?.id,
+            QuietControl(engine.visibleText(chatTitle(session)), !state.busy, selected = active,
                 modifier = Modifier.fillMaxWidth()) { open(session) }
             val time = if (session.lastActivityAt > 0) DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(session.lastActivityAt)) else "Belum ada aktivitas"
-            Label("${session.project} · $time", Modifier.padding(start = 8.dp), color = Muted, size = 11)
+            Label("${session.project} · $time", Modifier.padding(start = 8.dp), color = Muted, size = 12)
         }
         IconControl("more", "Opsi ${engine.visibleText(chatTitle(session))}", !state.busy) { menu(session) }
     }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 internal fun agentAccent(mode: String?, light: Boolean): Color = if (mode == "plan") {
@@ -19,11 +20,11 @@ internal fun agentAccent(mode: String?, light: Boolean): Color = if (mode == "pl
 internal val LocalAgentAccent = compositionLocalOf<Color?> { null }
 
 @Composable internal fun AgentComposerFrame(mode: String?, modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit) {
+    verticalPadding: Dp = 8.dp, content: @Composable ColumnScope.() -> Unit) {
     val target = agentAccent(mode, LocalChatColors.current == LightChatColors)
     val accent by animateColorAsState(target, tween(if (appMotionEnabled()) 180 else 0, easing = FastOutSlowInEasing), label = "Mode agent")
     CompositionLocalProvider(LocalAgentAccent provides accent) {
         Column(modifier.background(Elevated, RoundedCornerShape(24.dp))
-            .border(1.dp, accent, RoundedCornerShape(24.dp)).padding(horizontal = 8.dp, vertical = 9.dp), content = content)
+            .border(1.dp, accent, RoundedCornerShape(24.dp)).padding(horizontal = 8.dp, vertical = verticalPadding), content = content)
     }
 }

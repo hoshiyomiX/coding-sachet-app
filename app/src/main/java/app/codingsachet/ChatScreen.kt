@@ -44,10 +44,11 @@ import kotlinx.coroutines.launch
             list.scrollToItem(list.layoutInfo.totalItemsCount - 1)
     }
     BoxWithConstraints(modifier.fillMaxWidth()) {
-    val budget = composerBudget(maxHeight.value)
+    val viewportHeight = maxHeight
+    val budget = composerBudget(viewportHeight.value)
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.weight(1f).widthIn(max = 712.dp).fillMaxWidth()) {
-                if (messages.isEmpty() && !state.busy) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        if (viewportHeight >= 144.dp) Box(Modifier.weight(1f).widthIn(max = 712.dp).fillMaxWidth()) {
+                if (messages.isEmpty() && !state.busy && viewportHeight >= 272.dp) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Label("Apa yang ingin kamu buat?", size = 28)
                 Spacer(Modifier.height(12.dp))
                 Label("Mulai dari ide, telusuri kode, atau susun rencana.", color = Muted)
@@ -69,12 +70,17 @@ import kotlinx.coroutines.launch
                     }
                     val shown = engine.visibleText(message.text)
                     if (message.role == "user") Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
-                        SelectionContainer(Modifier.fillMaxWidth(.88f).background(Elevated, RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 12.dp)) { Label(shown, size = 15) }
+                        BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                            SelectionContainer(Modifier.widthIn(max = maxWidth * .88f).background(Elevated, RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 12.dp)) {
+                                Label(shown, size = 15)
+                            }
+                        }
                         val reason = if (state.busy) "Tunggu task selesai" else editUnavailableReason(state.session!!, index)
                         Row {
                             CopyAction(shown)
                             QuietControl("Edit", reason == null, modifier = Modifier.semantics { contentDescription = reason ?: "Edit prompt dan kirim ulang" }) {
-                                previousDraft = prompt; editing = message.localId; prompt = shown
+                                if (editing == null) previousDraft = prompt
+                                editing = message.localId; prompt = shown
                             }
                         }
                     } else AssistantResponse(message, state.activeAssistantMessageId, state.turnProgress) {
@@ -106,15 +112,12 @@ import kotlinx.coroutines.launch
                         if (this.state.value.session?.pendingCompaction != null) recoverCompaction() else recoverRevert()
                     }; editing = null }
                 } }
-                editing?.let { item(key = "composer-edit") {
-                    Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Label("Edit prompt · semua turn sesudahnya akan diganti", Modifier.weight(1f), color = Muted, size = 12)
-                        QuietControl("Batal edit", !state.busy) {
-                            editing = null; prompt = previousDraft
-                            engine.run { saveDraft(previousDraft) }
-                        }
-                    }
-                } }
+                val hint = when {
+                    prompt.trimStart().startsWith("/") -> "Perintah slash tidak tersedia di composer ini."
+                    prompt.contains("@") -> "Gunakan jalur berkas di dalam proyek."
+                    else -> sendUnavailableReason(state.session, false)
+                }
+                hint?.let { item(key = "composer-hint") { Label(it, color = Muted, size = 12) } }
                 if (state.turnProgress.phase != TurnPhase.Idle && messages.none { showsAssistantProgress(it, state.activeAssistantMessageId, state.turnProgress) }) item(key = "pending-response") {
                     PendingResponseStatus(messages, state.activeAssistantMessageId, state.turnProgress)
                 }
@@ -124,6 +127,7 @@ import kotlinx.coroutines.launch
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
+        if (viewportHeight > 0.dp) Box(if (viewportHeight < 144.dp) Modifier.weight(1f).verticalScroll(rememberScrollState()) else Modifier) {
         ChatComposer(engine, state, prompt, {
             prompt = it.take(32_000)
             if (editing == null) state.session?.let { session -> engine.updateDraft(session.id, prompt) }
@@ -132,7 +136,16 @@ import kotlinx.coroutines.launch
                 val text = prompt
                 engine.run { flushDraft(); send(text) }
             }
-        }, budget)
+        }, budget, onCancelEdit = if (editing == null) null else {
+            {
+                val draft = previousDraft
+                editing = null
+                prompt = draft
+                state.session?.let { engine.updateDraft(it.id, draft) }
+                engine.run { flushDraft() }
+            }
+        })
+        }
     }
     }
     if (confirmEdit) Dialog(onDismissRequest = { confirmEdit = false }) { Card {

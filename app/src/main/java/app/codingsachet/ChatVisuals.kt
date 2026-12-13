@@ -15,9 +15,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 
-data class ChatColors(val page: Color, val surface: Color, val raised: Color, val ink: Color, val muted: Color, val border: Color)
-val DarkChatColors = ChatColors(Color(0xFF161616), Color(0xFF202020), Color(0xFF2B2B2B), Color(0xFFF8F8F8), Color(0xFFADADAD), Color.White.copy(alpha = .10f))
-val LightChatColors = ChatColors(Color(0xFFF8F8F8), Color(0xFFF0F0F0), Color.White, Color(0xFF0D0D0D), Color(0xFF626262), Color.Black.copy(alpha = .14f))
+data class ChatColors(val page: Color, val surface: Color, val raised: Color, val ink: Color, val muted: Color, val border: Color, val link: Color)
+val DarkChatColors = ChatColors(Color(0xFF161616), Color(0xFF202020), Color(0xFF2B2B2B), Color(0xFFF8F8F8), Color(0xFFADADAD), Color.White.copy(alpha = .10f), Color(0xFF60A5FA))
+val LightChatColors = ChatColors(Color(0xFFF8F8F8), Color(0xFFF0F0F0), Color.White, Color(0xFF0D0D0D), Color(0xFF626262), Color.Black.copy(alpha = .14f), Color(0xFF1762C4))
 val LocalChatColors = staticCompositionLocalOf { DarkChatColors }
 val Page: Color @Composable get() = LocalChatColors.current.page
 val Panel: Color @Composable get() = LocalChatColors.current.surface

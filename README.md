@@ -104,6 +104,14 @@ Mengetik `/` menampilkan aksi compact thread yang mengirim `thread/compact/start
 
 Kembali dari pilihan native ke konfigurasi provider memakai aksi **Chat baru · konfigurasi provider**, karena override model/mode native dapat bertahan pada thread lama. Riwayat chat lama tetap tersedia. Jika metadata pilihan tersimpan tidak tersedia, pengiriman dihentikan sebelum snapshot/prompt disimpan; muat ulang kemampuan atau gunakan aksi chat provider baru. Mengganti model mempertahankan mode yang dipilih; pilihan effort Default memakai default dari metadata jika tersedia.
 
+## Setup pertama dan mode chat
+
+Runtime mulai dipasang otomatis saat aplikasi dibuka. Kartu setup menunjukkan progres penyiapan berkas, lalu tahap verifikasi, ekstraksi, dan pemeriksaan alat. Standalone membawa arsip di APK. Minimal memerlukan internet untuk arsip yang belum ada di cache. Base URL dan API key bisa diisi sambil menunggu. Uji koneksi dan simpan tersedia setelah operasi aktif selesai.
+
+Jika pemasangan gagal atau dibatalkan, tarik ke bawah dari bagian atas halaman setup atau **Pengaturan → Runtime** untuk mencoba lagi. TalkBack menyediakan aksi **Coba lagi pemasangan** pada halaman yang sama.
+
+Tab **Plan** dan **Build** berada di atas kolom pesan. Pilih model agar mode yang didukung dapat dipilih. Saat mengedit pesan lama, gunakan **Batal edit** di samping tab untuk mengembalikan draft sebelumnya.
+
 ## Integrasi, riset web, dan preview frontend
 
 Di **Pengaturan → Integrasi**, isi nama server dan URL HTTPS tanpa kredensial, query, atau fragmen. Pilih **Tambah server → Simpan → Uji koneksi MCP**. Gunakan **Login** jika layanan meminta autentikasi. **Muat katalog** menampilkan plugin, aplikasi, dan server MCP secara terpisah. Untuk memeriksa koneksi, minta agent memakai satu tool baca-saja dan periksa hasilnya setelah aplikasi dimulai ulang.

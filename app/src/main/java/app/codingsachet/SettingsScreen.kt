@@ -16,6 +16,7 @@ import kotlinx.coroutines.*
 private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Provider", "integrations" to "Integrasi", "runtime" to "Runtime & coding tools", "appearance" to "Tampilan", "storage" to "Penyimpanan", "diagnostics" to "Diagnostik")
 @Composable internal fun SettingsScreen(engine: Engine, state: AppState, page: String, stores: Stores, appearance: String,
     onPage: (String) -> Unit, onBack: () -> Unit) {
+    val setup = setupPresentation(state, BuildConfig.RUNTIME_DISTRIBUTION == "minimal")
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             QuietControl("‹ Kembali", onClick = onBack)
@@ -25,7 +26,9 @@ private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Pro
         when (page) {
             "provider" -> ProviderScreen(engine, state, Modifier.weight(1f)) { onPage("settings") }
             "diagnostics" -> DiagnosticsScreen(engine, state, Modifier.weight(1f))
-            else -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            else -> Column(Modifier.weight(1f).fillMaxWidth().runtimeRetryPull(page == "runtime" && setup.retryable) {
+                engine.run { retryRuntimeSetup() }
+            }.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 when (page) {
                     "settings" -> listOf(
                         "provider" to "Endpoint, API key dan model tersedia",
@@ -41,10 +44,12 @@ private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Pro
                         Divider()
                     }
                     "runtime" -> {
-                        SectionTitle(if (state.runtimeReady) "Runtime terpasang" else "Runtime belum dipasang")
+                        RuntimeSetupPanel(setup)
+                        if (setup.retryable) Label("Tarik ke bawah untuk mencoba lagi", color = Muted, size = 13)
                         Label("Codex 0.174.0 · ${BuildConfig.RUNTIME_ABI}", color = Muted)
-                        if (!state.runtimeReady) Action("Pasang runtime", !state.busy, accent = true) { engine.run { install() } }
-                        Action("Periksa / perbaiki runtime", !state.busy && state.runtimeReady) { engine.run { setupTools() } }
+                        if (state.runtimeReady && !state.busy && !setup.active && !state.metadataLoading && !setup.retryable) {
+                            Action("Periksa / perbaiki runtime") { engine.run { setupTools() } }
+                        }
                         Label(state.runtimeHealth?.let { if (it.toolsReady) "Coding tools terverifikasi" else "Coding tools belum lengkap" } ?: "Coding tools belum diperiksa", color = Muted, size = 13)
                         Label(when (state.runtimeAccess.privilege to state.runtimeAccess.rootStatus) {
                             RuntimePrivilege.ROOT to RootStatus.GRANTED -> "Tool otomatis · root Android aktif"
@@ -52,15 +57,12 @@ private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Pro
                             else -> "Tool otomatis · akses aplikasi Android"
                         }, color = Muted, size = 13)
                         if (state.runtimeAccess.privilege != RuntimePrivilege.ROOT) {
-                            Action("Coba akses root lagi", !state.busy) { engine.run { refreshRuntimeAccess(true) } }
+                            Action("Coba akses root lagi", !state.busy && !setup.active && !state.metadataLoading) { engine.run { refreshRuntimeAccess(true) } }
                         }
                         state.runtimeAccess.detail?.let { Label(it, color = Muted, size = 13) }
                         Label(state.runtimeHealth?.let { if (it.sandboxReady) "Sandbox mount terverifikasi" else "Sandbox Codex tidak digunakan oleh mode full access pada perangkat ini." } ?: "Sandbox belum diperiksa", color = Muted, size = 13)
                         state.runtimeHealth?.toolsReason?.let { Label(it, color = Muted, size = 13) }
                         state.runtimeHealth?.sandboxReason?.let { Label(it, color = Muted, size = 13) }
-                        Label(if (BuildConfig.RUNTIME_DISTRIBUTION == "minimal") "Resource diunduh saat setup awal dan disimpan untuk perbaikan offline." else "Resource tersedia di aplikasi; pemasangan dapat dilakukan offline.", color = Muted, size = 13)
-                        if (state.busy) Action("Hentikan operasi") { engine.run { stop() } }
-                        if (state.runtimeProgress.isNotBlank()) Label(state.runtimeProgress, color = Muted, size = 13)
                         ErrorNotice(state.error, engine::clearError)
                     }
                     "appearance" -> {

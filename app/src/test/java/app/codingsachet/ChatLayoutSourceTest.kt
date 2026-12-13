@@ -23,13 +23,16 @@ class ChatLayoutSourceTest {
 
         assertTrue(source.indexOf("state.error?.let { error -> item(key = \"error\")") in 0 until composer)
         assertTrue(source.indexOf("item(key = \"recovery\")") in 0 until composer)
-        assertTrue(source.indexOf("item(key = \"composer-edit\")") in 0 until composer)
+        assertTrue(source.indexOf("item(key = \"composer-hint\")") in 0 until composer)
+        assertFalse(source.contains("item(key = \"composer-edit\")"))
+        assertTrue(source.indexOf("onCancelEdit =") > composer)
         assertFalse(source.contains("if (state.error != null) Box(Modifier.widthIn(max = 712.dp)"))
     }
 
     @Test fun metadataLoadingDoesNotDisableSendControl() {
         val source = File("src/main/java/app/codingsachet/ChatComposer.kt").readText()
-        val sendControl = source.substringAfter("IconControl(if (state.busy)")
+        assertTrue(source.contains("val canStopChat = state.busy && !state.runtimeSetupActive"))
+        val sendControl = source.substringAfter("IconControl(if (canStopChat)")
             .substringBefore(") {")
 
         assertFalse(sendControl.contains("metadataLoading"))

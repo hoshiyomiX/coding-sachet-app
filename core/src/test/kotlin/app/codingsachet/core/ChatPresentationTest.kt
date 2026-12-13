@@ -60,11 +60,10 @@ class ChatPresentationTest {
     }
     @Test fun composerBudgetKeepsPromptAndControlsMeasurableOnShortViewports() {
         val short = composerBudget(200f)
-        assertTrue(short.composer >= 170f)
-        assertTrue(short.input >= 40f)
-        assertTrue(short.composer >= short.input + 130f)
-        assertTrue(composerBudget(0f).input >= 40f)
-        assertTrue(composerBudget(800f).composer <= 238f)
+        assertEquals(156f, short.composer)
+        assertEquals(48f, short.input)
+        assertEquals(48f, composerBudget(0f).input)
+        assertEquals(228f, composerBudget(800f).composer)
     }
     @Test fun metadataLoadingDoesNotImplyCodingTaskBusy() {
         val state = AppState(metadataLoading = true)
