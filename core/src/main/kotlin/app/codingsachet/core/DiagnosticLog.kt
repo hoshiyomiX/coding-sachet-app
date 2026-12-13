@@ -38,8 +38,21 @@ class LogcatPolicy(private val uid: Int, private val pid: Int, private val start
             text("screen")?.takeIf { it in SCREENS }?.let { put("screen", it) }
             text("stage")?.takeIf { it in STAGES }?.let { put("stage", it) }
             text("status")?.takeIf { it in TURN_STATUSES }?.let { put("status", it) }
+            if (text("event") == "tool_item") {
+                text("status")?.takeIf { it == "inProgress" }?.let { put("status", it) }
+                text("kind")?.takeIf { it in TOOL_FAILURE_KINDS || it == "unknown" }?.let { put("kind", it) }
+                text("lifecycle")?.takeIf { it in setOf("started", "completed", "unknown") }?.let { put("lifecycle", it) }
+                text("outputKind")?.takeIf { name -> ToolOutputKind.entries.any { it.name == name } }?.let { put("outputKind", it) }
+                (value["itemSequence"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 1..256 }?.let { put("itemSequence", it) }
+                (value["visibleChars"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 0..16000 }?.let { put("visibleChars", it) }
+                (value["truncated"] as? JsonPrimitive)?.booleanOrNull?.let { put("truncated", it) }
+            }
+            if (text("event") == "tool_failure") {
+                text("kind")?.takeIf { it in TOOL_FAILURE_KINDS }?.let { put("kind", it) }
+                text("category")?.takeIf { it in TOOL_FAILURE_CATEGORIES }?.let { put("category", it) }
+            }
             for (key in listOf("turnSequence", "elapsedMs", "firstDeltaMs", "deltaCount")) {
-                (value[key] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0 }?.let { put(key, it) }
+                (value[key] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0 && (key != "turnSequence" || text("event") !in setOf("tool_item", "tool_trace_limit") || it > 0) }?.let { put(key, it) }
             }
             (value["code"] as? JsonPrimitive)?.intOrNull?.let { put("code", it) }
             (value["durationMs"] as? JsonPrimitive)?.longOrNull?.takeIf { it in 0..86_400_000 }?.let { put("durationMs", it) }
@@ -47,8 +60,8 @@ class LogcatPolicy(private val uid: Int, private val pid: Int, private val start
         }
     }
     companion object {
-        val TURN_STATUSES = setOf("completed", "failed", "interrupted", "disconnected", "unknown")
-        val EVENTS = setOf("app_start", "app_resume", "app_pause", "navigation", "rpc_start", "rpc_end", "rpc_error", "provider_catalog", "provider_check", "provider_save", "operation_error", "runtime_start", "runtime_end", "runtime_error", "draft_saved", "capture_error", "turn_begin", "turn_first_delta", "turn_complete", "turn_error", "turn_interrupt")
+        val TURN_STATUSES = setOf("completed", "failed", "interrupted", "disconnected", "unknown", "declined")
+        val EVENTS = setOf("tool_item", "tool_trace_limit", "tool_failure", "app_start", "app_resume", "app_pause", "navigation", "rpc_start", "rpc_end", "rpc_error", "provider_catalog", "provider_check", "provider_save", "operation_error", "runtime_start", "runtime_end", "runtime_error", "draft_saved", "capture_error", "turn_begin", "turn_first_delta", "turn_complete", "turn_error", "turn_interrupt")
         val SCREENS = setOf("chat", "files", "changes", "drawer", "projects", "settings", "provider", "runtime", "appearance", "storage", "diagnostics")
         val STAGES = setOf("native", "provider", "storage", "runtime", "navigation", "logcat")
         val METHODS = NativeThreads.METHODS + setOf("initialize", "model/list", "collaborationMode/list", "thread/start", "thread/resume", "thread/compact/start", "turn/start", "turn/interrupt")

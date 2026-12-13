@@ -1,5 +1,27 @@
 package app.codingsachet.core
 
+fun terminalTools(stored: List<NativeTool>, live: List<NativeTool>, latest: Boolean): List<NativeTool> {
+    if (!latest) return stored
+    val storedIds = stored.mapTo(HashSet()) { it.id }
+    val overlap = live.indexOfLast { it.id in storedIds }
+    // The live cache can include older rows preceding the persisted latest page.
+    return (stored + live.drop(overlap + 1).filter { it.id !in storedIds }).takeLast(50)
+}
+
+fun canCopyAssistantReply(message: Message, activeAssistantMessageId: String?, busy: Boolean): Boolean =
+    message.role == "assistant" && message.text.isNotBlank() && message.turnCompleted && !message.partial &&
+        !(busy && message.localId == activeAssistantMessageId)
+
+fun showsAssistantProgress(message: Message, activeAssistantMessageId: String?, progress: TurnProgress): Boolean =
+    message.role == "assistant" && activeAssistantMessageId != null &&
+        message.localId == activeAssistantMessageId && progress.phase != TurnPhase.Idle
+
+fun terminalCommandLine(tool: NativeTool): String = when (tool.executionPrivilege) {
+    RuntimePrivilege.ROOT -> "# "
+    RuntimePrivilege.APP_UID -> "$ "
+    null -> "[UID tidak diketahui] "
+} + tool.title
+
 data class MarkdownBlock(val kind: String, val text: String, val language: String = "")
 
 /** Small, streaming-safe Markdown subset. Raw content is never interpreted as HTML. */
@@ -57,8 +79,8 @@ data class CodePageSelections(private val pages: Map<String, Int> = emptyMap(), 
 
 data class ComposerBudget(val composer: Float, val input: Float)
 fun composerBudget(viewport: Float): ComposerBudget {
-    val height = minOf(238f, maxOf(156f, viewport.coerceAtLeast(0f) * .7f))
-    return ComposerBudget(height, (height - 114f).coerceIn(40f, 160f))
+    val height = minOf(238f, maxOf(170f, viewport.coerceAtLeast(0f) * .7f))
+    return ComposerBudget(height, height - 130f)
 }
 
 /** Request-scoped, memory-only answers, independent of lazy item lifetime. */

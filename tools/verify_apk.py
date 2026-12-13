@@ -105,6 +105,11 @@ def verify_distribution(apk, path, abi, build_number, manifest, distribution, aa
     assert output['versionCode'] == int(build_number), 'Metadata versionCode mismatch'
     assert output['versionName'] == '0.1.0-dev.' + str(build_number), 'Metadata versionName mismatch'
     assert len(set(apk.namelist())) == len(apk.namelist()), 'Duplicate APK entries'
+    ownership_entry = f'lib/{abi}/libsachet_ownership.so'
+    assert ownership_entry in apk.namelist(), 'Missing ownership helper'
+    ownership = apk.read(ownership_entry)
+    assert len(ownership) >= 20 and ownership[:6] == b'\x7fELF\x02\x01', 'Invalid ownership helper ELF'
+    assert struct.unpack_from('<H', ownership, 18)[0] == validator.ARCH[abi][1], 'Wrong ownership helper ABI'
     with tempfile.TemporaryDirectory(prefix='verify-apk-') as temporary:
         root = pathlib.Path(temporary); assets = root / 'assets'; native = root / 'native'
         assets.mkdir(); native.mkdir()

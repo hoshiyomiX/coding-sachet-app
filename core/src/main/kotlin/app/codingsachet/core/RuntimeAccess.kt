@@ -1,5 +1,6 @@
 package app.codingsachet.core
 
+@kotlinx.serialization.Serializable
 enum class RuntimePrivilege { APP_UID, ROOT }
 
 enum class RootStatus { NOT_CHECKED, UNAVAILABLE, DENIED, TIMED_OUT, GRANTED, REVOKED, INCOMPATIBLE }

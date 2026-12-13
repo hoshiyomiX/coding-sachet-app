@@ -362,6 +362,21 @@ def smoke_payloads(root, abi, archives, version, lock):
         output = run_target(root, ['/tmp/payload-smoke/codex-code-mode-host', '--help'], lock=lock, capture=True)
         if '--listen' not in output:
             raise ValueError('Code Mode host --help contract failed')
+        try:
+            from tools.check_codex_execution_contract import check_contract
+            from tools.execution_policy_probe import run as probe_execution
+        except ModuleNotFoundError:
+            from check_codex_execution_contract import check_contract
+            from execution_policy_probe import run as probe_execution
+        schema_dir = binary_dir / 'schema'
+        run_target(root, ['/tmp/payload-smoke/codex', 'app-server', 'generate-json-schema',
+                          '--out', '/tmp/payload-smoke/schema'], lock=lock)
+        check_contract({str(p.relative_to(schema_dir)): json.loads(p.read_text())
+                        for p in schema_dir.rglob('*.json')})
+        executors = validate_executor(lock, abi)
+        probe_execution(binary_dir / 'codex', pathlib.Path(root),
+                        pathlib.Path(root).parent / ('execution-policy-' + abi),
+                        proot=executors['proot'], emulator=executors['qemu'])
     finally:
         shutil.rmtree(binary_dir)
 

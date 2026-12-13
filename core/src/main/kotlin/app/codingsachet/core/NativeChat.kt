@@ -9,6 +9,8 @@ data class NativeModel(val model: String, val label: String, val efforts: List<S
     val output: String = "", val exitCode: Int? = null, val durationMs: Long? = null,
     val threadId: String = "", val turnId: String = "", val messagePosition: Int = -1,
     val outputTruncated: Boolean = false, val totalOutputChars: Long = 0,
+    val executionPrivilege: RuntimePrivilege? = null,
+    val outputKind: ToolOutputKind = ToolOutputKind.Unknown,
     @Transient val pendingOutput: String = "")
 data class NativeQuestion(val id: String, val header: String, val question: String, val options: List<String>, val secret: Boolean)
 data class NativeInput(val id: JsonElement, val questions: List<NativeQuestion>)
@@ -42,27 +44,22 @@ object NativeChat {
         val kind = item["type"]?.jsonPrimitive?.contentOrNull ?: return previous
         if (kind !in setOf("commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "plan")) return previous
         val old = previous.find { it.id == id }
-        fun textParts(value: JsonElement?): String? = (value as? JsonArray)?.mapNotNull { part ->
-            val obj = part as? JsonObject ?: return@mapNotNull null
-            if (obj["type"]?.jsonPrimitive?.contentOrNull in setOf("text", "inputText", "outputText")) obj["text"]?.jsonPrimitive?.contentOrNull else null
-        }?.joinToString("\n")
-        val result = item["result"] as? JsonObject
-        val output = item["aggregatedOutput"]?.jsonPrimitive?.contentOrNull ?: item["text"]?.jsonPrimitive?.contentOrNull
-            ?: textParts(result?.get("content")) ?: textParts(item["contentItems"])
-            ?: (item["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
-            ?: (item["changes"] as? JsonArray)?.joinToString("\n") { value ->
-                val change = value.jsonObject
-                listOfNotNull(change["path"]?.jsonPrimitive?.contentOrNull, change["diff"]?.jsonPrimitive?.contentOrNull).joinToString("\n")
-            }
+        val projection = projectToolOutput(item)
+        val output = projection.text
         val status = item["status"]?.jsonPrimitive?.contentOrNull ?: old?.status ?: "inProgress"
         val title = item["command"]?.jsonPrimitive?.contentOrNull ?: item["tool"]?.jsonPrimitive?.contentOrNull ?: kind
         val tool = boundedOutput((old ?: NativeTool(id, kind, title, status)).copy(title = sanitize(title, secret).take(1000), status = status,
             exitCode = item["exitCode"]?.jsonPrimitive?.intOrNull ?: old?.exitCode,
-            durationMs = item["durationMs"]?.jsonPrimitive?.longOrNull ?: old?.durationMs),
+            durationMs = item["durationMs"]?.jsonPrimitive?.longOrNull ?: old?.durationMs,
+            outputKind = if (output == null) old?.outputKind ?: projection.kind else projection.kind),
             output ?: old?.let { it.output + it.pendingOutput }.orEmpty(), secret, status != "inProgress", output != null)
         return (if (old == null) previous + tool else previous.map { if (it.id == id) tool else it }).takeLast(100)
     }
-    private fun sanitize(text: String, secret: String) = if (secret.isEmpty()) text else text.replace(secret, "[redacted]")
+    private fun sanitize(text: String, secret: String): String {
+        if (secret.isEmpty()) return text
+        val escaped = JsonPrimitive(secret).toString().drop(1).dropLast(1)
+        return text.replace(escaped, "[redacted]").replace(secret, "[redacted]")
+    }
     private fun boundedOutput(tool: NativeTool, raw: String, secret: String, terminal: Boolean, snapshot: Boolean): NativeTool {
         val clean = sanitize(raw, secret)
         val pending = if (!terminal && secret.isNotEmpty()) (1..minOf(secret.length - 1, clean.length)).lastOrNull { clean.endsWith(secret.take(it)) } ?: 0 else 0
@@ -72,7 +69,7 @@ object NativeChat {
             outputTruncated = tool.outputTruncated || visible.length > 16000)
     }
     fun delta(previous: List<NativeTool>, id: String, text: String, secret: String = "") = previous.map {
-        if (it.id == id) boundedOutput(it.copy(totalOutputChars = it.totalOutputChars + text.length), it.output + it.pendingOutput + text, secret, false, false) else it
+        if (it.id == id) boundedOutput(it.copy(totalOutputChars = it.totalOutputChars + text.length, outputKind = if (text.isNotEmpty()) ToolOutputKind.Text else it.outputKind), it.output + it.pendingOutput + text, secret, false, false) else it
     }
     fun questions(id: JsonElement, params: JsonObject) = NativeInput(id, params["questions"]?.jsonArray.orEmpty().map {
         val q = it.jsonObject

@@ -41,8 +41,20 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
         check(installer.ready) { "Runtime belum siap" }
         RuntimeProbe(context, installer).inspect()
     }
-    override suspend fun prepareRuntimeAccess(retryRoot: Boolean): RuntimeAccess = rootAccess.resolve(retryRoot).access.also { access = it }
-    override fun currentRuntimeAccess(): RuntimeAccess = access
+    override suspend fun prepareRuntimeAccess(retryRoot: Boolean): RuntimeAccess {
+        val resolution = rootAccess.resolve(retryRoot)
+        runtime.prepareAccess(resolution)
+        return resolution.access.also { access = it }
+    }
+    override suspend fun recoverRuntimeAccess() {
+        if (!runtime.hasPendingRecovery()) return
+        val resolution = rootAccess.resolve(false)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runtime.recoverAccess(resolution.grant) }
+    }
+    override fun currentRuntimeAccess(): RuntimeAccess = runtime.currentAccess()
+    override suspend fun prepareWorkspaceAccess(project: String) {
+        runtime.prepareWorkspaceAccess(project)
+    }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>) = runtime.launch(project, provider, key, command)
     override fun terminateProcess(process: Process) = runtime.terminate(process)
     override fun foreground(active: Boolean) { context.startForegroundService(Intent(context, RuntimeService::class.java).setAction(if (active) "ACTIVE" else "IDLE")) }

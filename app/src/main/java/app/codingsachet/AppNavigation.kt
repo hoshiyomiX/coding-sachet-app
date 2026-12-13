@@ -86,6 +86,7 @@ import kotlinx.coroutines.*
         if (destination == "changes") changes = ""
         val session = state.session ?: return@LaunchedEffect
         if (!state.busy) engine.run {
+            prepareWorkspaceAccess(session.project)
             if (destination == "files") files = withContext(Dispatchers.IO) { workspace.files(session.project) }
             if (destination == "changes") changes = withContext(Dispatchers.IO) {
                 session.snapshot?.let { workspace.changes(session.project, it).joinToString("\n") { diff -> diff.display() } } ?: "Belum ada snapshot task."
@@ -93,10 +94,15 @@ import kotlinx.coroutines.*
         }
     }
     Box(Modifier.fillMaxSize().background(Page).safeDrawingPadding().imePadding()) {
+        SinglePageFade(settings ?: destination, Modifier.fillMaxSize()) {
         when {
             state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Label("Memuat Coding Sachet…") }
             !state.configured -> Column(Modifier.fillMaxSize()) {
                 SectionTitle("Coding Sachet")
+                if (state.error != null) {
+                    ErrorNotice(state.error, engine::clearError)
+                    Action("Coba lagi akses root", !state.busy) { engine.run { refreshRuntimeAccess(retryRoot = true) } }
+                }
                 if (showRuntimeSetup) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Label(state.runtimeProgress.ifBlank { if (state.busy) "Memasang runtime…" else "Runtime belum siap" }, color = Muted, size = 13)
                     ErrorNotice(state.error, engine::clearError)
@@ -145,8 +151,9 @@ import kotlinx.coroutines.*
                             item { ErrorNotice(state.error, engine::clearError) }
                             item { Label("Berkas proyek", Modifier.padding(top = 16.dp), color = Muted) }
                             if (files.isEmpty()) item { Label(if (state.busy) "Daftar diperbarui setelah task selesai." else "Belum ada berkas.", color = Muted) }
-                            items(files) { path -> QuietControl(path, !state.busy, maxLines = 3) { engine.run {
-                                preview = path to withContext(Dispatchers.IO) { workspace.read(state.session!!.project, path) }
+                             items(files) { path -> QuietControl(path, !state.busy, maxLines = 3) { engine.run {
+                                 prepareWorkspaceAccess(state.session!!.project)
+                                 preview = path to withContext(Dispatchers.IO) { workspace.read(state.session!!.project, path) }
                             } } }
                         }
                         "changes" -> Column(Modifier.weight(1f).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -158,8 +165,8 @@ import kotlinx.coroutines.*
                 }
             }
         }
-        if (drawer) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)).semantics { contentDescription = "Tutup navigasi" }.clickable { drawer = false })
+        }
+        MotionDrawer(drawer, { drawer = false }) {
             Column(Modifier.fillMaxHeight().widthIn(max = 340.dp).fillMaxWidth(.9f).background(Panel).padding(horizontal = 16.dp, vertical = 12.dp).semantics { paneTitle = "Navigasi" }) {
                 SectionTitle("Coding Sachet")
                 QuietControl("${state.selectedProject ?: "Pilih proyek"}  ▾", !state.busy, modifier = Modifier.fillMaxWidth()) { projects = true }
@@ -225,10 +232,5 @@ import kotlinx.coroutines.*
 }
 
 @Composable private fun StatusBadge(state: AppState, onClick: () -> Unit) {
-    val status = appStatus(state)
-    val color = when (status) { AppStatus.ERROR -> ErrorInk; AppStatus.READY -> Color(0xFF26995C); else -> Muted }
-    Row(Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Status ${status.label}" }.clickable(role = Role.Button, onClick = onClick).padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-        Box(Modifier.size(8.dp).background(color, CircleShape))
-        Label(status.label, color = color, size = 11, maxLines = 1)
-    }
+    ConnectionIndicator(connectionIndicator(state), onClick)
 }

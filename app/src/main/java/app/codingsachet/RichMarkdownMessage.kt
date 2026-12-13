@@ -19,7 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-@Composable fun RichMarkdownMessage(text: String, partial: Boolean, following: Boolean = true, onFollowChange: (Boolean) -> Unit = {}) {
+@Composable fun RichMarkdownMessage(text: String, partial: Boolean, following: Boolean = true, showMessageCopy: Boolean = true, onFollowChange: (Boolean) -> Unit = {}) {
     val parsed by produceState<Pair<String, RichMarkdown>?>(null, text, partial) {
         if (partial) delay(80)
         value = text to withContext(Dispatchers.Default) { richMarkdown(text) }
@@ -59,7 +59,7 @@ import kotlinx.coroutines.withContext
             QuietControl("Berikutnya", shownPage + 1 < pages) { codeSelections = codeSelections.resume(); paging = paging.select(shownPage + 1); onFollowChange(false) }
             if (paging.selected != null) QuietControl("Ke pesan terbaru") { paging = paging.resume(); onFollowChange(true) }
         }
-        if (literal || shownBlocks.none { it.hasPagedCode() }) CopyAction(copyText)
+        if (showMessageCopy && (literal || shownBlocks.none { it.hasPagedCode() })) CopyAction(copyText)
     }
 }
 
@@ -127,7 +127,7 @@ private fun RichBlock.hasPagedCode(): Boolean = (kind == "code" && text.length >
     Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(12.dp)).border(1.dp, Border, RoundedCornerShape(12.dp))) {
         Row(Modifier.fillMaxWidth().padding(start = 12.dp)) {
             Label(block.language.ifBlank { "code" }, Modifier.weight(1f), color = Muted, size = 12)
-            CopyAction(shown)
+            CopyAction(shown, label = "Salin kode")
         }
         SelectionContainer(Modifier.horizontalScroll(rememberScrollState()).padding(12.dp)) { Label(shown, mono = true, size = 13) }
         if (pages > 1) FlowRow {
