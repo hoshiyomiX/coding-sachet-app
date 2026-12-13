@@ -12,43 +12,41 @@ import app.codingsachet.core.*
 
 @Composable fun ToolActivity(engine: Engine, state: AppState, thread: String, turn: String) {
     key(state.session?.id, thread, turn) {
-        var expanded by remember { mutableStateOf(false) }
         var page by remember { mutableStateOf(ToolPage()) }
         var summary by remember { mutableStateOf(ToolSummary()) }
         var before by remember { mutableStateOf<Int?>(null) }
         var selected by remember { mutableStateOf<NativeTool?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
         val live = state.tools.filter { it.threadId == thread && it.turnId == turn }
-        LaunchedEffect(expanded, before, state.toolCounts[turn], live) {
+        LaunchedEffect(before, state.toolCounts[turn], live) {
             try {
                 summary = engine.toolSummary(thread, turn)
-                if (expanded) page = engine.toolPage(thread, turn, before)
+                page = engine.toolPage(thread, turn, before)
                 error = null
             }
             catch (e: Exception) { error = "Aktivitas tidak dapat dimuat. stage=storage type=${e.javaClass.simpleName}" }
         }
         val count = state.toolCounts[turn] ?: live.size
         Column(Modifier.fillMaxWidth().border(1.dp, Border, RoundedCornerShape(12.dp)).padding(horizontal = 10.dp)) {
-            QuietControl("${if (expanded) "▾" else "▸"} Aktivitas · $count item" + if (summary.total > 0) " · ${summary.label}" else "") {
-                expanded = !expanded
-            }
-            if (expanded) {
+            Label("Aktivitas · $count item" + if (summary.total > 0) " · ${summary.label}" else "", color = Muted, size = 12)
                 ErrorNotice(error)
                 if (page.before != null) QuietControl("Aktivitas sebelumnya") { before = page.before }
                 if (before != null) QuietControl("Aktivitas terbaru") { before = null }
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
-                    items(page.items, key = { it.id }) { tool ->
-                        QuietControl("${tool.title.take(80)} · ${tool.status}", modifier = Modifier.fillMaxWidth()) { selected = tool }
+                    val current = live.associateBy { it.id }
+                    val tools = terminalTools(page.items, live, before == null)
+                    items(tools, key = { it.id }) { stored ->
+                        val tool = current[stored.id]?.takeIf { it.totalOutputChars >= stored.totalOutputChars } ?: stored
+                        TerminalToolRow(tool) { selected = tool }
                     }
                 }
-            }
         }
         selected?.let { tool -> AppDialog("Aktivitas tool", { selected = null }) {
             Label(tool.title)
             Label(listOfNotNull(tool.status, tool.exitCode?.let { "Exit $it" }, tool.durationMs?.let { "$it ms" }).joinToString(" · "), color = Muted, size = 12)
             if (tool.outputTruncated) Label("Output terpotong · menampilkan bagian akhir dari ${tool.totalOutputChars} karakter diterima", color = Muted, size = 12)
             SelectionContainer(Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())) {
-                Label(tool.output.ifEmpty { "Tidak ada output teks native." }, mono = true, size = 12)
+                Label(tool.output.ifEmpty { toolOutputPlaceholder(tool) }, mono = true, size = 12)
             }
             CopyAction(tool.output)
         } }

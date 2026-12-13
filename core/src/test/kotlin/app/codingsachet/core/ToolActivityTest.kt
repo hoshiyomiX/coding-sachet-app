@@ -6,6 +6,34 @@ import kotlinx.serialization.json.*
 import kotlin.test.*
 
 class ToolActivityTest {
+    @Test fun latestTerminalPageKeepsNewestToolsWhenLiveCacheIncludesOlderItems() {
+        val tools = (1..121).map { NativeTool("$it", "commandExecution", "command $it", "completed") }
+        assertEquals(tools.subList(70, 120), terminalTools(tools.subList(70, 120), tools.subList(20, 120), true))
+        assertEquals(tools.subList(71, 121), terminalTools(tools.subList(70, 120), tools.subList(21, 121), true))
+        assertEquals(tools.subList(0, 50), terminalTools(tools.subList(0, 50), tools.subList(20, 120), false))
+    }
+    @Test fun toolPrivilegeSurvivesSqlPagingAndReload() {
+        val root = Files.createTempDirectory("tool-privilege").toFile()
+        try { PythonSqlite(root.resolve("history.db")).use { db ->
+            val repo = SqlSessionRepository(db)
+            repo.save(ChatSession("chat", "demo", messages = listOf(Message("assistant", "done"))))
+            repo.saveTools("chat", (0 until 60).map { index ->
+                NativeTool("tool-$index", "commandExecution", "id", "completed", threadId = "thread", turnId = "turn", messagePosition = 0,
+                    output = "{\"result\":$index}", outputKind = ToolOutputKind.Structured,
+                    executionPrivilege = if (index % 2 == 0) RuntimePrivilege.ROOT else RuntimePrivilege.APP_UID)
+            })
+            val reopened = SqlSessionRepository(db)
+            val newest = reopened.toolPage("chat", "thread", "turn")
+            val older = reopened.toolPage("chat", "thread", "turn", newest.before)
+            assertEquals(60, (newest.items + older.items).size)
+            (newest.items + older.items).forEach { tool ->
+                assertEquals(ToolOutputKind.Structured, tool.outputKind)
+                assertEquals("{\"result\":${tool.id.substringAfter('-')}}", tool.output)
+                assertEquals(if (tool.id.substringAfter('-').toInt() % 2 == 0) RuntimePrivilege.ROOT else RuntimePrivilege.APP_UID,
+                    tool.executionPrivilege)
+            }
+        } } finally { root.deleteRecursively() }
+    }
     @Test fun mixedStatusesSummarizeTheWholeTurnInsteadOfTheLastItem() {
         val summary = toolSummary(listOf(
             NativeTool("a", "commandExecution", "one", "completed"),

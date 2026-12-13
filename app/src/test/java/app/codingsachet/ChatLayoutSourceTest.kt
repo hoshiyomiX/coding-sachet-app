@@ -7,8 +7,8 @@ import kotlin.test.assertTrue
 
 class ChatLayoutSourceTest {
     @Test fun composerScrollsOnlyThePromptAndHasNoWeightedScrollablePanel() {
-        val source = File("src/main/java/app/codingsachet/ChatScreen.kt").readText()
-        val composer = source.substringAfter("@Composable private fun Composer")
+        val source = File("src/main/java/app/codingsachet/ChatComposer.kt").readText()
+        val composer = source.substringAfter("@Composable internal fun ChatComposer")
             .substringBefore("\n    menu?.let")
 
         assertFalse(Regex("Column\\([^\\n]*\\.verticalScroll").containsMatchIn(composer))
@@ -19,7 +19,7 @@ class ChatLayoutSourceTest {
 
     @Test fun noticesLiveInTranscriptSoTheyCannotPushComposerOffscreen() {
         val source = File("src/main/java/app/codingsachet/ChatScreen.kt").readText()
-        val composer = source.indexOf("        Composer(engine, state")
+        val composer = source.indexOf("        ChatComposer(engine, state")
 
         assertTrue(source.indexOf("state.error?.let { error -> item(key = \"error\")") in 0 until composer)
         assertTrue(source.indexOf("item(key = \"recovery\")") in 0 until composer)
@@ -28,7 +28,7 @@ class ChatLayoutSourceTest {
     }
 
     @Test fun metadataLoadingDoesNotDisableSendControl() {
-        val source = File("src/main/java/app/codingsachet/ChatScreen.kt").readText()
+        val source = File("src/main/java/app/codingsachet/ChatComposer.kt").readText()
         val sendControl = source.substringAfter("IconControl(if (state.busy)")
             .substringBefore(") {")
 

@@ -6,6 +6,25 @@ import kotlin.test.*
 import kotlinx.serialization.json.jsonObject
 
 class DiagnosticLogTest {
+    @Test fun toolItemsDropBodiesAndKeepBoundedMetadata() {
+        val policy = LogcatPolicy(10123, 321, 1700000000000, "session-1")
+        val accepted = policy.accept(line(body = """{"session":"session-1","event":"tool_item","turnSequence":1,"itemSequence":2,"lifecycle":"completed","kind":"webSearch","status":"completed","outputKind":"Structured","visibleChars":24,"truncated":false,"query":"private","output":"private","itemId":"private","arguments":"private"}"""))
+        assertNotNull(accepted)
+        assertTrue(accepted.contains("Structured")); assertTrue(accepted.contains("itemSequence"))
+        assertFalse(accepted.contains("private"))
+        val invalid = policy.accept(line(body = """{"session":"session-1","event":"tool_item","itemSequence":0,"lifecycle":"private","kind":"private","outputKind":"private","visibleChars":16001}"""))!!
+        assertFalse(invalid.contains("private")); assertFalse(invalid.contains("visibleChars")); assertFalse(invalid.contains("itemSequence"))
+    }
+    @Test fun toolFailuresKeepOnlyAllowlistedMetadata() {
+        val policy = LogcatPolicy(10123, 321, 1700000000000, "session-1")
+        val accepted = policy.accept(line(body = """{"session":"session-1","event":"tool_failure","kind":"commandExecution","status":"failed","category":"sandbox","code":1,"command":"private","output":"private","itemId":"private"}"""))
+        assertNotNull(accepted)
+        assertTrue(accepted.contains("commandExecution"))
+        assertTrue(accepted.contains("sandbox"))
+        assertFalse(accepted.contains("private"))
+        val invalid = policy.accept(line(body = """{"session":"session-1","event":"tool_failure","kind":"private","category":"private","status":"private"}"""))!!
+        assertFalse(invalid.contains("private"))
+    }
     @Test fun rpcFailureExcludesArbitraryErrorDataFromDiagnostics() = kotlinx.coroutines.runBlocking {
         lateinit var rpc: RpcClient
         rpc = RpcClient(object : LineTransport {

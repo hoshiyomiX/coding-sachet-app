@@ -3,6 +3,25 @@ package app.codingsachet.core
 import kotlin.test.*
 
 class ChatPresentationTest {
+    @Test fun copyRequiresSuccessfulDeliveredAnswerAndKeepsOlderAnswersAvailable() {
+        val answer = Message("assistant", "Delivered", turnCompleted = true, localId = "answer")
+        assertTrue(canCopyAssistantReply(answer, null, false))
+        assertTrue(canCopyAssistantReply(answer, "new", true))
+        assertFalse(canCopyAssistantReply(answer, "answer", true))
+        for (invalid in listOf(answer.copy(role = "user"), answer.copy(text = " \n"),
+            answer.copy(partial = true), answer.copy(turnCompleted = false))) {
+            assertFalse(canCopyAssistantReply(invalid, null, false))
+        }
+    }
+    @Test fun progressBelongsOnlyToTheActiveAssistant() {
+        val answer = Message("assistant", "answer", localId = "active")
+        for (phase in TurnPhase.entries) {
+            assertEquals(phase != TurnPhase.Idle, showsAssistantProgress(answer, "active", TurnProgress(phase)))
+            assertFalse(showsAssistantProgress(answer, "other", TurnProgress(phase)))
+            assertFalse(showsAssistantProgress(answer.copy(role = "user"), "active", TurnProgress(phase)))
+        }
+        assertFalse(showsAssistantProgress(answer.copy(localId = ""), null, TurnProgress(TurnPhase.Waiting)))
+    }
     @Test fun codeSelectionSurvivesFallbackAndRecreatedBlock() {
         val selected = CodePageSelections().select("0/1", 1)
         assertEquals(1, selected.page("0/1"))
@@ -41,9 +60,9 @@ class ChatPresentationTest {
     }
     @Test fun composerBudgetKeepsPromptAndControlsMeasurableOnShortViewports() {
         val short = composerBudget(200f)
-        assertTrue(short.composer >= 156f)
+        assertTrue(short.composer >= 170f)
         assertTrue(short.input >= 40f)
-        assertTrue(short.composer >= short.input + 114f)
+        assertTrue(short.composer >= short.input + 130f)
         assertTrue(composerBudget(0f).input >= 40f)
         assertTrue(composerBudget(800f).composer <= 238f)
     }

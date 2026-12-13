@@ -2,14 +2,14 @@
 
 Standalone coding assistant Android: Kotlin + Compose Foundation, PRoot Ubuntu per ABI, dan Codex CLI app-server melalui JSON RPC stdio. Provider bawaan di formulir adalah `https://api.xingchiapi.com`; engine adalah Codex, bukan OpenCode. Repositori ini terpisah dari proyek lama `coding-sachet`.
 
-**Status: source MVP A–E telah diimplementasikan, acceptance end-to-end terblokir pada sandbox command di perangkat uji.** Bubblewrap gagal membaca `/proc/sys/kernel/overflowuid` (Permission denied). Chat streaming berhasil; task coding yang mengeksekusi command belum terbukti bekerja. Rincian dan bukti ada di `docs/VALIDATION.md`.
+**Status: perubahan akses penuh Codex dan root opsional sedang diimplementasikan.** Probe Codex nyata di Termux berhasil menjalankan pencarian, penulisan, dan shell untuk thread baru serta resume thread lama. Lifecycle root dan acceptance dalam UID APK masih belum selesai. Rincian dan bukti ada di `docs/VALIDATION.md`.
 
 ## Fitur A–E
 
 - Runtime terpin dan diverifikasi SHA256; pemasangan staging, pemeriksaan ABI dan ruang kosong.
 - UI Compose dengan token visual Z.ai gelap/terang, header ringkas, composer 24 dp, drawer proyek/riwayat, Files/Changes melalui menu, serta tool inline yang dapat dilipat. Pesan pengguna berupa bubble, jawaban assistant memakai prose dan blok kode yang dapat disalin. Tidak memakai Material3 atau WebView. Kemiripan piksel belum diverifikasi melalui screenshot perangkat.
 - Startup Base URL + API key tersembunyi; Android Keystore AES-GCM, DataStore, model katalog atau manual, pengaturan dapat diubah. URL tidak otomatis ditambah `/v1`.
-- Handshake, thread baru/resume, streaming delta, approval accept sekali/decline, Stop, reconnect manual. Hanya satu task aktif; tidak mengulang request otomatis.
+- Handshake, thread baru/resume, streaming delta, persetujuan tool otomatis untuk kontrak yang didukung, Stop, reconnect manual. Permintaan input pengguna tetap interaktif. Hanya satu task aktif; tidak mengulang request otomatis.
 - Proyek privat, impor ZIP ke proyek kosong, viewer, perbandingan isi file, snapshot sebelum task, restore yang menolak konflik setelah task. Stop tidak melakukan undo.
 - Foreground service, wake lock terbatas, riwayat atomik, teks parsial dipertahankan, penanda task terputus, batas storage/output/riwayat, dan deteksi offline.
 
@@ -21,7 +21,7 @@ Android 10+ ARM64 (`arm64-v8a`) atau Intel/AMD 64-bit (`x86_64`), sideload, tanp
 
 `targetSdk=28` disengaja untuk eksperimen sideload yang mengeksekusi guest binary di direktori privat; `minSdk=29` dan compile SDK 36. Ini menghasilkan peringatan Gradle dan bukan konfigurasi distribusi Play Store. Jangan menaikkan target tanpa mengganti serta menguji strategi eksekusi runtime. Kompatibilitas instalasi dan kebijakan OEM tetap harus diuji lewat APK tahap F.
 
-PRoot bukan batas keamanan. Codex memakai sandbox `workspace-write` / approval `on-request`, dan `read-only` untuk test provider; sandbox tidak dinonaktifkan otomatis. Dukungan sandbox/kernel Android harus lulus probe dan uji APK sebelum aplikasi dipakai untuk proyek bernilai. Jangan memasukkan rahasia ke workspace atau prompt; aplikasi tidak dapat menjamin provider tidak menerima file yang dibaca agent.
+PRoot bukan batas keamanan. Konfigurasi, thread baru/resume, dan setiap turn memakai `danger-full-access` serta approval `never`; ini memberi Codex akses sesuai UID proses Android. Root hanya dipilih setelah `su` memberi grant kepada UID APK dan launcher memverifikasi UID nyata/efektif 0. Tanpa grant yang terverifikasi, runtime menggunakan UID aplikasi. Dukungan root masih memerlukan pengujian perangkat; implementasi cleanup belum dinyatakan selesai. Jangan memasukkan rahasia ke workspace atau prompt; provider dapat menerima file yang dibaca agent.
 
 Snapshot mencakup file reguler dan executable bit, tidak mencakup `.git`, symlink, atau direktori kosong. Diff MVP menampilkan isi sebelum/sesudah, bukan hunk Git. Restore preflight menolak perubahan isi/mode dan konflik path; kegagalan I/O saat penulisan tetap dapat menghasilkan restore parsial. Task yang mati tanpa baseline akhir tidak dapat direstore otomatis. Tidak ada terminal interaktif, editor penuh, preview web, login GitHub, atau build Android di dalam aplikasi.
 
@@ -29,7 +29,7 @@ Metadata sesi menggunakan JSON privat dengan `AtomicFile` (maksimum 100 sesi, 8 
 
 ## Persiapan dan pemeriksaan
 
-Gunakan JDK 21, Android SDK platform 36, dan Gradle wrapper 8.13. Builder runtime memerlukan CPython, PRoot, dan QEMU opsional dengan versi **dan SHA-256 tepat** dalam `runtime-tools-lock*.json`; lock saat ini berasal dari Termux ARM64. Python/curl host lain tidak dapat menggantikannya. Unduhan runtime/cache/binary tidak dimasukkan ke git.
+Gunakan JDK 21, Android SDK platform 36, NDK 27.2.12479018 (`ANDROID_NDK_HOME`), dan Gradle wrapper 8.13. NDK membangun helper ownership milik aplikasi untuk kedua ABI; binary Codex, Code Mode host, dan PRoot terpin tidak dipatch. Builder runtime memerlukan CPython, PRoot, dan QEMU opsional dengan versi **dan SHA-256 tepat** dalam `runtime-tools-lock*.json`; lock saat ini berasal dari Termux ARM64. Python/curl host lain tidak dapat menggantikannya. Unduhan runtime/cache/binary tidak dimasukkan ke git.
 
 ```sh
 python3 tools/prepare_runtime.py --abi arm64-v8a
@@ -47,7 +47,12 @@ python tools/runtime_probe.py
 python tools/stream_probe.py
 python tools/stream_probe.py --interrupt
 python tools/stream_probe.py --tool
+python tools/execution_policy_probe.py --codex /path/to/rootfs/usr/local/bin/codex --rootfs /path/to/rootfs --output-dir .runtime/execution-policy
 ```
+
+Persiapan runtime juga memeriksa subset schema app-server dan menjalankan probe kebijakan dengan executor terpin sebelum input APK diaktifkan. Penambahan field upstream boleh kompatibel; hilangnya kebijakan atau kontrak persetujuan yang dipakai APK menggagalkan gate. Probe memakai fixture lokal dan memverifikasi hash executable sebelum/sesudah; hasil Termux bukan bukti grant root untuk UID APK.
+
+Upgrade Codex dilakukan sebagai perubahan lock upstream terpisah: verifikasi download, generate/check schema, jalankan suite dan probe kedua ABI, lalu acceptance APK tanpa root serta root untuk root manager yang didukung sebelum build distribusi. Perubahan schema ditangani pada adapter/config APK; perubahan su/SELinux ditangani pada launcher. Executable Codex dan Code Mode host tetap resmi tanpa patch.
 
 Lihat `docs/VALIDATION.md` untuk bukti dan keterbatasan pengujian. Workflow menargetkan delapan APK: `arm64-v8a` / `x86_64` × `standalone` / `minimal` × `debug` / `release`. Nama: `coding-sachet-0.1.0-dev.N-<abi>-<standalone|minimal>-<debug|release>.apk`, dengan `SHA256SUMS.txt`, tag `v0.1.0-dev.N`, dan `versionCode=N`. Runtime dipersiapkan sekali per ABI lalu dipakai empat varian. Build Ubuntu memeriksa APK akhir, metadata, native ELF, checksum, kesetaraan manifest/native antardistribusi, fingerprint release, dan manifest non-debuggable.
 

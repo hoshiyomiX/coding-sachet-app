@@ -1,6 +1,8 @@
 package app.codingsachet
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
@@ -21,7 +23,11 @@ import app.codingsachet.core.*
             }, Modifier.weight(1f), color = Muted, size = 12)
             if (progress.reasoningSummary.isNotEmpty()) QuietControl("Ringkasan") { expanded = !expanded }
         }
-        if (expanded && progress.reasoningSummary.isNotEmpty()) Label(progress.reasoningSummary,
-            Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState()), color = Muted, size = 12)
+        val motion = appMotionEnabled()
+        AnimatedVisibility(expanded && progress.reasoningSummary.isNotEmpty(),
+            enter = if (motion) fadeIn(tween(150)) + expandVertically(tween(180)) else EnterTransition.None,
+            exit = if (motion) fadeOut(tween(150)) + shrinkVertically(tween(180)) else ExitTransition.None) {
+            Label(progress.reasoningSummary, Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState()), color = Muted, size = 12)
+        }
     }
 }

@@ -45,7 +45,16 @@ private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Pro
                         if (!state.runtimeReady) Action("Pasang runtime", !state.busy, accent = true) { engine.run { install() } }
                         Action("Periksa / perbaiki runtime", !state.busy && state.runtimeReady) { engine.run { setupTools() } }
                         Label(state.runtimeHealth?.let { if (it.toolsReady) "Coding tools terverifikasi" else "Coding tools belum lengkap" } ?: "Coding tools belum diperiksa", color = Muted, size = 13)
-                        Label(state.runtimeHealth?.let { if (it.sandboxReady) "Sandbox mount terverifikasi" else "Sandbox mount tidak tersedia di perangkat ini. Eksekusi di luar sandbox memerlukan persetujuan." } ?: "Sandbox belum diperiksa", color = Muted, size = 13)
+                        Label(when (state.runtimeAccess.privilege to state.runtimeAccess.rootStatus) {
+                            RuntimePrivilege.ROOT to RootStatus.GRANTED -> "Tool otomatis · root Android aktif"
+                            RuntimePrivilege.APP_UID to RootStatus.GRANTED -> "Tool otomatis · izin root tersedia; memakai akses aplikasi sampai sesi root terverifikasi"
+                            else -> "Tool otomatis · akses aplikasi Android"
+                        }, color = Muted, size = 13)
+                        if (state.runtimeAccess.privilege != RuntimePrivilege.ROOT) {
+                            Action("Coba akses root lagi", !state.busy) { engine.run { refreshRuntimeAccess(true) } }
+                        }
+                        state.runtimeAccess.detail?.let { Label(it, color = Muted, size = 13) }
+                        Label(state.runtimeHealth?.let { if (it.sandboxReady) "Sandbox mount terverifikasi" else "Sandbox Codex tidak digunakan oleh mode full access pada perangkat ini." } ?: "Sandbox belum diperiksa", color = Muted, size = 13)
                         state.runtimeHealth?.toolsReason?.let { Label(it, color = Muted, size = 13) }
                         state.runtimeHealth?.sandboxReason?.let { Label(it, color = Muted, size = 13) }
                         Label(if (BuildConfig.RUNTIME_DISTRIBUTION == "minimal") "Resource diunduh saat setup awal dan disimpan untuk perbaikan offline." else "Resource tersedia di aplikasi; pemasangan dapat dilakukan offline.", color = Muted, size = 13)

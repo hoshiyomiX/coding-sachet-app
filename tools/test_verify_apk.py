@@ -161,6 +161,7 @@ class ApkVerificationTest(unittest.TestCase):
                     {name: native / name for name in validate_runtime.NATIVE}, old['requiredPaths'])
         entries = {'assets/runtime/manifest.json': json.dumps(manifest).encode()}
         entries.update({f'lib/arm64-v8a/{p.name}': p.read_bytes() for p in native.iterdir()})
+        entries['lib/arm64-v8a/libsachet_ownership.so'] = fixtures.minimal_elf(183)
         if distribution == 'standalone':
             entries.update({'assets/runtime/' + n: p.read_bytes() for n, (p, _) in resources.items()})
         with zipfile.ZipFile(apk) as source:
@@ -191,6 +192,13 @@ class ApkVerificationTest(unittest.TestCase):
         self.rewrite(apk, {'assets/runtime/code-mode-host.bin': None})
         with self.assertRaisesRegex((AssertionError, ValueError), 'missing|Missing'):
             self.verify_distribution(apk, 'standalone')
+
+    def test_ownership_helper_missing_or_wrong_abi_rejected(self):
+        for replacement in (None, bytes(fixtures.minimal_elf(62)), b'corrupt'):
+            apk = self.distribution_fixture('minimal')
+            self.rewrite(apk, {'lib/arm64-v8a/libsachet_ownership.so': replacement})
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(AssertionError, 'ownership helper'):
+                self.verify_distribution(apk, 'minimal')
 
     def test_minimal_any_runtime_payload_rejected(self):
         for name in ('rootfs.bin', 'codex.bin', 'code-mode-host.bin'):

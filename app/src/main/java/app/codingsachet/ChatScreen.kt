@@ -39,7 +39,7 @@ import kotlinx.coroutines.launch
             if (moving) follow = !forward
         }
     }
-    LaunchedEffect(messages.size, messages.lastOrNull()?.text, state.tools, state.userInput, state.approvals) {
+    LaunchedEffect(messages.size, messages.lastOrNull()?.text, state.tools, state.userInput, state.approvals, state.turnProgress, state.activeAssistantMessageId) {
         if (shouldFollowLatest(follow, list.isScrollInProgress) && list.layoutInfo.totalItemsCount > 0)
             list.scrollToItem(list.layoutInfo.totalItemsCount - 1)
     }
@@ -47,7 +47,7 @@ import kotlinx.coroutines.launch
     val budget = composerBudget(maxHeight.value)
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.weight(1f).widthIn(max = 712.dp).fillMaxWidth()) {
-                if (messages.isEmpty()) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                if (messages.isEmpty() && !state.busy) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Label("Apa yang ingin kamu buat?", size = 28)
                 Spacer(Modifier.height(12.dp))
                 Label("Mulai dari ide, telusuri kode, atau susun rencana.", color = Muted)
@@ -63,7 +63,10 @@ import kotlinx.coroutines.launch
                     val turn = message.nativeTurnId
                     val thread = message.nativeThreadId
                     if (message.role == "assistant" && turn != null && thread != null &&
-                        ((state.toolCounts[turn] ?: 0) > 0 || state.tools.any { it.turnId == turn && it.threadId == thread })) ToolActivity(engine, state, thread, turn)
+                        ((state.toolCounts[turn] ?: 0) > 0 || state.tools.any { it.turnId == turn && it.threadId == thread }) &&
+                        messages.take(index).none { it.role == "assistant" && it.nativeTurnId == turn && it.nativeThreadId == thread }) {
+                        Column { ToolActivity(engine, state, thread, turn); Spacer(Modifier.height(24.dp)) }
+                    }
                     val shown = engine.visibleText(message.text)
                     if (message.role == "user") Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
                         SelectionContainer(Modifier.fillMaxWidth(.88f).background(Elevated, RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 12.dp)) { Label(shown, size = 15) }
@@ -74,8 +77,9 @@ import kotlinx.coroutines.launch
                                 previousDraft = prompt; editing = message.localId; prompt = shown
                             }
                         }
-                    } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                         RichMarkdownMessage(shown, message.partial, follow) { follow = it }
+                    } else AssistantResponse(message, state.activeAssistantMessageId, state.turnProgress) {
+                         RichMarkdownMessage(shown, message.partial, follow, showMessageCopy = false) { follow = it }
+                         if (canCopyAssistantReply(message, state.activeAssistantMessageId, state.busy)) CopyAction(shown, label = "Salin jawaban")
                     }
                 }
                 if ((state.session?.messageOffset ?: 0) + messages.size < (state.session?.totalMessages ?: 0)) item(key = "latest") {
@@ -89,12 +93,8 @@ import kotlinx.coroutines.launch
                     }
                 } }
                 state.session?.let { session ->
-                    if (session.compaction.phase != "idle" || session.contextUsage != null) item(key = "session-status") {
-                        Column(Modifier.padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (session.compaction.phase != "idle") Label("Compact ${if (session.compaction.automatic) "otomatis" else "native"} · ${session.compaction.phase}", color = Muted, size = 12)
-                            session.contextUsage?.let { usage -> Label("Request terakhir ${usage.lastTokens} token · total sesi ${usage.totalTokens}" +
-                                (usage.modelWindow?.let { " · jendela model $it" } ?: "") + " · bukan ukuran konteks saat ini", color = Muted, size = 11) }
-                        }
+                    if (session.compaction.phase != "idle") item(key = "session-status") {
+                        SessionTranscriptStatus(session)
                     }
                 }
                 if (state.session?.requiresHistoryRecovery == true) item(key = "recovery") { Card {
@@ -115,14 +115,16 @@ import kotlinx.coroutines.launch
                         }
                     }
                 } }
+                if (state.turnProgress.phase != TurnPhase.Idle && messages.none { showsAssistantProgress(it, state.activeAssistantMessageId, state.turnProgress) }) item(key = "pending-response") {
+                    PendingResponseStatus(messages, state.activeAssistantMessageId, state.turnProgress)
+                }
                 item(key = "end") { Spacer(Modifier.height(1.dp)) }
             }
             if (!follow && list.canScrollForward) Box(Modifier.align(Alignment.BottomCenter).background(Elevated, RoundedCornerShape(24.dp))) {
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
-        ThinkingIndicator(state.turnProgress)
-        Composer(engine, state, prompt, {
+        ChatComposer(engine, state, prompt, {
             prompt = it.take(32_000)
             if (editing == null) state.session?.let { session -> engine.updateDraft(session.id, prompt) }
         }, {
@@ -146,50 +148,5 @@ import kotlinx.coroutines.launch
             }
         }
         QuietControl("Batal") { confirmEdit = false }
-    } }
-}
-
-@Composable private fun Composer(engine: Engine, state: AppState, prompt: String, onText: (String) -> Unit, send: () -> Unit, budget: ComposerBudget) {
-    var menu by remember { mutableStateOf<String?>(null) }
-    val session = state.session
-    val model = state.nativeModels.find { it.model == session?.selectedModel }
-    val promptScroll = rememberScrollState()
-    LaunchedEffect(menu) { if (menu == "Model" && !state.busy && !state.metadataLoading && state.runtimeReady) engine.run { discoverNative() } }
-    Column(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
-        if (prompt.trimStart().startsWith("/")) Label("Slash command belum tersedia. Compact ada di menu percakapan.", color = Muted, size = 11)
-        if (prompt.contains("@")) Label("@file belum tersedia; isi file tidak disisipkan otomatis.", color = Muted, size = 11)
-        sendUnavailableReason(session, false)?.let { Label(it, color = Muted, size = 11) }
-        Column(Modifier.fillMaxWidth().height(budget.composer.dp).background(Elevated, RoundedCornerShape(24.dp)).border(1.dp, Border, RoundedCornerShape(24.dp)).padding(start = 14.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
-            BasicTextField(prompt, onText, enabled = !state.busy, modifier = Modifier.fillMaxWidth().height(budget.input.dp).verticalScroll(promptScroll).padding(end = 6.dp).semantics { contentDescription = "Pesan" },
-                textStyle = TextStyle(color = Ink, fontSize = 16.sp, lineHeight = 24.sp), cursorBrush = SolidColor(Ink),
-                decorationBox = { inner -> Box { if (prompt.isEmpty()) Label("Kirim pesan ke Coding Sachet", color = Muted, size = 16); inner() } })
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                QuietControl(model?.label ?: session?.selectedModel ?: state.provider.model.ifBlank { "Pilih model" }, !state.busy && !state.metadataLoading && session?.requiresHistoryRecovery != true, modifier = Modifier.weight(1f)) { menu = "Model" }
-                IconControl(if (state.busy) "stop" else "send", if (state.busy) "Hentikan task" else "Kirim pesan", state.busy || (prompt.isNotBlank() && state.runtimeReady && sendUnavailableReason(session, false) == null && !prompt.trimStart().startsWith("/")), primary = true) {
-                    if (state.busy) engine.run { stop() } else send()
-                }
-            }
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                QuietControl(session?.effort ?: "Effort default", !state.busy && !state.metadataLoading && session?.requiresHistoryRecovery != true && model?.efforts?.isNotEmpty() == true) { menu = "Effort" }
-                QuietControl(if (session?.mode == "plan") "Plan" else "Build", !state.busy && !state.metadataLoading && session?.requiresHistoryRecovery != true && model != null && state.nativeModes.containsAll(setOf("plan", "default"))) { menu = "Mode" }
-            }
-        }
-    }
-    menu?.let { title -> Dialog(onDismissRequest = { menu = null }) {
-        Column(Modifier.heightIn(max = 480.dp).background(Elevated, RoundedCornerShape(16.dp)).padding(16.dp).verticalScroll(rememberScrollState())) {
-            Row(verticalAlignment = Alignment.CenterVertically) { Label(title, Modifier.weight(1f), size = 18); IconControl("close", "Tutup menu") { menu = null } }
-            when (title) {
-                "Model" -> {
-                    if (state.metadataLoading) Label("Memuat model…", color = Muted, size = 13)
-                    ErrorNotice(state.error, engine::clearError)
-                    state.nativeModels.forEach { candidate -> QuietControl(candidate.label, !state.busy && !state.metadataLoading, selected = candidate.model == model?.model) {
-                        engine.run { selectNative(candidate.model, candidate.defaultEffort?.takeIf { it in candidate.efforts }, session?.mode) }; menu = null
-                    } }
-                    if (!state.busy && !state.metadataLoading && state.nativeModels.isEmpty() && state.error == null) Label("Daftar model kosong.", color = Muted)
-                }
-                "Effort" -> model?.efforts?.forEach { effort -> QuietControl(effort, selected = effort == session?.effort) { engine.run { selectNative(model.model, effort, session?.mode) }; menu = null } }
-                "Mode" -> listOf("plan" to "Plan", "default" to "Build").forEach { (mode, name) -> QuietControl(name, selected = session?.mode == mode) { engine.run { selectNative(model!!.model, session?.effort, mode) }; menu = null } }
-            }
-        }
     } }
 }

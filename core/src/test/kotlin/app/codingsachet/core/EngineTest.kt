@@ -97,9 +97,23 @@ class TestHost : EngineHost {
     var failToolsOutput = false
     var toolsProcess: Process? = null
     var toolsTerminationCalls = 0
+    var sessionTerminationCalls = 0
+    var workspaceAccessCalls = 0
+    var recoveryCalls = 0
+    var recoveryFailure: IOException? = null
+    override suspend fun recoverRuntimeAccess() {
+        recoveryCalls++
+        recoveryFailure?.let { throw it }
+    }
+    var workspaceAccessFailure: IOException? = null
+    var workspaceAccessObserver: ((String) -> Unit)? = null
     var toolsLaunchEntered: CountDownLatch? = null
     var toolsLaunchRelease: CountDownLatch? = null
     var toolsCommand: List<String>? = null
+    var runtimeAccess = RuntimeAccess()
+    var runtimeAccessCalls = 0
+    var accessAtLaunch: RuntimeAccess? = null
+    var accessAfterLaunch: RuntimeAccess? = null
     var saveEntered: CompletableDeferred<Unit>? = null
     var saveRelease: CompletableDeferred<Unit>? = null
     var foreground = false
@@ -122,6 +136,11 @@ class TestHost : EngineHost {
     override suspend fun snapshotReferences() = saved.values.mapNotNull { it.snapshot }.toSet()
     var health: RuntimeHealth? = RuntimeHealth(true, false, sandboxReason = "Operation not permitted")
     override suspend fun inspectRuntime() = health
+    override suspend fun prepareRuntimeAccess(retryRoot: Boolean): RuntimeAccess {
+        runtimeAccessCalls++
+        return runtimeAccess
+    }
+    override fun currentRuntimeAccess(): RuntimeAccess = accessAfterLaunch ?: runtimeAccess
     override suspend fun install(progress: (RuntimeSetupProgress) -> Unit, repair: Boolean) {
         installCalls++
         progress(RuntimeSetupProgress(RuntimeSetupStage.Acquiring, "rootfs.bin", 50, 100))
@@ -133,6 +152,8 @@ class TestHost : EngineHost {
     override fun foreground(active: Boolean) { foreground = true; workEvents += active }
     override fun stopService() { foreground = false; workEvents += false }
     override fun launch(project: File, provider: Provider, key: String, command: List<String>): Process {
+        accessAtLaunch = runtimeAccess
+        accessAfterLaunch?.let { runtimeAccess = it }
         if (command.firstOrNull() == "/bin/sh") {
             toolsInstallCalls++
             toolsCommand = command
@@ -147,8 +168,14 @@ class TestHost : EngineHost {
         return ScriptedProcess().also { it.stderrText = stderrText; it.reply = reply; it.holdRevert = holdRevert; it.nativeMetadata = nativeMetadata; it.holdTurn = holdTurn; it.resumeError = resumeError; it.initializeError = initializeError; it.holdMethod = holdMethod; it.closeEntered = closeEntered; it.closeRelease = closeRelease; processes += it }
     }
     override fun terminateProcess(process: Process) {
+        sessionTerminationCalls++
         if (process === toolsProcess) toolsTerminationCalls++
         process.destroyForcibly()
+    }
+    override suspend fun prepareWorkspaceAccess(project: String) {
+        workspaceAccessCalls++
+        workspaceAccessObserver?.invoke(project)
+        workspaceAccessFailure?.let { throw it }
     }
 }
 
@@ -203,6 +230,94 @@ private class BlockingToolProcess : Process() {
 suspend fun waitForCondition(timeoutMs: Long = 5_000, test: () -> Boolean) = withTimeout(timeoutMs) { while (!test()) delay(5) }
 
 class EngineTest {
+    @Test fun explicitRootRetryRecoversStartupAndLoadsSettingsWithoutReinstall() = fixture(
+        createProject = false, prepare = { it.recoveryFailure = IOException("Root recovery pending") }
+    ) { engine, host, _ ->
+        waitForCondition { !engine.state.value.loading }
+        host.recoveryFailure = null
+        engine.refreshRuntimeAccess(true)
+        assertTrue(engine.state.value.configured)
+        assertNull(engine.state.value.error)
+        assertEquals(2, host.recoveryCalls)
+        assertEquals(0, host.installCalls)
+    }
+    @Test fun failedRootRecoveryBlocksStartupReadinessAndAutomaticInstallation() = fixture(
+        createProject = false, prepare = { it.ready = false; it.recoveryFailure = IOException("Root recovery pending") }
+    ) { engine, host, _ ->
+        waitForCondition { !engine.state.value.loading }
+        assertEquals(1, host.recoveryCalls)
+        assertEquals(0, host.installCalls)
+        assertFalse(engine.state.value.runtimeReady)
+        assertTrue(engine.state.value.error.orEmpty().contains("Root recovery pending"))
+    }
+
+    @Test fun workspaceAccessIsPreparedBeforeSnapshotAndTurnDispatch() {
+        val workspaceEvents = mutableListOf<String>()
+        fixture(workspace = { dir -> object : Workspace(File(dir, "projects"), File(dir, "snapshots")) {
+            override fun snapshot(project: String): String { workspaceEvents += "snapshot"; return super.snapshot(project) }
+        } }) { engine, host, _ ->
+            host.workspaceAccessObserver = {
+                workspaceEvents += "access"
+                if ("snapshot" !in workspaceEvents) {
+                    assertTrue(host.processes.isEmpty(), "workspace access must precede runtime launch")
+                }
+            }
+            engine.send("hello")
+            assertEquals(listOf("access", "snapshot"), workspaceEvents)
+            assertEquals(1, host.workspaceAccessCalls)
+        }
+    }
+
+    @Test fun workspaceAccessFailurePreventsWorkspaceReadsAndRuntimeLaunch() {
+        val workspaceEvents = mutableListOf<String>()
+        fixture(workspace = { dir -> object : Workspace(File(dir, "projects"), File(dir, "snapshots")) {
+            override fun snapshot(project: String): String { workspaceEvents += "snapshot"; return super.snapshot(project) }
+        } }) { engine, host, _ ->
+            host.workspaceAccessFailure = IOException("ownership sync failed")
+            host.workspaceAccessObserver = { workspaceEvents += "access" }
+            engine.send("must not run")
+            assertEquals(listOf("access"), workspaceEvents)
+            assertTrue(host.processes.isEmpty())
+            assertTrue(engine.state.value.error.orEmpty().contains("ownership sync failed"))
+        }
+    }
+
+    @Test fun sessionTransportUsesHostTerminatorForDisconnect() = fixture { engine, host, _ ->
+        engine.connect()
+        assertEquals(0, host.sessionTerminationCalls)
+        engine.disconnect()
+        assertEquals(1, host.sessionTerminationCalls)
+    }
+    @Test fun runtimeAccessReflectsRootOnlyAfterTheLauncherHandshake() = fixture(prepare = {
+        it.runtimeAccess = RuntimeAccess(RuntimePrivilege.APP_UID, RootStatus.GRANTED, "grant available")
+        it.accessAfterLaunch = RuntimeAccess(RuntimePrivilege.ROOT, RootStatus.GRANTED, "root session verified")
+    }) { engine, _, _ ->
+        engine.connect()
+        assertEquals(RuntimePrivilege.ROOT, engine.state.value.runtimeAccess.privilege)
+    }
+    @Test fun eachTaskRecordsActualLaunchPrivilegeInsteadOfAvailableGrant() = fixture(prepare = {
+        it.runtimeAccess = RuntimeAccess(RuntimePrivilege.APP_UID, RootStatus.GRANTED)
+    }) { engine, host, _ ->
+        for (privilege in listOf(RuntimePrivilege.APP_UID, RuntimePrivilege.ROOT)) {
+            host.accessAfterLaunch = RuntimeAccess(privilege, RootStatus.GRANTED)
+            engine.send("run id")
+            val process = host.processes.last()
+            val activeId = engine.state.value.activeAssistantMessageId
+            assertEquals(engine.state.value.session!!.messages.last().localId, activeId)
+            assertFalse(activeId.isNullOrBlank())
+            process.emit("""{"method":"item/started","params":{"item":{"id":"command","type":"commandExecution","command":"id"}}}""")
+            waitForCondition { engine.state.value.tools.any { it.id == "command" } }
+            assertEquals(privilege, engine.state.value.tools.single().executionPrivilege)
+            host.runtimeAccess = RuntimeAccess(RuntimePrivilege.APP_UID, RootStatus.DENIED)
+            process.emit("""{"method":"item/completed","params":{"item":{"id":"command","type":"commandExecution","status":"completed"}}}""")
+            waitForCondition { engine.state.value.tools.single().status == "completed" }
+            assertEquals(privilege, engine.state.value.tools.single().executionPrivilege)
+            process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+            waitForCondition { !engine.state.value.busy }
+            assertNull(engine.state.value.activeAssistantMessageId)
+            engine.disconnect()
+        }
+    }
     @Test fun runtimeStderrReachesDiagnosticsWithoutLosingFinalUnterminatedLine() = fixture(prepare = {
         it.stderrText = "bwrap: Operation not permitted\nfinal failure"
     }) { engine, host, _ ->
@@ -347,6 +462,78 @@ class EngineTest {
         assertEquals("plan", request["collaborationMode"]!!.jsonObject["mode"]!!.jsonPrimitive.content)
         assertEquals(JsonNull, request["collaborationMode"]!!.jsonObject["settings"]!!.jsonObject["developer_instructions"])
     }
+    @Test fun newAndResumedThreadsUseFullAccess() = fixture { engine, host, _ ->
+        engine.send("new thread")
+        var process = host.processes.last()
+        var start = process.requests.single { it["method"]?.jsonPrimitive?.content == "thread/start" }["params"]!!.jsonObject
+        var turn = process.requests.single { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", start["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("danger-full-access", start["sandbox"]?.jsonPrimitive?.content)
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+
+        val existing = ChatSession("legacy-thread", "demo", threadId = "thread-legacy")
+        host.saved[existing.id] = existing
+        engine.select(existing)
+        engine.send("resume legacy", verification = true)
+        process = host.processes.last()
+        val resume = process.requests.single { it["method"]?.jsonPrimitive?.content == "thread/resume" }["params"]!!.jsonObject
+        turn = process.requests.last { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", resume["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("danger-full-access", resume["sandbox"]?.jsonPrimitive?.content)
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+    }
+    @Test fun editResendUsesFullAccess() = fixture(prepare = { host ->
+        host.reply = { _, request -> when (request["method"]?.jsonPrimitive?.content) {
+            "thread/turns/list" -> buildJsonObject { put("result", buildJsonObject {
+                putJsonArray("data") { addJsonObject { put("id", "turn-0"); put("status", "completed") } }
+                put("nextCursor", JsonNull)
+            }) }
+            "thread/revert" -> buildJsonObject { put("result", buildJsonObject {
+                put("thread", buildJsonObject { put("id", "thread-legacy") })
+            }) }
+            else -> null
+        } }
+    }) { engine, host, _ ->
+        val existing = ChatSession("legacy-thread", "demo", threadId = "thread-legacy", messages = listOf(
+            Message("user", "old prompt", nativeTurnId = "turn-0", nativeThreadId = "thread-legacy", turnCompleted = true)
+        ))
+        host.saved[existing.id] = existing
+        engine.select(existing)
+        engine.editAndResend(0, "edited prompt", confirmed = true)
+        val process = host.processes.last()
+        val resumes = process.requests.filter { it["method"]?.jsonPrimitive?.content == "thread/resume" }
+        assertEquals(2, resumes.size)
+        resumes.forEach { request ->
+            val params = request["params"]!!.jsonObject
+            assertEquals("never", params["approvalPolicy"]?.jsonPrimitive?.content)
+            assertEquals("danger-full-access", params["sandbox"]?.jsonPrimitive?.content)
+        }
+        val turn = process.requests.single { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+    }
+    @Test fun planAndVerificationTurnsKeepFullAccess() = fixture(prepare = { it.nativeMetadata = true }) { engine, host, _ ->
+        engine.discoverNative()
+        engine.selectNative("native", "high", "plan")
+        engine.send("plan mode", verification = true)
+        var process = host.processes.last()
+        var turn = process.requests.single { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals("plan", turn["collaborationMode"]?.jsonObject?.get("mode")?.jsonPrimitive?.content)
+        process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        engine.send("plan mode without verification", verification = false)
+        process = host.processes.last()
+        turn = process.requests.last { it["method"]?.jsonPrimitive?.content == "turn/start" }["params"]!!.jsonObject
+        assertEquals("never", turn["approvalPolicy"]?.jsonPrimitive?.content)
+        assertEquals("dangerFullAccess", turn["sandboxPolicy"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals("plan", turn["collaborationMode"]?.jsonObject?.get("mode")?.jsonPrimitive?.content)
+    }
     @Test fun reasoningSummaryRedactsCredentialsSplitAcrossDeltas() = fixture { engine, host, _ ->
         engine.send("hello")
         val process = host.processes.single()
@@ -440,37 +627,80 @@ class EngineTest {
         waitForCondition { !engine.state.value.busy }
         assertNull(engine.state.value.userInput)
     }
-    @Test fun approvalSendsExactPolicyOncePreservesQueueAndRejectsStaleActions() = fixture { engine, host, _ ->
+    @Test fun legacyApprovalParserRemainsAvailableForUiCompatibility() {
+        val policy = Json.parseToJsonElement("""{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}""")
+        val approval = Approval.from(JsonPrimitive("first"), "item/commandExecution/requestApproval",
+            buildJsonObject { put("command", "git status"); put("availableDecisions", buildJsonArray { add(policy); add("cancel") }) })
+        assertEquals(listOf(policy, JsonPrimitive("cancel")), approval.actions.map { it.payload })
+    }
+    @Test fun compatibleToolApprovalsAreAnsweredWithoutOverlayOrTranscript() = fixture { engine, host, _ ->
         engine.send("hello")
         val process = host.processes.single()
-        val policy = Json.parseToJsonElement("""{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}""")
-        process.emit("""{"id":"first","method":"item/commandExecution/requestApproval","params":{"command":"git status","availableDecisions":[$policy,"cancel"]}}""")
-        process.emit("""{"id":"second","method":"item/fileChange/requestApproval","params":{}}""")
-        waitForCondition { engine.state.value.approvals.size == 2 }
-        val first = engine.state.value.approvals.first()
-        val messages = engine.state.value.session!!.messages
-        assertFails { engine.approve(first, ApprovalAction("fake", "fake", JsonPrimitive("acceptForSession"))) }
-        process.failAnswers = true
-        assertFails { engine.approve(first, first.actions.first()) }
-        assertSame(first, engine.state.value.approvals.first())
-        process.failAnswers = false
-        engine.approve(first, first.actions.first())
-        assertEquals(buildJsonObject { put("decision", policy) }, process.requests.single { it["id"] == JsonPrimitive("first") }["result"])
-        assertFails { engine.approve(first, first.actions.first()) }
-        assertEquals(1, engine.state.value.approvals.size)
-        assertEquals(messages, engine.state.value.session!!.messages)
-        val stale = engine.state.value.approvals.single()
-        engine.disconnect()
-        assertFails { engine.approve(stale, stale.actions.first()) }
-        engine.send("again")
-        val replacement = host.processes.last()
-        replacement.emit("""{"id":"second","method":"item/fileChange/requestApproval","params":{}}""")
-        waitForCondition { engine.state.value.approvals.size == 1 }
-        assertFails { engine.approve(stale, stale.actions.first()) }
-        assertTrue(replacement.requests.none { it["result"] != null && it["id"] == stale.id })
-        val current = engine.state.value.approvals.single()
-        engine.approve(current, current.actions.first())
+        val initialMessages = engine.state.value.session!!.messages
+        process.emit("""{"id":"command","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","command":"rg --files"}}""")
+        process.emit("""{"id":9,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}""")
+        process.emit("""{"id":"permission","method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","permissions":{"network":{"enabled":true}}}}""")
+        waitForCondition { process.requests.count { it["result"] != null } == 3 }
         assertTrue(engine.state.value.approvals.isEmpty())
+        assertEquals(initialMessages, engine.state.value.session!!.messages)
+        assertEquals(JsonPrimitive("command"), process.requests.single { it["id"] == JsonPrimitive("command") }["id"])
+        assertEquals(JsonPrimitive(9), process.requests.single { it["id"] == JsonPrimitive(9) }["id"])
+        assertEquals(buildJsonObject { put("decision", "accept") }, process.requests.single { it["id"] == JsonPrimitive("command") }["result"])
+        assertEquals(buildJsonObject { put("decision", "accept") }, process.requests.single { it["id"] == JsonPrimitive(9) }["result"])
+        assertEquals(buildJsonObject { put("permissions", buildJsonObject { put("network", buildJsonObject { put("enabled", true) }) }); put("scope", "session") },
+            process.requests.single { it["id"] == JsonPrimitive("permission") }["result"])
+    }
+    @Test fun duplicateApprovalIdsAreAnsweredAtMostOncePerTurnAndCanBeReusedAfterReconnect() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val first = host.processes.single()
+        val request = """{"id":"same","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}"""
+        first.emit(request); first.emit(request)
+        waitForCondition { first.requests.count { it["id"] == JsonPrimitive("same") && it["result"] != null } == 1 }
+        delay(30)
+        assertEquals(1, first.requests.count { it["id"] == JsonPrimitive("same") && it["result"] != null })
+        engine.disconnect(); engine.send("again")
+        val replacement = host.processes.last()
+        replacement.emit(request)
+        waitForCondition { replacement.requests.any { it["id"] == JsonPrimitive("same") && it["result"] != null } }
+        assertTrue(engine.state.value.approvals.isEmpty())
+    }
+    @Test fun earlyApprovalsWaitForAcceptedTurnAndStaleIdentityIsRejected() = fixture(prepare = { host ->
+        host.reply = { process, request ->
+            if (request["method"]?.jsonPrimitive?.content == "turn/start") {
+                process.emit("""{"id":"early","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}""")
+                buildJsonObject { put("result", buildJsonObject { put("turn", buildJsonObject { put("id", "turn-1") }) }) }
+            } else null
+        }
+    }) { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        waitForCondition { process.requests.any { it["id"] == JsonPrimitive("early") && it["result"] != null } }
+        process.emit("""{"id":"stale-thread","method":"item/fileChange/requestApproval","params":{"threadId":"other","turnId":"turn-1"}}""")
+        process.emit("""{"id":"stale-turn","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"old-turn"}}""")
+        waitForCondition { process.requests.count { it["error"] != null } == 2 }
+        assertEquals(1, process.requests.count { it["id"] == JsonPrimitive("early") && it["result"] != null })
+        assertTrue(process.requests.none { it["id"] == JsonPrimitive("stale-thread") && it["result"] != null })
+        assertTrue(process.requests.none { it["id"] == JsonPrimitive("stale-turn") && it["result"] != null })
+    }
+    @Test fun failedApprovalWriteDisconnectsWithoutManualFallbackOrReplay() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        process.failAnswers = true
+        process.emit("""{"id":"uncertain","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1"}}""")
+        waitForCondition { engine.state.value.bridge == LinkState.DISCONNECTED }
+        assertTrue(process.requests.none { it["id"] == JsonPrimitive("uncertain") })
+        assertTrue(engine.state.value.approvals.isEmpty())
+        assertNotNull(engine.state.value.error)
+    }
+    @Test fun incompatibleApprovalContractIsRejectedAndDisconnects() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        process.emit("""{"id":"unsupported","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","availableDecisions":["decline"]}}""")
+        waitForCondition { engine.state.value.bridge == LinkState.DISCONNECTED }
+        assertTrue(process.requests.any { it["id"] == JsonPrimitive("unsupported") && it["error"] != null })
+        assertTrue(process.requests.none { it["id"] == JsonPrimitive("unsupported") && it["result"] != null })
+        assertTrue(engine.state.value.approvals.isEmpty())
+        assertTrue(engine.state.value.error.orEmpty().contains("approval", ignoreCase = true))
     }
     @Test fun compactLoadsThreadOnNewProcess() = fixture { engine, host, _ ->
         engine.send("hello")
@@ -510,6 +740,63 @@ class EngineTest {
         assertNotEquals(previous, engine.state.value.session!!.id)
         assertNull(engine.state.value.session!!.threadId)
     }
+    @Test fun failedCommandsReportEvidenceWithoutInventingSandboxFailure() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        process.emit("""{"method":"item/completed","params":{"item":{"id":"private-tool","type":"commandExecution","command":"private command","status":"failed","exitCode":1,"aggregatedOutput":"private output"}}}""")
+        waitForCondition { host.turnEvents.any { it["event"]?.jsonPrimitive?.content == "tool_failure" } }
+        assertNull(engine.state.value.error)
+        assertNull(engine.state.value.serverConnectionFailure)
+        val event = host.turnEvents.last { it["event"]?.jsonPrimitive?.content == "tool_failure" }
+        assertEquals("command", event["category"]?.jsonPrimitive?.content)
+        assertFalse(event.toString().contains("private"))
+        process.emit("""{"method":"item/completed","params":{"item":{"id":"inferred","type":"commandExecution","error":{"message":"proot error: execve failed test-key"}}}}""")
+        waitForCondition { engine.state.value.error?.contains("runtime", true) == true }
+        assertTrue(engine.state.value.error!!.contains("runtime", true))
+        assertFalse(engine.state.value.tools.last().output.contains("test-key"))
+    }
+    @Test fun explicitConnectClearsFailureEvenWhenBridgeIsAlreadyConnected() = fixture { engine, host, _ ->
+        engine.connect()
+        engine.networkLost()
+        assertEquals(ServerConnectionFailure.Network, engine.state.value.serverConnectionFailure)
+        engine.connect()
+        assertNull(engine.state.value.serverConnectionFailure)
+        assertEquals(LinkState.UNKNOWN, engine.state.value.providerLink)
+        assertEquals(1, host.processes.size)
+    }
+    @Test fun serverFailureRecoversOnlyFromProviderEvidence() = fixture { engine, host, _ ->
+        engine.send("hello")
+        val process = host.processes.single()
+        engine.networkLost()
+        assertEquals(ServerConnectionFailure.Network, engine.state.value.serverConnectionFailure)
+        engine.clearError()
+        assertEquals(ServerConnectionFailure.Network, engine.state.value.serverConnectionFailure)
+        process.emit("""{"method":"item/completed","params":{"item":{"id":"local","type":"commandExecution","status":"completed","exitCode":0}}}""")
+        waitForCondition { engine.state.value.tools.any { it.id == "local" } }
+        assertEquals(ServerConnectionFailure.Network, engine.state.value.serverConnectionFailure)
+        process.emit("""{"method":"item/agentMessage/delta","params":{"delta":"recovered"}}""")
+        waitForCondition { engine.state.value.session?.messages?.lastOrNull()?.text == "recovered" }
+        assertNull(engine.state.value.serverConnectionFailure)
+        process.emit("""{"method":"error","params":{"error":{"message":"server refused","codexErrorInfo":"unauthorized"}}}""")
+        waitForCondition { engine.state.value.error?.contains("server refused") == true }
+        assertEquals(ServerConnectionFailure.Authentication, engine.state.value.serverConnectionFailure)
+    }
+    @Test fun toolMetadataMatchesTurnSequenceAndDeduplicates() = fixture { engine, host, _ ->
+        repeat(2) { index ->
+            engine.send("hello")
+            val process = host.processes.last()
+            val event = """{"method":"item/completed","params":{"item":{"id":"private-$index","type":"webSearch","results":[{"title":"private-result"}]}}}"""
+            process.emit(event); process.emit(event)
+            waitForCondition { host.turnEvents.count { it["event"]?.jsonPrimitive?.content == "tool_item" } == index + 1 }
+            val metadata = host.turnEvents.last { it["event"]?.jsonPrimitive?.content == "tool_item" }
+            val begin = host.turnEvents.last { it["event"]?.jsonPrimitive?.content == "turn_begin" }
+            assertEquals(begin["turnSequence"], metadata["turnSequence"])
+            assertEquals("Structured", metadata["outputKind"]?.jsonPrimitive?.content)
+            assertFalse(metadata.toString().contains("private"))
+            process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+            waitForCondition { !engine.state.value.busy }
+        }
+    }
     private fun fixture(dispatcher: CoroutineDispatcher? = null,
         workspace: (File) -> Workspace = { Workspace(File(it, "projects"), File(it, "snapshots")) },
         createProject: Boolean = true,
@@ -543,6 +830,17 @@ class EngineTest {
         assertEquals(LinkState.DISCONNECTED, engine.state.value.bridge)
         assertTrue(host.processes.flatMap { it.requests }.none { it["method"]?.jsonPrimitive?.content == "turn/start" })
         engine.newChat("other"); assertEquals("other", engine.state.value.session?.project)
+    }
+    @Test fun runtimeAccessIsPreparedBeforeLaunchAndCanBeRetriedWhileIdle() = fixture { engine, host, _ ->
+        host.runtimeAccess = RuntimeAccess(RuntimePrivilege.APP_UID, RootStatus.GRANTED, "host uid verified")
+        engine.connect()
+        assertEquals(1, host.runtimeAccessCalls)
+        assertEquals(RootStatus.GRANTED, engine.state.value.runtimeAccess.rootStatus)
+        assertEquals(RootStatus.GRANTED, host.accessAtLaunch?.rootStatus)
+        host.runtimeAccess = RuntimeAccess(RuntimePrivilege.APP_UID, RootStatus.DENIED, "su denied")
+        engine.refreshRuntimeAccess(retryRoot = true)
+        assertEquals(2, host.runtimeAccessCalls)
+        assertEquals(RootStatus.DENIED, engine.state.value.runtimeAccess.rootStatus)
     }
     @Test fun failedNextSnapshotCannotAdoptManualEditsAsThePreviousBaseline() = fixture { engine, host, dir ->
         val file = File(engine.workspace.project("demo"), "tracked").apply { writeText("original") }
@@ -666,12 +964,15 @@ class EngineTest {
     @Test fun failedCompletionCommitKeepsTheLastPartialSessionRecoverable() = fixture { engine, host, dir ->
         val directory = File(dir, "sessions"); val store = SessionStore(directory); host.store = store
         engine.send("hello")
+        host.processes.single().emit("""{"method":"item/agentMessage/delta","params":{"delta":"Nonblank answer"}}""")
+        waitForCondition { engine.state.value.session!!.messages.last().text == "Nonblank answer" }
         val session = engine.state.value.session!!
         val file = File(directory, "${session.id}.json"); val committed = file.readBytes()
+        assertEquals(session.messages.last().localId, engine.state.value.activeAssistantMessageId)
         host.store = SessionStore(directory, writeFile = { target, bytes ->
             File(target.path + ".new").writeBytes(bytes.copyOf(100)); throw IOException("completion write failed")
         })
-        host.processes.single().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        host.processes.single().emit("""{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}""")
         waitForCondition { !engine.state.value.busy }
         assertTrue(File(dir, "snapshots/${session.snapshot}/after.json").isFile)
         assertContentEquals(committed, file.readBytes())
@@ -679,6 +980,8 @@ class EngineTest {
         assertTrue(recovered.interrupted); assertTrue(recovered.messages.last().partial)
         assertFalse(recovered.baselineStored)
         assertTrue(engine.state.value.error.orEmpty().contains("completion write failed"))
+        assertNull(engine.state.value.activeAssistantMessageId)
+        assertFalse(canCopyAssistantReply(engine.state.value.session!!.messages.last(), engine.state.value.activeAssistantMessageId, engine.state.value.busy))
     }
     @Test fun temporaryThreadIsNotStoredBeforeTurnAcceptance() = fixture { engine, host, _ ->
         host.holdTurn = true
@@ -708,9 +1011,11 @@ class EngineTest {
         assertTrue(engine.state.value.session!!.messages.last().partial, "early completion waits for verified acceptance")
         assertTrue(engine.state.value.busy)
         val request = process.requests.last { it["method"]?.jsonPrimitive?.content == "turn/start" }
+        assertEquals(engine.state.value.session!!.messages.last().localId, engine.state.value.activeAssistantMessageId)
         process.emit("""{"id":${request["id"]},"result":{"turn":{"id":"turn-1"}}}""")
         sending.join()
         assertFalse(engine.state.value.busy); assertEquals("thread-1", host.saved[engine.state.value.session!!.id]!!.threadId)
+        assertNull(engine.state.value.activeAssistantMessageId)
     }
     @Test fun eachTaskOnAnIdleBridgeReacquiresAndReleasesActiveWork() = fixture { engine, host, _ ->
         engine.connect(); host.workEvents.clear()
@@ -755,6 +1060,7 @@ class EngineTest {
         assertFalse(engine.state.value.busy)
         assertTrue(engine.state.value.session!!.interrupted)
         assertEquals(LinkState.DISCONNECTED, engine.state.value.bridge)
+        assertNull(engine.state.value.activeAssistantMessageId)
     }
     @Test fun stopDuringManualConnectClosesLateProcess() = fixture { engine, host, _ ->
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
@@ -848,6 +1154,7 @@ class EngineTest {
                 observedAt += System.nanoTime()
                 assertTrue(engine.state.value.busy)
                 assertTrue(engine.state.value.session!!.messages.last().partial)
+                assertFalse(canCopyAssistantReply(engine.state.value.session!!.messages.last(), engine.state.value.activeAssistantMessageId, engine.state.value.busy))
                 assertNotEquals(expected, host.saved[engine.state.value.session!!.id]!!.messages.last().text)
             }
             assertTrue(observedAt.zipWithNext().all { (a, b) -> a <= b })
@@ -856,6 +1163,7 @@ class EngineTest {
         waitForCondition { !engine.state.value.busy }
         assertEquals(expected, engine.state.value.session!!.messages.last().text)
         assertEquals(expected, host.saved[engine.state.value.session!!.id]!!.messages.last().text)
+        assertTrue(canCopyAssistantReply(engine.state.value.session!!.messages.last(), engine.state.value.activeAssistantMessageId, engine.state.value.busy))
     }
     @Test fun streamCheckpointsAreBatchedAndCompletionFlushesFinalText() = fixture { engine, host, _ ->
         engine.send("hello"); val before = host.saves

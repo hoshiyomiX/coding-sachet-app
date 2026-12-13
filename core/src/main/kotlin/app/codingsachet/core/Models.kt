@@ -18,10 +18,8 @@ import java.net.URI
     fun config(): String {
         val p = validated()
         require(model.isEmpty() || model.matches(Regex("[a-zA-Z0-9_./:+-]{1,200}"))) { "Model tidak valid" }
-        return (if (model.isNotEmpty()) "model = \"$model\"\n" else "") + """
+        return (if (model.isNotEmpty()) "model = \"$model\"\n" else "") + CodexExecutionPolicy.configToml() + "\n" + """
             model_provider = "sachet"
-            approval_policy = "on-request"
-            sandbox_mode = "read-only"
             [model_providers.sachet]
             name = "Custom provider"
             base_url = "${p.baseUrl.replace("\\", "\\\\").replace("\"", "\\\"")}"

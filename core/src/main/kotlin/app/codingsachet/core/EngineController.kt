@@ -12,8 +12,10 @@ data class AppState(
     val provider: Provider = Provider(), val projects: List<String> = emptyList(),
     val session: ChatSession? = null, val history: List<ChatSession> = emptyList(),
     val bridge: LinkState = LinkState.UNKNOWN, val providerLink: LinkState = LinkState.UNKNOWN,
+    val serverConnectionFailure: ServerConnectionFailure? = null,
     val busy: Boolean = false, val metadataLoading: Boolean = false, val runtimeReady: Boolean = false,
     val runtimeHealth: RuntimeHealth? = null,
+    val runtimeAccess: RuntimeAccess = RuntimeAccess(),
     val activity: List<Activity> = emptyList(), val approvals: List<Approval> = emptyList(),
     val error: String? = null, val info: String = "", val lastEvent: Long? = null,
     val nativeModels: List<NativeModel> = emptyList(), val nativeModes: Set<String> = emptySet(),
@@ -27,6 +29,7 @@ data class AppState(
     val runtimeProgress: String = "", val storageInfo: String = "",
     val runtimeSetup: RuntimeSetupProgress? = null,
     val turnProgress: TurnProgress = TurnProgress(),
+    val activeAssistantMessageId: String? = null,
 )
 
 interface EngineHost {
@@ -53,6 +56,10 @@ interface EngineHost {
     suspend fun snapshotReferences(): Set<String>
     suspend fun install(progress: (RuntimeSetupProgress) -> Unit, repair: Boolean = false)
     suspend fun inspectRuntime(): RuntimeHealth? = null
+    suspend fun recoverRuntimeAccess() {}
+    suspend fun prepareRuntimeAccess(retryRoot: Boolean = false): RuntimeAccess = RuntimeAccess()
+    fun currentRuntimeAccess(): RuntimeAccess = RuntimeAccess()
+    suspend fun prepareWorkspaceAccess(project: String) {}
     fun maintenanceDirectory(): File? = null
     fun launch(project: File, provider: Provider, key: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process
     fun terminateProcess(process: Process) { process.destroyForcibly() }
@@ -68,6 +75,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)) {
     private val mutable = MutableStateFlow(AppState())
     private val turnDiagnostics = TurnDiagnostics(host::turnDiagnostic)
+    private val toolDiagnostics = ToolDiagnostics(host::turnDiagnostic)
     val state = mutable.asStateFlow()
     private var apiKey = ""
     private var rpc: RpcClient? = null
@@ -91,6 +99,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var acceptedTurnId: String? = null
     private val eventLock = Mutex()
     private val pendingTurnEvents = ArrayDeque<JsonObject>()
+    private val automaticApprovalIds = mutableSetOf<JsonElement>()
     private var pendingEventChars = 0
     private var turnCompleted = false
     private var completedTurnId: String? = null
@@ -98,6 +107,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var resendPrefix: ChatSession? = null
     private val searchCursors = mutableSetOf<String>()
     private var taskSessionId: String? = null
+    private var taskExecutionPrivilege: RuntimePrivilege? = null
     private var taskSnapshotId: String? = null
     private var closingOperation: Job? = null
     private var draftJob: Job? = null
@@ -108,18 +118,24 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private var compactAcknowledged = false
     private var compactTerminal: String? = null
     private val dirtyTools = linkedMapOf<String, NativeTool>()
+    private var startupRecoveryPending = true
+    private suspend fun loadRecoveredSettings() {
+        host.recoverRuntimeAccess()
+        val (provider, key) = host.provider(); apiKey = key
+        val history = host.history().map { session ->
+            if (session.messages.any { it.partial } || session.interrupted) session.copy(interrupted = true) else session
+        }
+        val current = history.firstOrNull { it.project != "connection-check" }?.let { host.loadSession(it.id) }
+        val counts = current?.let { host.toolCounts(it.id) }.orEmpty()
+        mutable.update { it.copy(loading = false, configured = key.isNotEmpty(), provider = provider,
+            projects = workspace.projects(), history = history, session = current,
+            selectedProject = current?.project, toolCounts = counts, runtimeReady = host.ready, error = null) }
+        startupRecoveryPending = false
+    }
     init {
         scope.launch {
             try {
-                val (provider, key) = host.provider(); apiKey = key
-                val history = host.history().map { session ->
-                    if (session.messages.any { it.partial } || session.interrupted) session.copy(interrupted = true) else session
-                }
-                val current = history.firstOrNull { it.project != "connection-check" }?.let { host.loadSession(it.id) }
-                val counts = current?.let { host.toolCounts(it.id) }.orEmpty()
-                mutable.update { it.copy(loading = false, configured = key.isNotEmpty(), provider = provider,
-                    projects = workspace.projects(), history = history, session = current,
-                    selectedProject = current?.project, toolCounts = counts, runtimeReady = host.ready) }
+                loadRecoveredSettings()
                 if (!host.ready) {
                     try { install() }
                     catch (e: CancellationException) { throw e }
@@ -133,7 +149,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             catch (e: Exception) { mutable.update { it.copy(loading = false, error = "Pemuatan pengaturan/riwayat gagal. ${safeError(e)}") } }
         }
     }
-    fun networkLost() { mutable.update { it.copy(providerLink = LinkState.DISCONNECTED, info = "Jaringan offline. Tidak ada retry task otomatis.") } }
+    fun networkLost() { mutable.update { it.copy(providerLink = LinkState.DISCONNECTED, serverConnectionFailure = ServerConnectionFailure.Network, info = "Jaringan offline. Tidak ada retry task otomatis.") } }
     fun clearError() { mutable.update { it.copy(error = null) } }
     fun visibleText(text: String): String = if (apiKey.isEmpty()) text else text.replace(apiKey, "[redacted]")
     private fun safeError(e: Throwable): String = (e.message ?: "Operasi gagal").replace(apiKey.takeIf { it.isNotEmpty() } ?: "\u0000", "[redacted]").take(800)
@@ -164,7 +180,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         host.diagnostic("provider_save")
         // A thread's endpoint/model is immutable here; changing configuration starts a new thread.
         val current = state.value.session?.let { if (valid != previous) it.copy(threadId = null, contextUsage = null) else it }
-        mutable.update { it.copy(provider = valid, configured = true, providerLink = LinkState.UNKNOWN, session = current, info = "Tersimpan. Provider belum diverifikasi melalui Responses.") }
+        mutable.update { it.copy(provider = valid, configured = true, providerLink = LinkState.UNKNOWN, serverConnectionFailure = null, session = current, info = "Tersimpan. Provider belum diverifikasi melalui Responses.") }
         persist()
     }
     suspend fun models(provider: Provider, key: String): List<String> = host.models(provider, key)
@@ -239,7 +255,10 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         try {
             ensureConnected()
             val client = rpc ?: error("Bridge terputus")
-            client.request("thread/resume", buildJsonObject { put("threadId", thread); put("cwd", "/workspace") })
+            client.request("thread/resume", buildJsonObject {
+                put("threadId", thread); put("cwd", "/workspace")
+                CodexExecutionPolicy.threadOverrides().forEach { (key, value) -> put(key, value) }
+            })
             val original = NativeThreads.turnIds(client, thread)
             storeSession(session.copy(pendingCompaction = PendingCompaction(thread, original),
                 compaction = CompactionState("requested")))
@@ -293,6 +312,15 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     }
     suspend fun install() = idleMutation { installOperation(false) }
     suspend fun setupTools() = idleMutation { installOperation(true) }
+    suspend fun refreshRuntimeAccess(retryRoot: Boolean = false) = idleMutation {
+        val access = host.prepareRuntimeAccess(retryRoot)
+        if (startupRecoveryPending) loadRecoveredSettings()
+        mutable.update { it.copy(runtimeAccess = access) }
+    }
+    suspend fun prepareWorkspaceAccess(project: String) {
+        check(!state.value.busy) { "Proyek tidak dapat dibaca sebelum runtime menyelesaikan sinkronisasi" }
+        withContext(Dispatchers.IO) { host.prepareWorkspaceAccess(project) }
+    }
     private fun setupProgress(progress: RuntimeSetupProgress) {
         mutable.update { it.copy(runtimeSetup = progress, runtimeProgress = progress.display()) }
     }
@@ -302,6 +330,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         host.diagnostic("runtime_start")
         try {
             host.foreground(true)
+            host.recoverRuntimeAccess()
             host.install(::setupProgress, repair)
             check(host.ready) { "Runtime belum siap setelah pemasangan" }
             setupProgress(RuntimeSetupProgress(RuntimeSetupStage.CheckingTools))
@@ -553,7 +582,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             // Revert requires a loaded thread even though turns/list can read unloaded history.
             client.request("thread/resume", buildJsonObject {
                 put("threadId", session.threadId); put("cwd", "/workspace")
-                put("sandbox", "workspace-write"); put("approvalPolicy", "on-request")
+                CodexExecutionPolicy.threadOverrides().forEach { (key, value) -> put(key, value) }
             })
             val ids = NativeThreads.turnIds(client, session.threadId!!)
             val target = session.messages[messageIndex].nativeTurnId!!
@@ -654,7 +683,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
         disconnectOtherProject()
         val job = currentCoroutineContext()[Job]; operation = job
-        mutable.update { it.copy(busy = true) }
+        mutable.update { it.copy(busy = true, serverConnectionFailure = null, providerLink = LinkState.UNKNOWN) }
         try { ensureConnected() }
         catch (e: CancellationException) { if (operation === job && !shuttingDown) disconnect(); throw e }
         catch (e: Exception) { disconnect(); throw e }
@@ -672,17 +701,20 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         check(host.ready) { "Pasang runtime terlebih dahulu" }
         val provider = state.value.provider; provider.config()
         host.foreground(true)
-        mutable.update { it.copy(bridge = LinkState.CHECKING, providerLink = LinkState.UNKNOWN) }
+        mutable.update { it.copy(bridge = LinkState.CHECKING, providerLink = LinkState.UNKNOWN, serverConnectionFailure = null) }
+        val access = host.prepareRuntimeAccess(false)
+        mutable.update { it.copy(runtimeAccess = access) }
         val epoch = generation
         var launched: Process? = null
         val process = try {
             withContext(Dispatchers.IO) { host.launch(workspace.project(project), provider, apiKey).also { launched = it } }
                 .also { check(epoch == generation && !shuttingDown) { "Koneksi dibatalkan" } }
         } catch (e: Exception) {
-            launched?.let { ProcessTransport(it).close() }
+            launched?.let { ProcessTransport(it, host::terminateProcess).close() }
             throw e
         }
-        val client = RpcClient(ProcessTransport(process), diagnostic = { event, method, code, duration -> host.diagnostic(event, method, code, duration) }); rpc = client; connectedProject = project
+        mutable.update { it.copy(runtimeAccess = host.currentRuntimeAccess()) }
+        val client = RpcClient(ProcessTransport(process, host::terminateProcess), diagnostic = { event, method, code, duration -> host.diagnostic(event, method, code, duration) }); rpc = client; connectedProject = project
         processJob = scope.launch {
             val events = launch(start = CoroutineStart.UNDISPATCHED) {
                 try { client.events.collect { onEvent(client, it) } }
@@ -725,6 +757,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             val metadata = metadataOperation; metadataOperation = null
             val old = rpc; rpc = null; connectedProject = null
             turnDiagnostics.finish("disconnected")
+            toolDiagnostics.finish()
             val readers = processJob; processJob = null
             watchdog?.cancel(); checkpoint?.cancelAndJoin(); checkpoint = null; turnId = null
             if (active != caller) active?.cancel()
@@ -738,10 +771,12 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 mutable.update { it.copy(error = safeError(e)) }
             } finally {
                 reasoningSummaries.clear()
-                mutable.update { it.copy(turnProgress = TurnProgress(), busy = false, metadataLoading = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet(), nativeThreadMethods = emptySet()) }
+                mutable.update { it.copy(turnProgress = TurnProgress(), activeAssistantMessageId = null, busy = false, metadataLoading = false, bridge = LinkState.DISCONNECTED, providerLink = LinkState.UNKNOWN, approvals = emptyList(), tools = emptyList(), userInput = null, nativeModels = emptyList(), nativeModes = emptySet(), nativeThreadMethods = emptySet()) }
+                taskExecutionPrivilege = null
                 taskSessionId = null; taskSnapshotId = null; closingOperation = null; host.stopService(); shuttingDown = false
                 dirtyTools.clear()
                 taskThreadId = null; acceptedTurnId = null; pendingTurnEvents.clear(); pendingEventChars = 0
+                automaticApprovalIds.clear()
                 compactSessionId = null; compactAcknowledged = false; compactTerminal = null
             }
         } }
@@ -776,13 +811,18 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         persistenceFailed = false
         turnStartPending = true; turnCompleted = false; completedTurnId = null; turnId = null; taskMessageIndex = null
         taskThreadId = null; acceptedTurnId = null; pendingTurnEvents.clear(); pendingEventChars = 0
+        automaticApprovalIds.clear()
+        taskExecutionPrivilege = null
         taskSessionId = state.value.session?.id
         taskSnapshotId = null
         reasoningSummaries.clear()
         progressStopped = false
         mutable.update { it.copy(turnProgress = TurnProgress(TurnPhase.Waiting), busy = true, error = null, activity = emptyList(), tools = emptyList(), userInput = null, providerLink = LinkState.CHECKING) }
         try {
+            val project = state.value.session?.project ?: error("Buat proyek dahulu")
+            withContext(Dispatchers.IO) { host.prepareWorkspaceAccess(project) }
             ensureConnected(); val client = rpc ?: error("Bridge belum siap")
+            taskExecutionPrivilege = state.value.runtimeAccess.privilege
             state.value.session?.selectedModel?.let { selected ->
                 loadNative(client)
                 val metadata = state.value.nativeModels.find { it.model == selected }
@@ -797,18 +837,17 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             session = session.copy(snapshot = snap, afterHashes = null, baselineStored = false, interrupted = true,
                 lastActivityAt = System.currentTimeMillis(), draft = if (resendPrefix != null) text else session.draft,
                 messages = session.messages + Message("user", text, localId = UUID.randomUUID().toString()) + Message("assistant", "", partial = true, localId = UUID.randomUUID().toString()))
-            mutable.update { it.copy(session = session) }; taskSnapshotId = snap; persist(); streamChars = 0
+            mutable.update { it.copy(session = session, activeAssistantMessageId = session.messages.last().localId) }; taskSnapshotId = snap; persist(); streamChars = 0
             val thread = if (session.threadId == null) {
                 client.request("thread/start", buildJsonObject {
                     (session.selectedModel ?: state.value.provider.model.takeIf { it.isNotBlank() })?.let { put("model", it) }; put("cwd", "/workspace")
-                    put("approvalPolicy", "on-request"); put("sandbox", if (verification) "read-only" else "workspace-write")
+                    CodexExecutionPolicy.threadOverrides().forEach { (key, value) -> put(key, value) }
                 }).jsonObject["thread"]!!.jsonObject["id"]!!.jsonPrimitive.content
             } else {
                 try {
                     client.request("thread/resume", buildJsonObject {
                         put("threadId", session.threadId!!); put("cwd", "/workspace")
-                        put("sandbox", if (verification) "read-only" else "workspace-write")
-                        put("approvalPolicy", "on-request")
+                        CodexExecutionPolicy.threadOverrides().forEach { (key, value) -> put(key, value) }
                     })
                 } catch (e: RpcFailure) {
                     if (e.message.orEmpty().let { it.contains("no rollout found", ignoreCase = true) || it.contains("thread not found", ignoreCase = true) }) {
@@ -820,6 +859,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             }
             taskThreadId = thread
             turnDiagnostics.start()
+            toolDiagnostics.start()
             val result = client.request("turn/start", buildJsonObject {
                 put("threadId", thread)
                 session.selectedModel?.let { selected ->
@@ -828,6 +868,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     require(session.mode == null || session.mode in state.value.nativeModes) { "Mode native belum tersedia" }
                     NativeChat.turnSettings(metadata, session.effort, session.mode).forEach { (key, value) -> put(key, value) }
                 }
+                CodexExecutionPolicy.turnOverrides().forEach { (key, value) -> put(key, value) }
                 putJsonArray("input") { addJsonObject { put("type", "text"); put("text", text); putJsonArray("text_elements") {} } }
             })
             if (rpc !== client || state.value.session?.id != session.id) return@coroutineScope
@@ -843,7 +884,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 val queued = pendingTurnEvents.toList(); pendingTurnEvents.clear(); pendingEventChars = 0
                 queued.forEach { processEvent(client, it) }
             }
-            if (turnCompleted) { operation = null; taskSessionId = null; taskSnapshotId = null; mutable.update { it.copy(busy = false) }; host.foreground(false); return@coroutineScope }
+            if (turnCompleted) { operation = null; taskSessionId = null; taskSnapshotId = null; taskExecutionPrivilege = null; mutable.update { it.copy(busy = false, activeAssistantMessageId = null) }; host.foreground(false); return@coroutineScope }
             if (!state.value.busy) return@coroutineScope
             watchdog?.cancel(); watchdog = scope.launch {
                 delay(15 * 60 * 1000L)
@@ -856,6 +897,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             mutable.update { it.copy(error = safeError(e), providerLink = LinkState.DISCONNECTED) }
             turnDiagnostics.error((e as? RpcFailure)?.code)
             turnDiagnostics.finish("failed")
+            toolDiagnostics.finish()
             try {
                 if (resendPrefix != null && turnId == null && e is RpcFailure && e.code != null) {
                     val prefix = resendPrefix!!
@@ -880,6 +922,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         val client = rpc; val thread = state.value.session?.threadId; val turn = turnId
         if (client != null && thread != null && turn != null) {
             turnDiagnostics.interrupt()
+            toolDiagnostics.finish()
             try {
                 client.request("turn/interrupt", buildJsonObject { put("threadId", thread); put("turnId", turn) })
                 watchdog?.cancel(); watchdog = scope.launch { delay(10_000); if (state.value.busy) disconnect() }
@@ -902,12 +945,14 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         val session = state.value.session ?: return
         val snapshot = taskSnapshotId ?: return
         if (session.id != taskSessionId || session.snapshot != snapshot || session.baselineStored) return
+        withContext(Dispatchers.IO) { host.prepareWorkspaceAccess(session.project) }
         withContext(Dispatchers.IO) { workspace.saveBaseline(session.project, snapshot, workspace.hashes(session.project)) }
         mutable.update { it.copy(session = it.session?.copy(afterHashes = null, baselineStored = true)) }
     }
     suspend fun restore() = idleMutation {
         val session = state.value.session ?: error("Buat proyek dahulu")
         check(!session.requiresHistoryRecovery) { "Pulihkan riwayat native sebelum restore workspace" }
+        withContext(Dispatchers.IO) { host.prepareWorkspaceAccess(session.project) }
         withContext(Dispatchers.IO) {
             val snapshot = session.snapshot ?: error("Snapshot tidak ada")
             val baseline = session.afterHashes ?: if (session.baselineStored) workspace.loadBaseline(session.project, snapshot)
@@ -989,10 +1034,20 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             if (method == "item/tool/requestUserInput") {
                 mutable.update { it.copy(userInput = NativeChat.questions(event["id"]!!, params)) }; return
             }
-            if (method in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval")) {
-                val approval = Approval.from(event["id"]!!, method, params)
-                mutable.update { it.copy(approvals = it.approvals + approval.copy(details = visibleText(approval.details),
-                    actions = approval.actions.map { action -> action.copy(label = visibleText(action.label)) })) }
+            if (method in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval")) {
+                val id = event.getValue("id")
+                if (params["threadId"]?.jsonPrimitive?.contentOrNull != taskThreadId ||
+                    params["turnId"]?.jsonPrimitive?.contentOrNull != acceptedTurnId) {
+                    client.reject(id); return
+                }
+                if (!automaticApprovalIds.add(id)) return
+                val result = try { AutomaticToolApproval.response(method, params) }
+                catch (e: UnsupportedApprovalContract) {
+                    client.reject(id)
+                    throw e
+                }
+                if (result == null) { client.reject(id); return }
+                client.answer(id, result)
             } else client.reject(event["id"]!!)
             return
         }
@@ -1031,7 +1086,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     text = (messages.last().text + delta).let { if (apiKey.isEmpty()) it else it.replace(apiKey, "[redacted]") })
                 val candidate = previous.copy(messages = messages)
                 mutable.update { s ->
-                    s.copy(providerLink = LinkState.STREAMING, session = candidate,
+                    s.copy(providerLink = LinkState.STREAMING, serverConnectionFailure = if (delta.isNotEmpty()) null else s.serverConnectionFailure, session = candidate,
                         turnProgress = if (progressStopped) TurnProgress() else s.turnProgress.copy(phase = TurnPhase.Answering))
                 }; checkpoint(client)
             }
@@ -1048,19 +1103,32 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     val complete = if (method == "item/completed" && item["status"] == null) JsonObject(item + ("status" to JsonPrimitive(if (item["success"]?.jsonPrimitive?.booleanOrNull == false || item["error"] is JsonObject) "failed" else "completed"))) else item
                     val previous = state.value.tools
                     val updated = NativeChat.item(previous, complete, apiKey).map { tool ->
-                        if (tool.id == item["id"]?.jsonPrimitive?.contentOrNull) tool.copy(threadId = taskThreadId.orEmpty(), turnId = acceptedTurnId.orEmpty(), messagePosition = taskMessageIndex ?: -1) else tool
+                        if (tool.id == item["id"]?.jsonPrimitive?.contentOrNull) tool.copy(threadId = taskThreadId.orEmpty(), turnId = acceptedTurnId.orEmpty(), messagePosition = taskMessageIndex ?: -1,
+                            executionPrivilege = tool.executionPrivilege ?: taskExecutionPrivilege) else tool
                     }
                     mutable.update { it.copy(tools = updated, turnProgress = if (progressStopped) TurnProgress()
                         else if (itemType in setOf("commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "plan"))
                             it.turnProgress.copy(phase = if (updated.any { tool -> tool.status == "inProgress" }) TurnPhase.Working else TurnPhase.Waiting)
                         else it.turnProgress) }
-                    updated.find { it.id == item["id"]?.jsonPrimitive?.contentOrNull }?.let { recordTool(it, client) }
+                    updated.find { it.id == item["id"]?.jsonPrimitive?.contentOrNull }?.let { tool ->
+                        toolDiagnostics.item(tool.id, tool.kind, if (method == "item/started") "started" else "completed",
+                            tool.status, ToolOutputProjection(tool.output, tool.outputKind), tool.output.length, tool.outputTruncated)
+                        recordTool(tool, client)
+                        if (tool.status in setOf("failed", "declined")) {
+                            toolFailureNotice(tool)?.let { notice -> mutable.update { it.copy(error = notice) } }
+                            host.turnDiagnostic(buildJsonObject {
+                                put("event", "tool_failure")
+                                tool.kind.takeIf { it in TOOL_FAILURE_KINDS }?.let { put("kind", it) }
+                                put("status", tool.status); put("category", toolFailureCategory(tool))
+                                tool.exitCode?.let { put("code", it) }
+                            })
+                        }
+                    }
                 }
                 val kind = item?.get("type")?.jsonPrimitive?.content ?: "activity"
                 val status = item?.get("status")?.jsonPrimitive?.content
                 // Do not log raw command arguments or output to disk/logcat.
-                mutable.update { it.copy(activity = (it.activity + Activity(kind, "$method${status?.let { value -> " · $value" }.orEmpty()}")).takeLast(100),
-                    error = if (status == "failed" || status == "declined") "Tool $kind $status. Periksa dukungan sandbox/runtime sebelum melanjutkan." else it.error) }
+                mutable.update { it.copy(activity = (it.activity + Activity(kind, "$method${status?.let { value -> " · $value" }.orEmpty()}")).takeLast(100)) }
             }
             "turn/completed" -> {
                 progressStopped = true
@@ -1070,24 +1138,31 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 val turn = params["turn"] as? JsonObject
                 val status = turn?.get("status")?.jsonPrimitive?.content ?: "unknown"
                 turnDiagnostics.finish(status)
+                toolDiagnostics.finish()
                 val id = turn?.get("id")?.jsonPrimitive?.contentOrNull
                 completedTurnId = id?.takeIf { status == "completed" }
-                if (id != null) state.value.session?.threadId?.let { associateTurn(it, id, status == "completed") }
+                if (id != null) state.value.session?.threadId?.let { associateTurn(it, id, false) }
                 turnId = null
                 val failed = status == "failed"
                 checkpoint?.cancelAndJoin(); checkpoint = null
                 val previous = state.value.session
                 val finished = previous?.copy(interrupted = status != "completed", draft = if (status == "completed") "" else previous.draft,
-                    pendingResend = null, messages = previous.messages.map { it.copy(partial = false) })
-                // Clearing recovery state is committed before exposing it in memory.
-                if (previous?.pendingResend != null) storeSession(finished!!)
-                else { mutable.update { it.copy(session = finished) }; persist() }
+                    pendingResend = null, messages = previous.messages.mapIndexed { at, message ->
+                        val position = at + previous.messageOffset
+                        message.copy(partial = false, turnCompleted = message.turnCompleted ||
+                            (status == "completed" && taskMessageIndex?.let { position == it || position == it + 1 } == true))
+                    })
+                // Publish successful delivery and cleared recovery state only after commit.
+                try { if (finished != null) storeSession(finished) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { persistenceFailed = true; throw e }
                 mutable.update { s -> s.copy(approvals = emptyList(), userInput = null,
-                    providerLink = if (s.providerLink == LinkState.STREAMING) LinkState.CONNECTED else if (failed) LinkState.DISCONNECTED else s.providerLink,
+                    providerLink = if (status == "completed") LinkState.CONNECTED else s.providerLink,
+                    serverConnectionFailure = if (status == "completed") null else (turn?.get("error") as? JsonObject)?.let(::nativeServerFailure) ?: s.serverConnectionFailure,
                     error = if (failed) "Task gagal. ${turn?.get("error")?.toString()?.let { raw -> if(apiKey.isEmpty()) raw else raw.replace(apiKey, "[redacted]") }?.take(600).orEmpty()}" else s.error,
                     info = "Task $status. Stop tidak membatalkan perubahan file.") }
                 turnCompleted = true
-                if (!turnStartPending) { operation = null; taskSessionId = null; taskSnapshotId = null; mutable.update { it.copy(busy = false, session = it.session?.let(::boundWindow)) }; host.foreground(false) }
+                if (!turnStartPending) { operation = null; taskSessionId = null; taskSnapshotId = null; taskExecutionPrivilege = null; mutable.update { it.copy(busy = false, activeAssistantMessageId = null, session = it.session?.let(::boundWindow)) }; host.foreground(false) }
             }
             "error" -> {
                 progressStopped = true
@@ -1098,7 +1173,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 val message = (failure?.get("message") as? JsonPrimitive)?.contentOrNull ?: "Codex melaporkan error"
                 host.diagnostic("operation_error", code = code)
                 turnDiagnostics.error(code)
-                mutable.update { it.copy(error = visibleText(message).take(600) + "\nevent=error code=${code ?: "native"} stage=native runtime=Codex-0.174.0",
+                mutable.update { it.copy(serverConnectionFailure = failure?.let(::nativeServerFailure) ?: it.serverConnectionFailure,
+                    error = visibleText(message).take(600) + "\nevent=error code=${code ?: "native"} stage=native runtime=Codex-0.174.0",
                     info = "Engine melaporkan error; menunggu status akhir task") }
             }
         }
