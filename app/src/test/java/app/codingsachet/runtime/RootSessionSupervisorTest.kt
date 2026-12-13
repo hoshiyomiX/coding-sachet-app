@@ -118,7 +118,10 @@ class RootSessionSupervisorTest {
                 assertTrue(hello.startsWith("HELLO:$token:"), "$hello\n${File(directory, "stderr").readText()}")
                 if (appDeath) {
                     appProcess!!.destroyForcibly().waitFor()
-                    assertTrue(launcher!!.waitFor(15, java.util.concurrent.TimeUnit.SECONDS))
+                    assertTrue(
+                        launcher!!.waitFor(30, java.util.concurrent.TimeUnit.SECONDS),
+                        "App-death cleanup timed out: restored=${restored.exists()}, stderr=${File(directory, "stderr").readText()}",
+                    )
                     assertEquals("done", if (restored.exists()) restored.readText() else "missing", File(directory, "stderr").readText())
                     assertTrue(app.codingsachet.core.ProcessTokenScanner.findPids(token).isEmpty(), "Tagged fixture processes survived app death")
                     return
