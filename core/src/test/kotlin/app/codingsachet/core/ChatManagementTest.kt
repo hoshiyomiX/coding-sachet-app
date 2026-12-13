@@ -3,6 +3,7 @@ package app.codingsachet.core
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.*
 import kotlinx.serialization.json.*
 import kotlin.test.*
@@ -76,7 +77,11 @@ class ChatManagementTest {
         val owner = CoroutineScope(SupervisorJob() + (dispatcher ?: coroutineContext.minusKey(Job)))
         val host = TestHost(); val server = ThreadServer(); host.reply = server::reply
         val engine = EngineController(host, Workspace(File(dir, "projects"), File(dir, "snapshots")), owner)
-        try { yield(); engine.newProject("demo"); test(engine, host, server, dir) }
+        try {
+            withTimeout(5_000) { engine.state.first { !it.loading && !it.busy && !it.runtimeSetupActive } }
+            engine.newProject("demo")
+            test(engine, host, server, dir)
+        }
         finally { host.failSave = false; engine.disconnect(); owner.cancel(); dir.deleteRecursively() }
     }
     private suspend fun complete(engine: EngineController, host: TestHost, server: ThreadServer, text: String) {

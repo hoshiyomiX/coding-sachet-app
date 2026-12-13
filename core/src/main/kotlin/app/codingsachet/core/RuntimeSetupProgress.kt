@@ -1,10 +1,11 @@
 package app.codingsachet.core
 
-enum class RuntimeSetupStage { Acquiring, Verifying, Extracting, CheckingTools, Ready, Failed, Cancelled }
+enum class RuntimeSetupStage { Preparing, Acquiring, Verifying, Extracting, CheckingTools, Ready, Failed, Cancelled }
 
 data class RuntimeSetupProgress(val stage: RuntimeSetupStage, val resourceName: String? = null,
     val bytesDone: Long = 0, val totalBytes: Long = 0, val reason: String? = null) {
     fun display(): String = when (stage) {
+        RuntimeSetupStage.Preparing -> "Memeriksa berkas dan ruang kosong…"
         RuntimeSetupStage.Acquiring -> "Menyiapkan $resourceName · $bytesDone / $totalBytes byte" +
             if (totalBytes > 0) " (${acquisitionPercent()}%)" else ""
         RuntimeSetupStage.Verifying -> "Memverifikasi ${resourceName.orEmpty()}…"

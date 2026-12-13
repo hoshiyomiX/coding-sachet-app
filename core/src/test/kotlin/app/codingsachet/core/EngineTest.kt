@@ -123,7 +123,11 @@ class TestHost : EngineHost {
     val turnEvents = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
     override fun turnDiagnostic(metadata: JsonObject) { turnEvents += metadata }
     val providerSaves = mutableListOf<Pair<Provider, String>>()
-    override suspend fun provider() = Provider(model = "test") to "test-key"
+    var providerFailure: IOException? = null
+    override suspend fun provider(): Pair<Provider, String> {
+        providerFailure?.let { throw it }
+        return Provider(model = "test") to "test-key"
+    }
     override suspend fun saveProvider(provider: Provider, key: String) { providerSaves += provider to key }
     override suspend fun models(provider: Provider, key: String) = listOf("test")
     override suspend fun save(session: ChatSession) {
@@ -137,7 +141,14 @@ class TestHost : EngineHost {
     override suspend fun deleteSession(id: String) { saved.remove(id) }
     override suspend fun snapshotReferences() = saved.values.mapNotNull { it.snapshot }.toSet()
     var health: RuntimeHealth? = RuntimeHealth(true, false, sandboxReason = "Operation not permitted")
-    override suspend fun inspectRuntime() = health
+    var inspectGate: CompletableDeferred<Unit>? = null
+    var inspectEntered = false
+    override suspend fun inspectRuntime(): RuntimeHealth? {
+        inspectEntered = true
+        inspectGate?.await()
+        return health
+    }
+    var installerTerminal: RuntimeSetupProgress? = null
     override suspend fun prepareRuntimeAccess(retryRoot: Boolean): RuntimeAccess {
         runtimeAccessCalls++
         return runtimeAccess
@@ -146,6 +157,7 @@ class TestHost : EngineHost {
     override suspend fun install(progress: (RuntimeSetupProgress) -> Unit, repair: Boolean) {
         installCalls++
         progress(RuntimeSetupProgress(RuntimeSetupStage.Acquiring, "rootfs.bin", 50, 100))
+        installerTerminal?.let(progress)
         try { installGate?.await() }
         catch (e: CancellationException) { installCancelled = true; throw e }
         installFailure?.let { throw it }
@@ -232,6 +244,77 @@ private class BlockingToolProcess : Process() {
 suspend fun waitForCondition(timeoutMs: Long = 5_000, test: () -> Boolean) = withTimeout(timeoutMs) { while (!test()) delay(5) }
 
 class EngineTest {
+    @Test fun installerReadyWaitsForFinalInspection() = fixture(createProject = false, prepare = {
+        it.ready = false
+        it.inspectGate = CompletableDeferred()
+        it.installerTerminal = RuntimeSetupProgress(RuntimeSetupStage.Ready)
+    }) { engine, host, _ ->
+        waitForCondition { host.inspectEntered }
+        assertEquals(RuntimeSetupStage.CheckingTools, engine.state.value.runtimeSetup?.stage)
+        assertTrue(engine.state.value.runtimeSetupActive)
+        host.inspectGate!!.complete(Unit)
+        waitForCondition { !engine.state.value.runtimeSetupActive }
+        assertEquals(RuntimeSetupStage.Ready, engine.state.value.runtimeSetup?.stage)
+    }
+
+    @Test fun failedInstallEmitsOnlySanitizedReason() = fixture(createProject = false, prepare = {
+        it.ready = false
+        it.installGate = CompletableDeferred()
+        it.installFailure = IOException("network test-key")
+        it.installerTerminal = RuntimeSetupProgress(RuntimeSetupStage.Failed, reason = "network test-key")
+    }) { engine, host, _ ->
+        waitForCondition { host.installCalls == 1 }
+        assertFalse(engine.state.value.runtimeSetup?.reason.orEmpty().contains("test-key"))
+        host.installGate!!.complete(Unit)
+        waitForCondition { !engine.state.value.runtimeSetupActive }
+        assertEquals("network [redacted]", engine.state.value.runtimeSetup?.reason)
+        assertNull(engine.state.value.error)
+    }
+
+    @Test fun startupRecoveryContinuesMissingInstallOnce() = fixture(createProject = false, prepare = {
+        it.ready = false
+        it.recoveryFailure = IOException("Root recovery pending")
+    }) { engine, host, _ ->
+        waitForCondition { !engine.state.value.loading }
+        assertEquals(StartupIssue.RuntimeAccess, engine.state.value.startupIssue)
+        assertEquals(0, host.installCalls)
+        host.recoveryFailure = null
+        engine.refreshRuntimeAccess(true)
+        engine.refreshRuntimeAccess()
+        assertEquals(1, host.installCalls)
+        assertNull(engine.state.value.startupIssue)
+    }
+
+    @Test fun settingsFailureRetriesWithoutRootPrompt() = fixture(createProject = false, prepare = {
+        it.ready = false
+        it.providerFailure = IOException("storage unavailable")
+    }) { engine, host, _ ->
+        waitForCondition { !engine.state.value.loading }
+        assertEquals(StartupIssue.Settings, engine.state.value.startupIssue)
+        assertEquals(0, host.installCalls)
+        host.providerFailure = null
+        engine.refreshRuntimeAccess()
+        assertEquals(1, host.installCalls)
+    }
+
+    @Test fun retryOnlyFromTerminalState() = fixture(createProject = false, prepare = {
+        it.ready = false
+        it.installFailure = IOException("offline")
+    }) { engine, host, _ ->
+        waitForCondition { engine.state.value.runtimeSetup?.stage == RuntimeSetupStage.Failed && !engine.state.value.runtimeSetupActive }
+        assertEquals(1, host.installCalls)
+        host.installFailure = null
+        host.installGate = CompletableDeferred()
+        val retry = launch { engine.retryRuntimeSetup() }
+        waitForCondition { host.installCalls == 2 }
+        engine.retryRuntimeSetup()
+        host.installGate!!.complete(Unit)
+        retry.join()
+        engine.retryRuntimeSetup()
+        assertEquals(2, host.installCalls)
+        assertEquals(RuntimeSetupStage.Ready, engine.state.value.runtimeSetup?.stage)
+    }
+
     @Test fun explicitRootRetryRecoversStartupAndLoadsSettingsWithoutReinstall() = fixture(
         createProject = false, prepare = { it.recoveryFailure = IOException("Root recovery pending") }
     ) { engine, host, _ ->
@@ -856,7 +939,7 @@ class EngineTest {
         try {
             yield()
             if (createProject) {
-                waitForCondition { !engine.state.value.loading && !engine.state.value.busy }
+                waitForCondition { engine.state.value.let { !it.loading && !it.busy && !it.runtimeSetupActive } }
                 engine.newProject("demo")
             }
             test(engine, host, dir)
@@ -915,7 +998,7 @@ class EngineTest {
         val host = TestHost().apply { initializeError = true; closeEntered = entered; closeRelease = release }
         val engine = EngineController(host, Workspace(File(root, "projects"), File(root, "snapshots")), owner)
         try {
-            waitForCondition { !engine.state.value.loading }
+            waitForCondition { engine.state.value.let { !it.loading && !it.busy && !it.runtimeSetupActive } }
             withContext(dispatcher) { engine.newProject("demo") }
             val sending = owner.launch { engine.send("hello") }
             withContext(Dispatchers.IO) { assertTrue(entered.await(3, TimeUnit.SECONDS)) }

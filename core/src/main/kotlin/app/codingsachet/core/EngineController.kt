@@ -8,6 +8,8 @@ import java.io.File
 import java.net.URI
 import java.util.UUID
 
+enum class StartupIssue { RuntimeAccess, Settings }
+
 data class AppState(
     val loading: Boolean = true, val configured: Boolean = false,
     val provider: Provider = Provider(), val projects: List<String> = emptyList(),
@@ -29,6 +31,8 @@ data class AppState(
     val selectedProject: String? = null,
     val runtimeProgress: String = "", val storageInfo: String = "",
     val runtimeSetup: RuntimeSetupProgress? = null,
+    val runtimeSetupActive: Boolean = false,
+    val startupIssue: StartupIssue? = null,
     val turnProgress: TurnProgress = TurnProgress(),
     val activeAssistantMessageId: String? = null,
     val integrations: IntegrationConfig = IntegrationConfig(),
@@ -132,7 +136,6 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private val dirtyTools = linkedMapOf<String, NativeTool>()
     private var startupRecoveryPending = true
     private suspend fun loadRecoveredSettings() {
-        host.recoverRuntimeAccess()
         val (provider, key) = host.provider(); apiKey = key
         val integrations = host.integrations()
         val history = host.history().map { session ->
@@ -140,26 +143,36 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
         val current = history.firstOrNull { it.project != "connection-check" }?.let { host.loadSession(it.id) }
         val counts = current?.let { host.toolCounts(it.id) }.orEmpty()
+        val projects = workspace.projects()
+        val preparing = RuntimeSetupProgress(RuntimeSetupStage.Preparing)
         mutable.update { it.copy(loading = false, configured = key.isNotEmpty(), provider = provider,
-            projects = workspace.projects(), history = history, session = current, integrations = integrations,
-            selectedProject = current?.project, toolCounts = counts, runtimeReady = host.ready, error = null) }
+            projects = projects, history = history, session = current, integrations = integrations,
+            selectedProject = current?.project, toolCounts = counts, runtimeReady = host.ready, error = null,
+            startupIssue = null, runtimeSetupActive = true, runtimeSetup = preparing, runtimeProgress = preparing.display()) }
         startupRecoveryPending = false
+    }
+    private suspend fun recoverStartup(prepare: suspend () -> Unit): Boolean {
+        var issue = StartupIssue.RuntimeAccess
+        return try {
+            prepare()
+            host.recoverRuntimeAccess()
+            issue = StartupIssue.Settings
+            loadRecoveredSettings()
+            true
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            host.diagnosticError(e)
+            val label = when (issue) {
+                StartupIssue.RuntimeAccess -> "Akses runtime gagal"
+                StartupIssue.Settings -> "Pemuatan pengaturan/riwayat gagal"
+            }
+            mutable.update { it.copy(loading = false, startupIssue = issue, error = "$label. ${safeError(e)}") }
+            false
+        }
     }
     init {
         scope.launch {
-            try {
-                loadRecoveredSettings()
-                if (!host.ready) {
-                    try { install() }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { host.diagnosticError(e) }
-                } else {
-                    val health = host.inspectRuntime()
-                    mutable.update { it.copy(runtimeHealth = health) }
-                    if (health?.toolsReady == false) setupTools()
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { mutable.update { it.copy(loading = false, error = "Pemuatan pengaturan/riwayat gagal. ${safeError(e)}") } }
+            if (recoverStartup {}) ensureRuntimeAfterStartup()
         }
     }
     fun networkLost() { mutable.update { it.copy(providerLink = LinkState.DISCONNECTED, serverConnectionFailure = ServerConnectionFailure.Network, info = "Jaringan offline. Tidak ada retry task otomatis.") } }
@@ -174,11 +187,12 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 mutable.update { it.copy(error = safeError(e)) }
         }
     } }
-    private suspend fun idleMutation(disconnectFirst: Boolean = true, action: suspend () -> Unit) = coroutineScope {
-        check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
+    private suspend fun idleMutation(disconnectFirst: Boolean = true, runtimeSetup: Boolean = false, action: suspend () -> Unit) = coroutineScope {
+        fun available() = state.value.let { !it.busy && !it.metadataLoading && (runtimeSetup || !it.runtimeSetupActive) } && !shuttingDown
+        check(available()) { "Satu operasi aktif saja" }
         flushDraft()
         if (disconnectFirst) disconnect()
-        check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
+        check(available()) { "Satu operasi aktif saja" }
         val owner = currentCoroutineContext()[Job]; operation = owner
         mutable.update { it.copy(busy = true) }
         try { action() } finally {
@@ -398,12 +412,60 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
         storeSession(session.copy(pendingCompaction = null, contextUsage = null, compaction = session.compaction.copy(phase = phase)))
     }
-    suspend fun install() = idleMutation { installOperation(false) }
-    suspend fun setupTools() = idleMutation { installOperation(true) }
-    suspend fun refreshRuntimeAccess(retryRoot: Boolean = false) = idleMutation {
-        val access = host.prepareRuntimeAccess(retryRoot)
-        if (startupRecoveryPending) loadRecoveredSettings()
-        mutable.update { it.copy(runtimeAccess = access) }
+    suspend fun install() = runtimeMaintenance(false)
+    suspend fun setupTools() = runtimeMaintenance(true)
+    private suspend fun runtimeMaintenance(repair: Boolean) {
+        check(claimRuntimeSetup()) { "Satu operasi aktif saja" }
+        runtimeSetupOperation { installOperation(repair) }
+    }
+    suspend fun refreshRuntimeAccess(retryRoot: Boolean = false) {
+        var resumeSetup = false
+        idleMutation {
+            val prepare: suspend () -> Unit = {
+                val access = host.prepareRuntimeAccess(retryRoot)
+                mutable.update { it.copy(runtimeAccess = access) }
+            }
+            if (startupRecoveryPending) resumeSetup = recoverStartup(prepare) else prepare()
+        }
+        if (resumeSetup) ensureRuntimeAfterStartup()
+    }
+    private fun claimRuntimeSetup(retry: Boolean = false): Boolean {
+        val preparing = RuntimeSetupProgress(RuntimeSetupStage.Preparing)
+        while (true) {
+            val current = state.value
+            if (current.busy || current.metadataLoading || current.runtimeSetupActive || current.loading || shuttingDown) return false
+            if (retry && (current.startupIssue != null || current.runtimeSetup?.stage !in setOf(RuntimeSetupStage.Failed, RuntimeSetupStage.Cancelled))) return false
+            val next = current.copy(runtimeSetupActive = true, runtimeSetup = preparing, runtimeProgress = preparing.display())
+            if (mutable.compareAndSet(current, next)) return true
+        }
+    }
+    suspend fun retryRuntimeSetup() {
+        if (claimRuntimeSetup(retry = true)) ensureRuntimeAfterStartup(disconnectFirst = true)
+    }
+    private suspend fun ensureRuntimeAfterStartup(disconnectFirst: Boolean = false) {
+        try {
+            runtimeSetupOperation(disconnectFirst) {
+                if (!host.ready) {
+                    installOperation(false)
+                } else {
+                    setupProgress(RuntimeSetupProgress(RuntimeSetupStage.CheckingTools))
+                    val health = host.inspectRuntime()
+                    mutable.update { it.copy(runtimeReady = host.ready, runtimeHealth = health) }
+                    if (health?.toolsReady == false) installOperation(true) else finishRuntimeSetup(health)
+                }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { host.diagnosticError(e) }
+    }
+    private suspend fun runtimeSetupOperation(disconnectFirst: Boolean = true, action: suspend () -> Unit) {
+        try { idleMutation(disconnectFirst = disconnectFirst, runtimeSetup = true, action = action) }
+        catch (e: CancellationException) {
+            setupProgress(RuntimeSetupProgress(RuntimeSetupStage.Cancelled))
+            throw e
+        } catch (e: Exception) {
+            setupProgress(RuntimeSetupProgress(RuntimeSetupStage.Failed, reason = safeError(e)))
+            throw e
+        } finally { mutable.update { it.copy(runtimeSetupActive = false) } }
     }
     suspend fun prepareWorkspaceAccess(project: String) {
         check(!state.value.busy) { "Proyek tidak dapat dibaca sebelum runtime menyelesaikan sinkronisasi" }
@@ -412,27 +474,29 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private fun setupProgress(progress: RuntimeSetupProgress) {
         mutable.update { it.copy(runtimeSetup = progress, runtimeProgress = progress.display()) }
     }
+    private fun finishRuntimeSetup(health: RuntimeHealth?) {
+        check(host.ready) { "Runtime belum siap setelah pemasangan" }
+        check(health?.toolsReady == true) { health?.toolsReason ?: "Hasil pemeriksaan coding tools tidak tersedia" }
+        setupProgress(RuntimeSetupProgress(RuntimeSetupStage.Ready))
+    }
     private suspend fun installOperation(repair: Boolean) {
         installing = true
-        mutable.update { it.copy(error = null) }
         host.diagnostic("runtime_start")
         try {
             host.foreground(true)
             host.recoverRuntimeAccess()
-            host.install(::setupProgress, repair)
+            host.install({ progress ->
+                when (progress.stage) {
+                    RuntimeSetupStage.Ready, RuntimeSetupStage.Failed, RuntimeSetupStage.Cancelled -> Unit
+                    else -> setupProgress(progress)
+                }
+            }, repair)
             check(host.ready) { "Runtime belum siap setelah pemasangan" }
             setupProgress(RuntimeSetupProgress(RuntimeSetupStage.CheckingTools))
             val health = host.inspectRuntime()
             mutable.update { it.copy(runtimeReady = host.ready, runtimeHealth = health) }
-            check(health?.toolsReady == true) { health?.toolsReason ?: "Hasil pemeriksaan coding tools tidak tersedia" }
-            setupProgress(RuntimeSetupProgress(RuntimeSetupStage.Ready))
+            finishRuntimeSetup(health)
             host.diagnostic("runtime_end")
-        } catch (e: CancellationException) {
-            setupProgress(RuntimeSetupProgress(RuntimeSetupStage.Cancelled))
-            throw e
-        } catch (e: Exception) {
-            setupProgress(RuntimeSetupProgress(RuntimeSetupStage.Failed, reason = safeError(e)))
-            throw e
         } finally {
             installing = false
             mutable.update { it.copy(runtimeReady = host.ready) }
