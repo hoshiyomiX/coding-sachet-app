@@ -184,6 +184,8 @@ dependencies {
 }
 
 val archiveTestDirectory = providers.gradleProperty("runtimeArchiveTestDirectory").orElse("")
+val archiveTestAbis = providers.gradleProperty("runtimeArchiveTestAbis").orElse("")
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     systemProperty("runtimeArchiveTestDirectory", archiveTestDirectory.get())
+    systemProperty("runtimeArchiveTestAbis", archiveTestAbis.get())
 }

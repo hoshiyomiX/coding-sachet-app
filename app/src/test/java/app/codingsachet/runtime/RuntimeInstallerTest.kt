@@ -14,9 +14,21 @@ import kotlinx.serialization.json.*
 import java.security.MessageDigest
 
 class RuntimeInstallerTest {
+    private fun selectedPreparedArchiveAbis(value: String?): List<String> {
+        val supported = listOf("arm64-v8a", "x86_64")
+        if (value.isNullOrBlank()) return supported
+        val selected = value.split(',').map(String::trim)
+        require(selected.isNotEmpty() && selected.distinct().size == selected.size && selected.all { it in supported })
+        return selected
+    }
+    @Test fun preparedArchiveAbiSelectionCanTargetAvailableAbi() {
+        assertEquals(listOf("arm64-v8a"), selectedPreparedArchiveAbis("arm64-v8a"))
+        assertEquals(listOf("arm64-v8a", "x86_64"), selectedPreparedArchiveAbis(null))
+        assertFails { selectedPreparedArchiveAbis("arm64-v8a,invalid") }
+    }
     @Test fun preparedArchivesExtractWithRealLinksAndExpansionLimits() = fixture { root ->
         val prepared = System.getProperty("runtimeArchiveTestDirectory")?.takeIf { it.isNotBlank() } ?: return@fixture
-        for (abi in listOf("arm64-v8a", "x86_64")) {
+        for (abi in selectedPreparedArchiveAbis(System.getProperty("runtimeArchiveTestAbis"))) {
             val directory = File(prepared, abi)
             val manifest = RuntimeManifest.parse(File(directory, "shared/assets/runtime/manifest.json").readText(), abi)
             for (resource in manifest.resources) {
