@@ -13,7 +13,7 @@ import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.*
 
-private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Provider", "runtime" to "Runtime & coding tools", "appearance" to "Tampilan", "storage" to "Penyimpanan", "diagnostics" to "Diagnostik")
+private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Provider", "integrations" to "Integrasi", "runtime" to "Runtime & coding tools", "appearance" to "Tampilan", "storage" to "Penyimpanan", "diagnostics" to "Diagnostik")
 @Composable internal fun SettingsScreen(engine: Engine, state: AppState, page: String, stores: Stores, appearance: String,
     onPage: (String) -> Unit, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize()) {
@@ -29,6 +29,7 @@ private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Pro
                 when (page) {
                     "settings" -> listOf(
                         "provider" to "Endpoint, API key dan model tersedia",
+                        "integrations" to "Plugin, MCP dan riset web",
                         "runtime" to "Instalasi dan coding tools",
                         "appearance" to "Tema sistem, terang atau gelap",
                         "storage" to "Pemakaian ruang dan snapshot",
@@ -71,6 +72,7 @@ private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Pro
                             }
                         }
                     }
+                    "integrations" -> IntegrationScreen(engine, state)
                     "storage" -> StorageSettings(engine, state)
                 }
             }

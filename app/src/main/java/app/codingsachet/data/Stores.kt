@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -25,6 +26,8 @@ class Stores(private val context: Context) : RootLatchStore {
     private val base = stringPreferencesKey("baseUrl")
     private val model = stringPreferencesKey("model")
     private val secret = stringPreferencesKey("encryptedKey")
+    private val integrationConfig = stringPreferencesKey("integrationConfig")
+    private val searchSecret = stringPreferencesKey("encryptedSearchKey")
     private val appearance = stringPreferencesKey("appearance")
     private val rootLatch = stringPreferencesKey("rootProbeLatch")
     val appearanceFlow = context.settings.data.map { it[appearance] ?: "system" }
@@ -40,12 +43,42 @@ class Stores(private val context: Context) : RootLatchStore {
             catch (e: Exception) { file.failWrite(output); throw e }
         })
     private val sessions by lazy { SqlSessionRepository(AndroidSqlDriver(context)).also { it.migrate(legacy) } }
-    private fun key(): SecretKey {
+    private fun key(alias: String = "sachet-provider"): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        return (ks.getKey("sachet-provider", null) as? SecretKey) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
-            init(KeyGenParameterSpec.Builder("sachet-provider", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+        return (ks.getKey(alias, null) as? SecretKey) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
         }.generateKey()
+    }
+    suspend fun integrations(): IntegrationConfig {
+        val prefs = context.settings.data.first()
+        val stored = runCatching {
+            (prefs[integrationConfig]?.let { Json.decodeFromString<IntegrationConfig>(it) } ?: IntegrationConfig()).also { it.validate() }
+        }.getOrDefault(IntegrationConfig())
+        return stored.copy(hasSearchKey = prefs[searchSecret] != null)
+    }
+    suspend fun integrationSearchKey(): String? = withContext(Dispatchers.IO) {
+        val encrypted = context.settings.data.first()[searchSecret] ?: return@withContext null
+        val bytes = Base64.decode(encrypted, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key("sachet-research"), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
+    }
+    suspend fun saveIntegrations(config: IntegrationConfig, searchKey: String?) {
+        config.validate()
+        require(searchKey == null || searchKey.length <= 4096 && searchKey.none { it.isISOControl() }) { "Kunci pencarian tidak valid" }
+        val encrypted = searchKey?.takeIf { it.isNotBlank() }?.let { clear ->
+            withContext(Dispatchers.IO) {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key("sachet-research"))
+                Base64.encodeToString(cipher.iv + cipher.doFinal(clear.toByteArray()), Base64.NO_WRAP)
+            }
+        }
+        context.settings.edit {
+            it[integrationConfig] = Json.encodeToString(IntegrationConfig.serializer(), config.copy(hasSearchKey = false))
+            if (encrypted != null) it[searchSecret] = encrypted
+            else if (searchKey != null) it.remove(searchSecret)
+        }
     }
     suspend fun provider(): Pair<Provider, String> {
         val p = context.settings.data.first()

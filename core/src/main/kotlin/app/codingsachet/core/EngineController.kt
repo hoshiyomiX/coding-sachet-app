@@ -5,6 +5,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import java.io.File
+import java.net.URI
 import java.util.UUID
 
 data class AppState(
@@ -30,12 +31,17 @@ data class AppState(
     val runtimeSetup: RuntimeSetupProgress? = null,
     val turnProgress: TurnProgress = TurnProgress(),
     val activeAssistantMessageId: String? = null,
+    val integrations: IntegrationConfig = IntegrationConfig(),
+    val catalogs: Map<String, IntegrationCatalog> = emptyMap(),
+    val integrationMessage: String = "",
 )
 
 interface EngineHost {
     val ready: Boolean
     val availableBytes: Long
     suspend fun provider(): Pair<Provider, String>
+    suspend fun integrations() = IntegrationConfig()
+    suspend fun saveIntegrations(config: IntegrationConfig, searchKey: String?): Unit = error("Tidak didukung")
     suspend fun saveProvider(provider: Provider, key: String)
     suspend fun models(provider: Provider, key: String): List<String>
     suspend fun checkProvider(provider: Provider, key: String, model: String?): ProviderCheck =
@@ -62,6 +68,11 @@ interface EngineHost {
     suspend fun prepareWorkspaceAccess(project: String) {}
     fun maintenanceDirectory(): File? = null
     fun launch(project: File, provider: Provider, key: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process
+    suspend fun launchConfigured(project: File, provider: Provider, key: String, integration: IntegrationConfig,
+        sessionId: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process =
+        launch(project, provider, key, command)
+    fun openAuthorizationUrl(url: String) { error("Autentikasi eksternal tidak didukung") }
+    fun closeBrowser() {}
     fun terminateProcess(process: Process) { process.destroyForcibly() }
     fun foreground(active: Boolean)
     fun stopService()
@@ -78,6 +89,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private val toolDiagnostics = ToolDiagnostics(host::turnDiagnostic)
     val state = mutable.asStateFlow()
     private var apiKey = ""
+    private var browserRevoked = false
     private var rpc: RpcClient? = null
     private var connectedProject: String? = null
     private var processJob: Job? = null
@@ -122,13 +134,14 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private suspend fun loadRecoveredSettings() {
         host.recoverRuntimeAccess()
         val (provider, key) = host.provider(); apiKey = key
+        val integrations = host.integrations()
         val history = host.history().map { session ->
             if (session.messages.any { it.partial } || session.interrupted) session.copy(interrupted = true) else session
         }
         val current = history.firstOrNull { it.project != "connection-check" }?.let { host.loadSession(it.id) }
         val counts = current?.let { host.toolCounts(it.id) }.orEmpty()
         mutable.update { it.copy(loading = false, configured = key.isNotEmpty(), provider = provider,
-            projects = workspace.projects(), history = history, session = current,
+            projects = workspace.projects(), history = history, session = current, integrations = integrations,
             selectedProject = current?.project, toolCounts = counts, runtimeReady = host.ready, error = null) }
         startupRecoveryPending = false
     }
@@ -194,7 +207,82 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         catch (e: Exception) { host.diagnosticError(e); throw e }
     }
     suspend fun savedKey(): String = apiKey
-    suspend fun discoverNative() = coroutineScope {
+    suspend fun saveIntegrations(config: IntegrationConfig, searchKey: String? = null) {
+        config.validate()
+        idleMutation {
+            host.saveIntegrations(config, searchKey)
+            val saved = host.integrations()
+            mutable.update { it.copy(integrations = saved, catalogs = emptyMap(), integrationMessage = "Tersimpan. Uji koneksi untuk memeriksa konfigurasi efektif.") }
+        }
+    }
+    suspend fun discoverNative() = metadata { loadNative(it) }
+    suspend fun discoverIntegrations(source: String? = null) = metadata { client ->
+        val session = state.value.session
+        val project = state.value.selectedProject
+        val sessionId = session?.id
+        val threadId = session?.threadId
+        val sources = source?.let { require(it in integrationSources); listOf(it) } ?: integrationSources
+        val result = discoverCatalog(threadId, sources) { method, params -> client.request(method, params).jsonObject }
+        val active = state.value
+        if (rpc === client && active.selectedProject == project && active.session?.id == sessionId && active.session?.threadId == threadId) {
+            mutable.update { it.copy(catalogs = it.catalogs + result) }
+        }
+    }
+    suspend fun pluginAction(action: String, plugin: IntegrationEntry) {
+        require(action in setOf("read", "install", "uninstall"))
+        metadata { client ->
+            val response = client.request("plugin/$action", buildJsonObject {
+                if (action == "uninstall") put("pluginId", requireNotNull(plugin.id)) else {
+                    put("pluginName", plugin.name)
+                    put(if (plugin.local) "marketplacePath" else "remoteMarketplaceName", requireNotNull(plugin.source))
+                }
+            }).jsonObject
+            val detail = response["plugin"] as? JsonObject ?: response
+            val auth = (detail["appsNeedingAuth"] as? JsonArray)?.size ?: 0
+            val summary = (detail["summary"] as? JsonObject) ?: detail
+            val policy = listOf("installPolicy", "authPolicy").mapNotNull { (summary[it] as? JsonPrimitive)?.contentOrNull }
+            val detailNames = (detail["mcpServers"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+            val detailText = (detail["description"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            if (rpc === client) mutable.update { it.copy(integrationMessage = listOf(
+                plugin.name, policy.joinToString().ifEmpty { plugin.status }, "Aplikasi perlu login $auth",
+                detailNames.takeIf { it.isNotEmpty() }?.joinToString(prefix = "MCP: "),
+                detailText.takeIf { it.isNotBlank() }
+            ).filterNotNull().joinToString(" · ")) }
+        }
+        if (action != "read") discoverIntegrations()
+    }
+    suspend fun addMarketplace(source: String, refName: String? = null) {
+        val params = marketplaceAddParams(source, refName)
+        metadata { client ->
+            val response = client.request("marketplace/add", params).jsonObject
+            val name = response["marketplaceName"]?.jsonPrimitive?.contentOrNull ?: "Marketplace"
+            val already = response["alreadyAdded"]?.jsonPrimitive?.booleanOrNull == true
+            if (rpc === client) mutable.update { it.copy(integrationMessage = if (already) "$name sudah ditambahkan" else "$name ditambahkan") }
+        }
+        discoverIntegrations("plugin/list")
+        discoverIntegrations("plugin/installed")
+    }
+    suspend fun authenticateMcp(name: String) {
+        require(name.isNotBlank() && name.length <= 200 && name.none(Char::isISOControl)) { "Nama server MCP tidak valid" }
+        metadata { client ->
+            val params = buildJsonObject {
+                put("name", name)
+                state.value.session?.threadId?.let { put("threadId", it) }
+            }
+            val response = client.request("mcpServer/oauth/login", params).jsonObject
+            val rawUrl = response["authorizationUrl"]?.jsonPrimitive?.contentOrNull
+                ?: error("Server MCP tidak memberikan URL autentikasi")
+            val uri = try { URI(rawUrl) } catch (e: Exception) {
+                throw IllegalArgumentException("URL autentikasi MCP tidak valid", e)
+            }
+            require(uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() && uri.userInfo == null) {
+                "URL autentikasi MCP harus menggunakan HTTPS"
+            }
+            host.openAuthorizationUrl(uri.toASCIIString())
+            if (rpc === client) mutable.update { it.copy(integrationMessage = "Browser dibuka untuk autentikasi MCP $name.") }
+        }
+    }
+    private suspend fun metadata(block: suspend (RpcClient) -> Unit) = coroutineScope {
         check(!state.value.busy && !state.value.metadataLoading && !shuttingDown) { "Satu operasi aktif saja" }
         disconnectOtherProject()
         val owner = currentCoroutineContext()[Job]
@@ -202,7 +290,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         mutable.update { it.copy(metadataLoading = true) }
         try {
             ensureConnected()
-            loadNative(rpc ?: error("Bridge terputus"))
+            block(rpc ?: error("Bridge terputus"))
         } catch (e: Exception) {
             if (metadataOperation === owner && !state.value.busy && !shuttingDown) disconnect()
             throw e
@@ -365,7 +453,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         val history = host.history()
         val session = orderedHistory(history).firstOrNull { it.project == project }?.let { host.loadSession(it.id) }
         persistenceFailed = false
-        mutable.update { it.copy(session = session, selectedProject = project, activity = emptyList(), tools = emptyList(), userInput = null) }
+        mutable.update { it.copy(session = session, selectedProject = project, catalogs = emptyMap(), activity = emptyList(), tools = emptyList(), userInput = null) }
         updateHistory(history)
         refreshToolCounts()
     }
@@ -373,13 +461,13 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         workspace.project(project)
         persistenceFailed = false
         val session = ChatSession(UUID.randomUUID().toString(), project, lastActivityAt = System.currentTimeMillis())
-        mutable.update { it.copy(session = session, selectedProject = project, projects = workspace.projects(), activity = emptyList(), tools = emptyList(), userInput = null) }; persist()
+        mutable.update { it.copy(session = session, selectedProject = project, projects = workspace.projects(), catalogs = emptyMap(), activity = emptyList(), tools = emptyList(), userInput = null) }; persist()
     }
     suspend fun select(session: ChatSession) = idleMutation {
         val history = host.history()
         val latest = host.loadSession(session.id) ?: error("Chat tidak tersedia")
         workspace.project(latest.project); persistenceFailed = false
-        mutable.update { it.copy(session = latest, selectedProject = latest.project, activity = emptyList(), tools = emptyList(), userInput = null) }
+        mutable.update { it.copy(session = latest, selectedProject = latest.project, catalogs = emptyMap(), activity = emptyList(), tools = emptyList(), userInput = null) }
         updateHistory(history)
         refreshToolCounts()
     }
@@ -401,7 +489,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                     (visible.firstOrNull { it.project == active.selectedProject } ?: visible.firstOrNull())?.let { host.loadSession(it.id) }
                 else active.session
                 mutable.update { state ->
-                    state.copy(history = history, session = next,
+                    state.copy(history = history, session = next, catalogs = emptyMap(),
                         selectedProject = next?.project ?: state.selectedProject?.takeUnless { it == "connection-check" },
                         activity = emptyList(), tools = emptyList(), searchResults = emptyList(), info = "Chat dihapus. File proyek tetap disimpan.")
                 }
@@ -707,10 +795,17 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         val epoch = generation
         var launched: Process? = null
         val process = try {
-            withContext(Dispatchers.IO) { host.launch(workspace.project(project), provider, apiKey).also { launched = it } }
+            val activeSession = state.value.session?.takeIf { it.project == project }
+            val integration = state.value.integrations
+            withContext(Dispatchers.IO) {
+                host.launchConfigured(workspace.project(project), provider, apiKey,
+                    if (activeSession == null) integration.copy(browser = false) else integration,
+                    activeSession?.id.orEmpty()).also { launched = it }
+            }
                 .also { check(epoch == generation && !shuttingDown) { "Koneksi dibatalkan" } }
         } catch (e: Exception) {
             launched?.let { ProcessTransport(it, host::terminateProcess).close() }
+            host.closeBrowser()
             throw e
         }
         mutable.update { it.copy(runtimeAccess = host.currentRuntimeAccess()) }
@@ -744,7 +839,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
         // The connecting operation owns initialization failure cleanup. Reader
         // failures may still initiate shutdown, but must not compete with it.
-        client.initialize(); mutable.update { it.copy(bridge = LinkState.CONNECTED, lastEvent = System.currentTimeMillis()) }
+        client.initialize(); browserRevoked = false
+        mutable.update { it.copy(bridge = LinkState.CONNECTED, lastEvent = System.currentTimeMillis()) }
     }
     suspend fun disconnect() {
         val caller = currentCoroutineContext()[Job]
@@ -753,6 +849,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         if (shuttingDown && caller === closingOperation) return
         withContext(NonCancellable) { shutdownLock.withLock {
             shuttingDown = true; generation++
+            host.closeBrowser()
             val active = operation; closingOperation = active; operation = null
             val metadata = metadataOperation; metadataOperation = null
             val old = rpc; rpc = null; connectedProject = null
@@ -796,6 +893,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         validatePrompt(text)
         check(!state.value.busy && !shuttingDown) { "Satu task aktif saja" }
         flushDraft()
+        if (browserRevoked) disconnect()
         disconnectOtherProject()
         check(state.value.session?.pendingRevert == null) { "Pulihkan operasi revert sebelum mengirim" }
         check(state.value.session?.pendingCompaction == null) { "Pulihkan status compact sebelum mengirim" }
@@ -909,6 +1007,8 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     suspend fun stop() {
+        browserRevoked = state.value.integrations.browser
+        host.closeBrowser()
         eventLock.withLock {
             progressStopped = true
             reasoningSummaries.clear()

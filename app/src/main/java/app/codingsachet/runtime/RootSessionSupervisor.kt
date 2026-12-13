@@ -127,9 +127,9 @@ class RootSessionSupervisor(
                 throw failure
             }
             try {
-                // The first line is the only secret-bearing input to the launcher. All following
-                // bytes remain available to Codex app-server as its JSON-RPC stdin.
-                launched.outputStream.write((key + "\n").toByteArray(Charsets.UTF_8))
+                // Secrets are sent before any JSON-RPC input, never written to the bootstrap script.
+                val credentials = listOf(key) + listOfNotNull(spec.environment[SEARCH_KEY])
+                launched.outputStream.write(credentials.joinToString("\n", postfix = "\n").toByteArray(Charsets.UTF_8))
                 launched.outputStream.flush()
                 val hello = readControlLine(controlOut, launched, START_TIMEOUT_MS)
                 val identity = RootHandshake.parse(hello, token)
@@ -321,6 +321,7 @@ class RootSessionSupervisor(
 
     companion object {
         private const val API_KEY = "SACHET_API_KEY"
+        private const val SEARCH_KEY = "BRAVE_API_KEY"
         private const val PROCESS_TOKEN = "SACHET_PROCESS_TOKEN"
         private const val START_TIMEOUT_MS = 10_000L
         // Includes process scans, the TERM grace period and bounded metadata repair.
@@ -358,7 +359,9 @@ class RootSessionSupervisor(
             require(work >= 0 && work + 1 < spec.argv.size) { "Argumen PRoot tidak memiliki working directory" }
             val prefixArgs = spec.argv.take(work + 2)
             val proot = spec.argv.first()
-            val env = spec.environment.filterKeys { it != API_KEY && it != PROCESS_TOKEN && !it.startsWith("GIT_CONFIG_") } + mapOf(
+            val env = spec.environment.filterKeys {
+                it !in setOf(API_KEY, SEARCH_KEY, PROCESS_TOKEN, "SACHET_BROWSER_SOCKET", "SACHET_BROWSER_TOKEN") && !it.startsWith("GIT_CONFIG_")
+            } + mapOf(
                 "GIT_CONFIG_COUNT" to "2",
                 "GIT_CONFIG_KEY_0" to "safe.directory", "GIT_CONFIG_VALUE_0" to "/workspace",
                 "GIT_CONFIG_KEY_1" to "safe.directory", "GIT_CONFIG_VALUE_1" to "/workspace/*",
@@ -372,6 +375,9 @@ class RootSessionSupervisor(
             val marker = command(prefixArgs + "/bin/true")
             val version = command(prefixArgs + "/usr/local/bin/codex" + "--version")
             val actual = command(spec.argv)
+            val readSearchKey = if (SEARCH_KEY in spec.environment) {
+                "IFS= read -r $SEARCH_KEY || { report_failure 125; exit 125; }\nexport $SEARCH_KEY"
+            } else "unset $SEARCH_KEY"
             return """#!/system/bin/sh
 set -u
 token=${RuntimeLaunchSpec.shellQuote(token)}
@@ -398,6 +404,7 @@ IFS= read -r SACHET_API_KEY || { report_failure 125; exit 125; }
 cr=${'$'}(/system/bin/printf '\r')
 case "${'$'}SACHET_API_KEY" in *"${'$'}cr"*) report_failure 125; exit 125;; esac
 export SACHET_API_KEY
+$readSearchKey
 exec 3<&0
 proc_start() {
   [ -r "/proc/${'$'}1/stat" ] || return 1

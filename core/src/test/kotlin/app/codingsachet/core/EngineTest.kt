@@ -64,6 +64,8 @@ class ScriptedProcess : Process() {
 }
 
 class TestHost : EngineHost {
+    var openedAuthorizationUrl: String? = null
+    override fun openAuthorizationUrl(url: String) { openedAuthorizationUrl = url }
     var stderrText = ""
     var maintenance: File? = null
     val runtimeLines = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -796,6 +798,48 @@ class EngineTest {
             process.emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
             waitForCondition { !engine.state.value.busy }
         }
+    }
+    @Test fun workspacePluginCatalogIsInvalidatedWhenProjectChanges() = fixture(prepare = { host ->
+        host.reply = { _, request ->
+            if (request["method"]?.jsonPrimitive?.content == "plugin/list") buildJsonObject {
+                put("result", Json.parseToJsonElement("""{"marketplaces":[{"name":"fixture","path":"/workspace/plugins","plugins":[{"name":"old-project-plugin","installed":false,"enabled":true}]}]}"""))
+            } else null
+        }
+    }) { engine, _, _ ->
+        engine.discoverIntegrations("plugin/list")
+        assertEquals("old-project-plugin", engine.state.value.catalogs.getValue("plugin/list").entries.single().name)
+
+        engine.newProject("other")
+
+        assertNull(engine.state.value.catalogs["plugin/list"], "workspace-scoped plugin entries must not survive a project switch")
+    }
+    @Test fun mcpOauthUsesNativeLoginAndOpensOnlyTheReturnedHttpsUrl() = fixture(prepare = { host ->
+        host.reply = { _, request ->
+            if (request["method"]?.jsonPrimitive?.content == "mcpServer/oauth/login") buildJsonObject {
+                put("result", buildJsonObject { put("authorizationUrl", "https://auth.example.test/authorize") })
+            } else null
+        }
+    }) { engine, host, _ ->
+        engine.authenticateMcp("docs")
+
+        val request = host.processes.single().requests.first { it["method"]?.jsonPrimitive?.content == "mcpServer/oauth/login" }
+        val params = request["params"]!!.jsonObject
+        assertEquals("docs", params["name"]!!.jsonPrimitive.content)
+        assertTrue(params.keys.all { it == "name" || it == "threadId" })
+        engine.state.value.session?.threadId?.let { threadId ->
+            assertEquals(threadId, params["threadId"]?.jsonPrimitive?.content)
+        }
+        assertEquals("https://auth.example.test/authorize", host.openedAuthorizationUrl)
+    }
+    @Test fun mcpOauthDoesNotOpenAnInsecureAuthorizationUrl() = fixture(prepare = { host ->
+        host.reply = { _, request ->
+            if (request["method"]?.jsonPrimitive?.content == "mcpServer/oauth/login") buildJsonObject {
+                put("result", buildJsonObject { put("authorizationUrl", "http://auth.example.test/authorize") })
+            } else null
+        }
+    }) { engine, host, _ ->
+        assertFailsWith<IllegalArgumentException> { engine.authenticateMcp("docs") }
+        assertNull(host.openedAuthorizationUrl)
     }
     private fun fixture(dispatcher: CoroutineDispatcher? = null,
         workspace: (File) -> Workspace = { Workspace(File(it, "projects"), File(it, "snapshots")) },

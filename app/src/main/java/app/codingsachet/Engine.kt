@@ -9,17 +9,21 @@ import app.codingsachet.core.*
 import app.codingsachet.data.*
 import app.codingsachet.runtime.*
 import app.codingsachet.diagnostics.AppDiagnostics
+import app.codingsachet.browser.PreviewController
 import java.io.File
 
 private class AndroidEngineHost(private val context: Context) : EngineHost {
     private val stores = Stores(context)
     private val installer = RuntimeInstaller(context)
     private val runtime = ProotRuntime(context, installer)
+    val previewController = PreviewController(context)
     private val rootAccess = RootAccessManager(latch = stores)
     @Volatile private var access = RuntimeAccess()
     override val ready get() = installer.ready
     override val availableBytes get() = context.filesDir.usableSpace
     override suspend fun provider() = stores.provider().also { AppDiagnostics.registerSecret(it.second) }
+    override suspend fun integrations() = stores.integrations()
+    override suspend fun saveIntegrations(config: IntegrationConfig, searchKey: String?) = stores.saveIntegrations(config, searchKey)
     override suspend fun saveProvider(provider: Provider, key: String) { AppDiagnostics.registerSecret(key); stores.saveProvider(provider, key) }
     override suspend fun models(provider: Provider, key: String): List<String> { AppDiagnostics.registerSecret(key); return ProviderApi().models(provider, key) }
     override suspend fun checkProvider(provider: Provider, key: String, model: String?): ProviderCheck { AppDiagnostics.registerSecret(key); return ProviderApi().check(provider, key, model) }
@@ -55,7 +59,23 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override suspend fun prepareWorkspaceAccess(project: String) {
         runtime.prepareWorkspaceAccess(project)
     }
-    override fun launch(project: File, provider: Provider, key: String, command: List<String>) = runtime.launch(project, provider, key, command)
+    override fun launch(project: File, provider: Provider, key: String, command: List<String>) =
+        runtime.launch(project, provider, key, command)
+    override suspend fun launchConfigured(project: File, provider: Provider, key: String, integration: IntegrationConfig,
+        sessionId: String, command: List<String>): Process {
+        AppDiagnostics.registerSecret(key)
+        val searchKey = stores.integrationSearchKey()?.also(AppDiagnostics::registerSecret)
+        val effective = integration.copy(hasSearchKey = !searchKey.isNullOrBlank())
+            .forRuntime(rootPrivilege = runtime.currentAccess().privilege == RuntimePrivilege.ROOT)
+        val browserEnvironment = if (effective.browser) previewController.bind(sessionId, project.name, project)
+            else emptyMap<String, String>().also { previewController.close() }
+        return runtime.launch(project, provider, key, command, effective,
+            effective.launchEnvironment(searchKey, browserEnvironment))
+    }
+    override fun closeBrowser() = previewController.close()
+    override fun openAuthorizationUrl(url: String) {
+        context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
     override fun terminateProcess(process: Process) = runtime.terminate(process)
     override fun foreground(active: Boolean) { context.startForegroundService(Intent(context, RuntimeService::class.java).setAction(if (active) "ACTIVE" else "IDLE")) }
     override fun stopService() { context.stopService(Intent(context, RuntimeService::class.java)) }
@@ -65,8 +85,10 @@ private class AndroidEngineHost(private val context: Context) : EngineHost {
     override fun turnDiagnostic(metadata: kotlinx.serialization.json.JsonObject) = AppDiagnostics.turnEvent(metadata)
 }
 
-class Engine private constructor(context: Context) : EngineController(AndroidEngineHost(context),
+class Engine private constructor(private val androidHost: AndroidEngineHost, context: Context) : EngineController(androidHost,
     Workspace(File(context.filesDir, "projects"), File(context.filesDir, "snapshots"))) {
+    val previewController get() = androidHost.previewController
+    private constructor(context: Context) : this(AndroidEngineHost(context.applicationContext), context.applicationContext)
     companion object {
         @Volatile private var instance: Engine? = null
         fun get(context: Context): Engine = instance ?: synchronized(this) {

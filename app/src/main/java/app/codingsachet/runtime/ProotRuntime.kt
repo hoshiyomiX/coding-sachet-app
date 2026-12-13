@@ -45,14 +45,16 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
         if (active != null) rootSupervisor.syncOwnership(active)
     }
 
-    fun launch(project: File, provider: Provider, apiKey: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server")): Process {
+    fun launch(project: File, provider: Provider, apiKey: String, command: List<String> = listOf("/usr/local/bin/codex", "app-server"), integration: IntegrationConfig = IntegrationConfig(), browserEnvironment: Map<String, String> = emptyMap()): Process {
         AppDiagnostics.registerSecret(apiKey)
         check(synchronized(rootProcesses) { rootProcesses.keys.none { it.isAlive } }) { "Sesi root sebelumnya belum berhenti" }
         check(!hasPendingRecovery()) { "Pemulihan root diperlukan sebelum meluncurkan runtime" }
         check(installer.ready) { "Runtime belum dipasang" }
         writablePaths.prepare()
-        val appSpec = buildLaunchSpec(installer.rootfs, project, provider, apiKey, command)
         val root = resolution.grant?.takeIf { resolution.access.rootStatus == RootStatus.GRANTED }
+        val effectiveIntegration = integration.forRuntime(rootPrivilege = root != null)
+        val effectiveBrowserEnvironment = if (root == null) browserEnvironment else emptyMap()
+        val appSpec = buildLaunchSpec(installer.rootfs, project, provider, apiKey, command, effectiveIntegration, effectiveBrowserEnvironment)
         if (root != null) {
             try {
                 val rootSpec = appSpec.copy(
@@ -73,18 +75,18 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
         return launchAppUid(appSpec)
     }
 
-    internal fun launchGuest(guest: File, project: File, provider: Provider, apiKey: String, command: List<String>): Process {
+    internal fun launchGuest(guest: File, project: File, provider: Provider, apiKey: String, command: List<String>, integration: IntegrationConfig = IntegrationConfig(), browserEnvironment: Map<String, String> = emptyMap()): Process {
         writablePaths.prepare()
-        return launchAppUid(buildLaunchSpec(guest, project, provider, apiKey, command))
+        return launchAppUid(buildLaunchSpec(guest, project, provider, apiKey, command, integration, browserEnvironment))
     }
 
-    private fun buildLaunchSpec(guest: File, project: File, provider: Provider, apiKey: String, command: List<String>): RuntimeLaunchSpec {
+    private fun buildLaunchSpec(guest: File, project: File, provider: Provider, apiKey: String, command: List<String>, integration: IntegrationConfig, browserEnvironment: Map<String, String>): RuntimeLaunchSpec {
         val native = context.applicationInfo.nativeLibraryDir
         check(File(native, "libproot.so").canExecute()) { "Binary proot tidak dibundel. Jalankan tools/prepare_runtime.py sebelum build CI." }
         // APK extraction only accepts lib*.so names; the ELF dependency uses .so.2.
         val linker = File(installer.home, "linker-libs").apply { mkdirs() }
         File(native, "libtalloc.so").copyTo(File(linker, "libtalloc.so.2"), overwrite = true)
-        if (command.first() == "/usr/local/bin/codex") File(installer.codexHome, "config.toml").writeText(provider.config())
+        if (command.first() == "/usr/local/bin/codex") integration.write(File(installer.codexHome, "config.toml"), provider)
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
         val servers = connectivity.activeNetwork?.let { connectivity.getLinkProperties(it)?.dnsServers }.orEmpty()
         if (servers.isNotEmpty()) File(guest, "etc/resolv.conf").writeText(servers.joinToString("\n", postfix = "\n") { "nameserver ${it.hostAddress?.substringBefore('%')}" })
@@ -101,7 +103,9 @@ class ProotRuntime(private val context: Context, val installer: RuntimeInstaller
             "CODEX_HOME" to "/codex-home", "SACHET_API_KEY" to apiKey,
             "SACHET_PROCESS_TOKEN" to processToken,
             "LANG" to "C.UTF-8", "TERM" to "dumb"
-        )
+        ) + browserEnvironment.filterKeys {
+            it == "SACHET_BROWSER_SOCKET" || it == "SACHET_BROWSER_TOKEN" || it == "BRAVE_API_KEY"
+        }
         return RuntimeLaunchSpec(args, environment, RuntimePrivilege.APP_UID,
             mergeErrorStream = command.firstOrNull() != "/usr/local/bin/codex")
     }
