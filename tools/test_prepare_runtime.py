@@ -45,6 +45,39 @@ class PreparationTest(unittest.TestCase):
         executor['proot']['sha256'] = hashlib.sha256(self.proot.read_bytes()).hexdigest()
         return lock
 
+    def test_node_lock_is_complete_and_abi_specific(self):
+        build = self.builder()
+        for suffix, abi, arch in [('', 'arm64-v8a', 'arm64'), ('-x86_64', 'x86_64', 'x64')]:
+            lock = json.loads((pathlib.Path(__file__).resolve().parents[1] / f'runtime-tools-lock{suffix}.json').read_text())
+            self.assertEqual('configured-rootfs-v2', lock['recipeVersion'])
+            self.assertEqual(arch, lock['node']['architecture'])
+            build.validate_node_pin(lock['node'], abi)
+        for key in ('version', 'architecture', 'npmVersion', 'url', 'sizeBytes', 'sha256'):
+            lock = self.runtime_lock()
+            del lock['node'][key]
+            with self.assertRaisesRegex(ValueError, 'Node'):
+                build.validate_lock(lock, 'arm64-v8a')
+        with self.assertRaisesRegex(ValueError, 'Node'):
+            build.validate_node_pin(self.runtime_lock()['node'], 'x86_64')
+
+    def test_node_archive_verified_before_extraction_and_rejects_unsafe_members(self):
+        build = self.builder()
+        self.assertTrue(hasattr(build, 'install_node'))
+        pin = self.runtime_lock()['node']
+        path = self.root / 'node.tar.xz'
+        path.write_bytes(b'corrupt')
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            build.install_node(self.root, path, pin)
+        for name, link in [('../outside', None), ('bin/node', '../../../outside')]:
+            with tarfile.open(path, 'w:xz') as archive:
+                entry = tarfile.TarInfo('node-v' + pin['version'] + '-linux-arm64/' + name)
+                if link:
+                    entry.type = tarfile.SYMTYPE; entry.linkname = link
+                archive.addfile(entry)
+            with self.assertRaisesRegex(ValueError, 'unsafe'):
+                build.install_node(self.root, path, dict(pin, sha256=build.sha256(path), sizeBytes=path.stat().st_size))
+        self.assertFalse((self.root / 'outside').exists())
+
     def test_locked_host_python_identity_is_enforced(self):
         build = self.builder()
         lock = self.runtime_lock()

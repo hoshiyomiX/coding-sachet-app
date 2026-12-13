@@ -158,6 +158,7 @@ import kotlinx.coroutines.*
                         }
                         "changes" -> Column(Modifier.weight(1f).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             ErrorNotice(state.error, engine::clearError)
+                            Label("Snapshot baru mengecualikan folder node_modules. Jika perlu, pasang ulang dependensi setelah pemulihan.", color = Muted, size = 12)
                             Action("Pulihkan snapshot…", !state.busy && (state.session?.afterHashes != null || state.session?.baselineStored == true)) { restore = true }
                             SelectionContainer(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Label(changes.ifBlank { "Tidak ada perubahan." }, mono = true, size = 12) }
                         }

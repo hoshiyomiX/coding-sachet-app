@@ -187,6 +187,16 @@ class ApkVerificationTest(unittest.TestCase):
                                   if n.startswith('lib/') or n == 'assets/runtime/manifest.json'})
         self.assertEqual(snapshots[0], snapshots[1])
 
+    def test_minimal_rejects_old_recipe_even_with_consistent_digest(self):
+        apk = self.distribution_fixture('minimal')
+        with zipfile.ZipFile(apk) as source:
+            manifest = json.loads(source.read('assets/runtime/manifest.json'))
+        manifest['recipeVersion'] = 'configured-rootfs-v1'
+        manifest['bundleId'] = prepare_runtime.bundle_id(manifest)
+        self.rewrite(apk, {'assets/runtime/manifest.json': json.dumps(manifest).encode()})
+        with self.assertRaisesRegex(ValueError, 'recipe'):
+            self.verify_distribution(apk, 'minimal')
+
     def test_standalone_missing_resource_rejected(self):
         apk = self.distribution_fixture()
         self.rewrite(apk, {'assets/runtime/code-mode-host.bin': None})

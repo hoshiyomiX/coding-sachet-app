@@ -24,14 +24,21 @@ suspend fun inspectRuntimeProcess(process: Process, onLine: (String) -> Unit,
     terminate: (Process) -> Unit, timeoutMillis: Long = 30_000): RuntimeHealth = coroutineScope {
     val output = StringBuilder()
     var toolsReady = false
+    var frontendReady = false
     var sandboxReady = false
     val reader = async(Dispatchers.IO) {
         readDiagnosticLines(process.inputStream) { line ->
             onLine(line)
             if (line == "TOOLS_READY") toolsReady = true
+            if (line == "FRONTEND_READY") frontendReady = true
             if (line == "SANDBOX_READY") sandboxReady = true
-            if (line == "SANDBOX_CHECK" && output.length > 2000) {
-                output.setLength(2000)
+            val limit = when (line) {
+                "FRONTEND_CHECK" -> 2000
+                "SANDBOX_CHECK" -> 4100
+                else -> 64 * 1024
+            }
+            if (output.length > limit) {
+                output.setLength(limit)
                 output.appendLine()
             }
             if (output.length < 64 * 1024) output.appendLine(line.take(4000))
@@ -44,7 +51,8 @@ suspend fun inspectRuntimeProcess(process: Process, onLine: (String) -> Unit,
         check(exited) { "Pemeriksaan tools/sandbox timeout" }
         check(process.exitValue() == 0) { "Pemeriksaan runtime gagal: exit=${process.exitValue()}" }
         val health = RuntimeHealth.parse(output.toString())
-        health.copy(toolsReady = toolsReady, sandboxReady = sandboxReady,
+        health.copy(toolsReady = toolsReady, sandboxReady = sandboxReady, frontendReady = frontendReady,
+            frontendReason = if (frontendReady) null else health.frontendReason,
             toolsReason = if (toolsReady) null else health.toolsReason,
             sandboxReason = if (sandboxReady) null else health.sandboxReason)
     } finally {

@@ -20,9 +20,13 @@ import tarfile
 import tempfile
 import uuid
 
-RECIPE = 'configured-rootfs-v1'
+RECIPE = 'configured-rootfs-v2'
 ARCH = {'arm64-v8a': 'arm64', 'x86_64': 'amd64'}
-REQUIRED_PATHS = ['usr/bin/' + name for name in ('git', 'curl', 'python3', 'rg', 'patch', 'bwrap')] + [
+GUEST_SCRIPTS = {'usr/lib/coding-sachet/probe.py': 'guest_runtime_probe.py',
+                 'usr/lib/coding-sachet/mcp/research.py': 'runtime_mcp/research.py',
+                 'usr/lib/coding-sachet/mcp/browser.py': 'runtime_mcp/browser.py'}
+REQUIRED_PATHS = ['usr/bin/' + name for name in ('git', 'curl', 'python3', 'rg', 'patch', 'bwrap', 'env', 'node', 'npm', 'npx')] + [
+    'usr/lib/node_modules/npm/package.json', 'usr/share/doc/node/LICENSE', *GUEST_SCRIPTS,
     'etc/ssl/certs/ca-certificates.crt', 'usr/share/coding-sachet/packages.json', 'var/lib/dpkg/status']
 ANDROID_SYSTEM_LIBRARIES = frozenset({
     'libaaudio.so', 'libandroid.so', 'libbinder_ndk.so', 'libcamera2ndk.so', 'libc.so',
@@ -68,7 +72,51 @@ def validate_lock(lock, abi):
                 or not isinstance(entry.get('sizeBytes'), int) or entry['sizeBytes'] <= 0):
             raise ValueError('incomplete or duplicate package pin: ' + name)
         seen.add(name)
+    validate_node_pin(lock.get('node'), abi)
     validate_executor(lock, abi)
+
+
+def validate_node_pin(pin, abi):
+    arch = {'arm64-v8a': 'arm64', 'x86_64': 'x64'}[abi]
+    version = pin.get('version') if isinstance(pin, dict) else None
+    if (not isinstance(version, str) or not re.fullmatch(r'24\.\d+\.\d+', version)
+            or pin.get('architecture') != arch
+            or pin.get('url') != f'https://nodejs.org/dist/v{version}/node-v{version}-linux-{arch}.tar.xz'
+            or not re.fullmatch(r'\d+\.\d+\.\d+', pin.get('npmVersion', ''))
+            or not re.fullmatch('[0-9a-f]{64}', pin.get('sha256', ''))
+            or type(pin.get('sizeBytes')) is not int or pin['sizeBytes'] <= 0):
+        raise ValueError('incomplete or incompatible Node archive pin')
+
+
+def install_node(root, archive, pin):
+    verify_file(archive, pin)
+    prefix = f"node-v{pin['version']}-linux-{pin['architecture']}"
+    # Unpack into an empty directory so links cannot redirect writes into Ubuntu.
+    with tempfile.TemporaryDirectory(dir=root.parent) as temporary:
+        extract_rootfs(archive, temporary)
+        source = pathlib.Path(temporary) / prefix
+        if source.is_symlink() or not source.is_dir():
+            raise ValueError('unexpected Node archive layout')
+        for name, destination in [('bin/node', 'usr/bin/node'), ('lib/node_modules/npm', 'usr/lib/node_modules/npm'),
+                                  ('LICENSE', 'usr/share/doc/node/LICENSE')]:
+            path = source / name
+            target = root / destination
+            if path.resolve() != path or target.resolve() != target.absolute() or target.exists():
+                raise ValueError('unsafe Node archive target: ' + name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            path.rename(target)
+        for name in ('npm', 'npx'):
+            (root / 'usr/bin' / name).symlink_to(f'../lib/node_modules/npm/bin/{name}-cli.js')
+
+
+def install_scripts(root):
+    for relative, source in GUEST_SCRIPTS.items():
+        target = root / relative
+        if target.resolve() != target.absolute():
+            raise ValueError('unsafe guest script path: ' + relative)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(pathlib.Path(__file__).parent / source, target)
+        target.chmod(0o644)
 
 
 def validate_executor(lock, abi):
@@ -262,9 +310,9 @@ def configure_packages(root, package_paths, lock):
         shutil.rmtree(apt_sandbox, ignore_errors=True)
 
 
-def fetch_package(entry, cache):
+def fetch_package(entry, cache, filename=None):
     cache = pathlib.Path(cache)
-    path = cache / (entry['name'] + '.deb')
+    path = cache / (filename or entry['name'] + '.deb')
     if path.exists() and sha256(path) == entry['sha256']:
         return path
     partial = path.with_name(path.name + '.' + uuid.uuid4().hex + '.partial')
@@ -338,7 +386,8 @@ def normalize(root):
 def smoke(root, lock):
     commands = [('/bin/sh', '-ec', 'mkdir -p /tmp/runtime-git; cd /tmp/runtime-git; git init -q; git status --porcelain'),
                 ('curl', '--version'), ('python3', '-c', 'import ssl,sqlite3,json; assert ssl.create_default_context().get_ca_certs()'),
-                ('rg', '--version'), ('patch', '--version'), ('bwrap', '--version')]
+                ('rg', '--version'), ('patch', '--version'), ('bwrap', '--version'),
+                ('python3', '-I', '-B', '/usr/lib/coding-sachet/probe.py')]
     for command in commands:
         run_target(root, list(command), lock=lock)
 
@@ -391,6 +440,8 @@ def build_rootfs(abi, base_archive, package_lock, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
     cache = output_dir / 'packages'; cache.mkdir(exist_ok=True)
     # Verify all inputs before any maintainer script executes.
+    node = fetch_package(lock['node'], cache, lock['node']['url'].split('/')[-1])
+    verify_file(node, lock['node'])
     packages = []
     for entry in lock['packages']:
         packages.append(fetch_package(entry, cache))
@@ -418,6 +469,8 @@ def build_rootfs(abi, base_archive, package_lock, output_dir):
         metadata = root / 'usr/share/coding-sachet/packages.json'
         metadata.parent.mkdir(parents=True, exist_ok=True)
         metadata.write_text(json.dumps(lock, sort_keys=True, indent=2) + '\n')
+        install_node(root, node, lock['node'])
+        install_scripts(root)
         smoke(root, lock)
         normalize(root)
         try:

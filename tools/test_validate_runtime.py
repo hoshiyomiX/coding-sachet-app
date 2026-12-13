@@ -183,6 +183,7 @@ class RuntimeContractTest(unittest.TestCase):
             {'packages': [{'name': 'git', 'version': '1', 'architecture': 'arm64'}]}))
         (tree / 'var/lib/dpkg/status').write_text(
             'Package: git\nVersion: 1\nArchitecture: arm64\nStatus: install ok installed\n\n')
+        frontend_fixture(tree)
         rootfs = build_runtime_rootfs.archive_rootfs(tree, assets / 'rootfs.bin')
         resources = {}
         for name in ('codex.bin', 'code-mode-host.bin'):
@@ -191,10 +192,10 @@ class RuntimeContractTest(unittest.TestCase):
                 member = tarfile.TarInfo(name[:-4]); data = name.encode()
                 member.size = len(data); archive.addfile(member, io.BytesIO(data))
             resources[name] = (path, len(name))
-        resources['rootfs.bin'] = (rootfs, sum(p.stat().st_size for p in tree.rglob('*') if p.is_file()))
+        resources['rootfs.bin'] = (rootfs, prepare_runtime.expanded_size(rootfs))
         for name in validator.NATIVE:
             (native / name).write_bytes(elf)
-        manifest = prepare_runtime.resource_manifest('arm64-v8a', 'configured-rootfs-v1', resources,
+        manifest = prepare_runtime.resource_manifest('arm64-v8a', 'configured-rootfs-v2', resources,
                                                      {name: native / name for name in validator.NATIVE},
                                                      build_runtime_rootfs.REQUIRED_PATHS)
         (assets / 'manifest.json').write_text(json.dumps(manifest))
@@ -301,6 +302,27 @@ class RuntimeContractTest(unittest.TestCase):
                 validator.validate(self.root, 'arm64-v8a')
 
 
+def frontend_fixture(tree):
+    for name in ('node', 'env'):
+        path = tree / 'usr/bin' / name
+        path.write_bytes(minimal_elf(183)); path.chmod(0o755)
+    npm = tree / 'usr/lib/node_modules/npm'
+    (npm / 'bin').mkdir(parents=True, exist_ok=True)
+    for name in ('npm', 'npx'):
+        cli = npm / f'bin/{name}-cli.js'
+        body = "require('../lib/cli.js')(process)" if name == 'npm' else "const cli = require('../lib/cli.js')\nprocess.argv.splice(2, 0, 'exec')"
+        cli.write_text('#!/usr/bin/env node\n' + body + '\n'); cli.chmod(0o755)
+        link = tree / 'usr/bin' / name
+        link.unlink(missing_ok=True); link.symlink_to(f'../lib/node_modules/npm/bin/{name}-cli.js')
+    (npm / 'package.json').write_text('{"name":"npm","version":"11.21.3"}')
+    metadata = tree / 'usr/share/coding-sachet/packages.json'
+    pin = json.loads((pathlib.Path(__file__).resolve().parents[1] / 'runtime-tools-lock.json').read_text()).get('node')
+    metadata.write_text(json.dumps(dict(json.loads(metadata.read_text()), node=pin, recipeVersion='configured-rootfs-v2')))
+    for name in ('usr/share/doc/node/LICENSE', 'usr/lib/coding-sachet/probe.py',
+                 'usr/lib/coding-sachet/mcp/browser.py', 'usr/lib/coding-sachet/mcp/research.py'):
+        path = tree / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text('pass')
+
+
 class ConfiguredRootfsTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -324,6 +346,36 @@ class ConfiguredRootfsTest(unittest.TestCase):
             'packages': [{'name': 'git', 'version': '1', 'architecture': 'arm64'}]}))
         (self.root / 'var/lib/dpkg/status').write_text(
             'Package: git\nVersion: 1\nArchitecture: arm64\nStatus: install ok installed\n\n')
+
+        frontend_fixture(self.root)
+
+    def test_node_requires_npm_and_npx_correct_targets_and_shebang(self):
+        link = self.root / 'usr/bin/npm'
+        link.unlink()
+        with self.assertRaisesRegex(ValueError, 'npm'):
+            self.validate()
+        link.symlink_to('../lib/node_modules/npm/bin/npx-cli.js')
+        with self.assertRaisesRegex(ValueError, 'npm'):
+            self.validate()
+        link.unlink(); link.symlink_to('../lib/node_modules/npm/bin/npm-cli.js')
+        link.write_text('#!/bin/sh\nexit 0')
+        with self.assertRaisesRegex(ValueError, 'npm'):
+            self.validate()
+
+    def test_node_must_be_an_elf_and_adapters_must_compile(self):
+        node = self.root / 'usr/bin/node'
+        node.write_text('script')
+        with self.assertRaisesRegex(ValueError, 'ELF'):
+            self.validate()
+        node.write_bytes(minimal_elf(183))
+        (self.root / 'usr/lib/coding-sachet/mcp/browser.py').write_text('def (')
+        with self.assertRaisesRegex(ValueError, 'browser.py'):
+            self.validate()
+
+    def test_npx_cannot_be_replaced_by_npm_cli(self):
+        (self.root / 'usr/bin/npx').write_bytes((self.root / 'usr/bin/npm').read_bytes())
+        with self.assertRaisesRegex(ValueError, 'npx'):
+            self.validate()
 
     def validate(self):
         self.assertTrue(callable(getattr(validator, 'validate_tree', None)),

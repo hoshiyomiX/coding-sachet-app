@@ -5,9 +5,10 @@ import kotlin.test.*
 
 class DiagnosticStreamsTest {
     @Test fun probeMarkersAndSandboxReasonSurviveVerboseToolOutput() = kotlinx.coroutines.runBlocking {
-        val process = ProcessBuilder("sh", "-c", "i=0; while [ \"\$i\" -lt 1200 ]; do printf '%080d\\n' 0; i=\$((i+1)); done; echo TOOLS_READY; echo SANDBOX_CHECK; echo 'bwrap: Operation not permitted'").redirectErrorStream(true).start()
+        val process = ProcessBuilder("sh", "-c", "i=0; while [ \"\$i\" -lt 1200 ]; do printf '%080d\\n' 0; i=\$((i+1)); done; echo TOOLS_READY; echo FRONTEND_CHECK; echo FRONTEND_READY; echo SANDBOX_CHECK; echo 'bwrap: Operation not permitted'").redirectErrorStream(true).start()
         val health = inspectRuntimeProcess(process, {}, { it.destroyForcibly() })
         assertTrue(health.toolsReady)
+        assertTrue(health.frontendReady)
         assertFalse(health.sandboxReady)
         assertTrue(health.sandboxReason.orEmpty().contains("Operation not permitted"))
     }

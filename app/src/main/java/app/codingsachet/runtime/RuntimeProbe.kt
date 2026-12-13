@@ -23,6 +23,6 @@ internal class RuntimeProbe(private val context: Context, private val installer:
             ${RuntimeHealth.command}
         """.trimIndent()
         val process = runtime.launchGuest(guest, directory, Provider(), "", listOf("/bin/sh", "-lc", script))
-        inspectRuntimeProcess(process, AppDiagnostics::runtimeLine, runtime::terminate)
+        inspectRuntimeProcess(process, AppDiagnostics::runtimeLine, runtime::terminate, timeoutMillis = 90_000)
     }
 }

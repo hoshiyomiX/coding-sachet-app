@@ -24,13 +24,15 @@ import kotlinx.serialization.json.*
 ) {
     init {
         require(schemaVersion == 2 && abi in setOf("arm64-v8a", "x86_64")) { "Schema/ABI runtime tidak didukung" }
-        require(recipeVersion == "configured-rootfs-v1") { "Recipe runtime tidak didukung" }
+        require(recipeVersion == "configured-rootfs-v2") { "Recipe runtime tidak didukung" }
         val arch = if (abi == "arm64-v8a") "aarch64" else "x86_64"
         require(codexBinary == "codex-$arch-unknown-linux-musl")
         require(resources.size == 3 && resources.map { it.name }.toSet() == setOf("rootfs.bin", "codex.bin", "code-mode-host.bin"))
         require(nativeLibraries.size == 4 && nativeLibraries.map { it.name }.toSet() == setOf("libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"))
         require(nativeLibraries.all { it.sha256.matches(Regex("[0-9a-f]{64}")) })
         val paths = setOf("usr/bin/git", "usr/bin/curl", "usr/bin/python3", "usr/bin/rg", "usr/bin/patch", "usr/bin/bwrap",
+            "usr/bin/env", "usr/bin/node", "usr/bin/npm", "usr/bin/npx", "usr/lib/node_modules/npm/package.json",
+            "usr/share/doc/node/LICENSE", "usr/lib/coding-sachet/probe.py", "usr/lib/coding-sachet/mcp/research.py", "usr/lib/coding-sachet/mcp/browser.py",
             "etc/ssl/certs/ca-certificates.crt", "usr/share/coding-sachet/packages.json", "var/lib/dpkg/status")
         require(requiredPaths.size == paths.size && requiredPaths.toSet() == paths)
         resources.fold(0L) { sum, resource -> Math.addExact(sum, resource.sizeBytes) }

@@ -72,6 +72,7 @@ internal class RuntimeInstallation(
                 progress(RuntimeSetupProgress(RuntimeSetupStage.CheckingTools))
                 val health = probe(guest)
                 check(health.toolsReady) { health.toolsReason ?: "Verifikasi coding tools gagal" }
+                check(health.frontendReady) { health.frontendReason ?: "Verifikasi Node.js dan MCP gagal" }
                 check(availableBytes() >= 100L * 1024 * 1024) { "Sisa storage kurang dari 100 MiB" }
                 currentCoroutineContext().ensureActive()
                 withContext(NonCancellable) { activateRuntime(home, guest, stamp) }

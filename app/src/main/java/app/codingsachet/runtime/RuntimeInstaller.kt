@@ -42,7 +42,8 @@ class RuntimeInstaller(private val context: Context) {
             val file = File(guest, relative)
             file.canonicalPath.startsWith(base) && file.isFile && file.length() > 0 &&
                 (relative !in executables || file.canExecute())
-        } && listOf("usr/local/bin/codex", "usr/local/bin/codex-code-mode-host", "usr/bin/env").all { elf(File(guest, it)) } &&
+        } && executables.filterNot { it == "usr/bin/npm" || it == "usr/bin/npx" }.all { elf(File(guest, it)) } &&
+            validNpmScripts(guest) &&
             File(guest, "etc/ssl/certs/ca-certificates.crt").readText().contains("-----BEGIN CERTIFICATE-----")
     }.getOrDefault(false)
     private fun elf(file: File): Boolean = file.inputStream().use { input ->
@@ -50,6 +51,17 @@ class RuntimeInstaller(private val context: Context) {
         input.read(header) == header.size && header.take(6) == listOf<Byte>(127, 69, 76, 70, 2, 1) &&
             (header[18].toInt() and 255 or ((header[19].toInt() and 255) shl 8)) == if (manifest.abi == "arm64-v8a") 183 else 62
     }
+}
+
+internal fun validNpmScripts(guest: File): Boolean = listOf("npm", "npx").all { name ->
+    val link = File(guest, "usr/bin/$name")
+    val target = "lib/node_modules/npm/bin/$name-cli.js"
+    val marker = if (name == "npm") "require('../lib/cli.js')(process)" else "process.argv.splice(2, 0, 'exec')"
+    Files.isSymbolicLink(link.toPath()) && Files.readSymbolicLink(link.toPath()).toString() == "../$target" &&
+        link.canonicalPath == File(guest.canonicalFile, "usr/$target").path && link.canExecute() &&
+        link.length() in 1L..65536L && link.readText().let {
+            it.startsWith("#!/usr/bin/env node\n") && it.contains("require('../lib/cli.js')") && it.contains(marker)
+        }
 }
 
 // Keep the previous tree and stamp together until both new files are activated.

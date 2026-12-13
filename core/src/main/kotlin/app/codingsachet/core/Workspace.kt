@@ -34,7 +34,9 @@ open class Workspace(private val root: File, private val snapshots: File) {
                 if (file.name == ".git") return@forEach
                 // Do not follow symlinks, including links back into this tree.
                 if (file.canonicalFile != file.absoluteFile) return@forEach
-                if (file.isDirectory) walk(file) else if (file.isFile) result[file.relativeTo(base).invariantSeparatorsPath] = file
+                if (file.isDirectory) {
+                    if (file.name != "node_modules") walk(file)
+                } else if (file.isFile) result[file.relativeTo(base).invariantSeparatorsPath] = file
             }
         }
         walk(base); require(result.size <= 20_000) { "Terlalu banyak file" }; return result
@@ -86,6 +88,7 @@ open class Workspace(private val root: File, private val snapshots: File) {
             files.forEach { (path, source) -> File(dir, "files/$path").also { it.parentFile!!.mkdirs(); source.copyTo(it); it.setExecutable(source.canExecute(), false) } }
             File(dir, "modes.json").writeText(Json.encodeToString(files.mapValues { it.value.canExecute() }))
             File(dir, "project").writeText(project)
+            File(dir, "rules-version").writeText("2")
             File(dir, "manifest.json").writeText(Json.encodeToString(files.keys.toList()))
             return id
         } catch (e: Exception) { dir.deleteRecursively(); throw e }
@@ -138,9 +141,27 @@ open class Workspace(private val root: File, private val snapshots: File) {
         file.inputStream().use { input -> val b = ByteArray(8192); while (true) { val n = input.read(b); if (n < 0) break; d.update(b, 0, n) } }
         d.digest().joinToString("") { "%02x".format(it) } + if (file.canExecute()) ":x" else ":-"
     }
+    // A regular file named node_modules is tracked. Only directory components are excluded.
+    private fun dependencyPath(path: String) = path.startsWith("node_modules/") || "/node_modules/" in path
+
+    private fun snapshotPaths(dir: File, after: Map<String, String?>? = null): List<String> {
+        val version = File(dir, "rules-version")
+        val paths = Json.decodeFromString<List<String>>(File(dir, "manifest.json").readText())
+        if (!version.exists()) {
+            // Unversioned snapshots could track dependencies on either side of a task.
+            if (after == null) return paths.filterNot(::dependencyPath)
+        } else {
+            require(version.readText() == "2") { "Konflik: versi aturan snapshot tidak didukung." }
+        }
+        require(paths.none(::dependencyPath) && after?.keys?.any(::dependencyPath) != true) {
+            "Konflik: snapshot mencakup node_modules. Restore dibatalkan untuk menjaga dependensi."
+        }
+        return paths
+    }
+
     fun changes(project: String, id: String): List<FileDelta> {
         val dir = snapshotDir(id, project)
-        val original = Json.decodeFromString<List<String>>(File(dir, "manifest.json").readText())
+        val original = snapshotPaths(dir)
         val current = inventory(project)
         var remaining = 1_048_576L
         fun preview(file: File): String {
@@ -158,14 +179,15 @@ open class Workspace(private val root: File, private val snapshots: File) {
     }
     fun restore(project: String, id: String, after: Map<String, String?>) {
         val dir = snapshotDir(id, project)
+        val original = snapshotPaths(dir, after)
         val current = hashes(project)
         require(current == after) { "Konflik: proyek berubah setelah task. Restore dibatalkan." }
-        val original = Json.decodeFromString<List<String>>(File(dir, "manifest.json").readText())
         val modes = Json.decodeFromString<Map<String, Boolean>>(File(dir, "modes.json").readText())
         val base = this.project(project)
         val removals = current.keys - original.toSet()
         val directories = mutableSetOf<File>()
         fun validateDirectory(directory: File) {
+            require(directory.name != "node_modules") { "Konflik: restore akan menghapus node_modules." }
             val children = directory.listFiles() ?: error("Direktori tidak dapat dibaca")
             require(children.isNotEmpty()) { "Konflik direktori kosong: ${directory.relativeTo(base)}" }
             children.forEach { child ->

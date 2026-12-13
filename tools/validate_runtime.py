@@ -138,16 +138,32 @@ def elf_dependencies(path, machine, *, executable=False, search_paths=None):
 def validate_tree(root, abi, required_paths=None):
     root = pathlib.Path(root)
     try:
-        from tools.build_runtime_rootfs import REQUIRED_PATHS
+        from tools.build_runtime_rootfs import REQUIRED_PATHS, RECIPE, GUEST_SCRIPTS, validate_node_pin
     except ModuleNotFoundError:
-        from build_runtime_rootfs import REQUIRED_PATHS
+        from build_runtime_rootfs import REQUIRED_PATHS, RECIPE, GUEST_SCRIPTS, validate_node_pin
     for relative in required_paths or REQUIRED_PATHS:
         path = resolve_guest(root, relative)
         if not path.is_file() or not path.stat().st_size:
             raise ValueError('missing or empty component: ' + relative)
+        if relative in GUEST_SCRIPTS:
+            try:
+                compile(path.read_bytes(), relative, 'exec')
+            except SyntaxError as error:
+                raise ValueError('invalid guest script: ' + relative) from error
         if relative.startswith('usr/bin/'):
             if not path.stat().st_mode & 0o111:
                 raise ValueError(relative + ': tool is not executable')
+            if relative in ('usr/bin/npm', 'usr/bin/npx'):
+                name = relative.split('/')[-1]
+                target = f'lib/node_modules/npm/bin/{name}-cli.js'
+                link = root / relative
+                script = path.read_bytes()
+                marker = b"require('../lib/cli.js')(process)" if name == 'npm' else b"process.argv.splice(2, 0, 'exec')"
+                if (not link.is_symlink() or str(link.readlink()) != '../' + target
+                        or path != root / 'usr' / target or not script.startswith(b'#!/usr/bin/env node\n')
+                        or b"require('../lib/cli.js')" not in script or marker not in script):
+                    raise ValueError('invalid npm entrypoint: ' + relative)
+                continue
             if elf_dependencies(path, ARCH[abi][1], executable=True) is None:
                 raise ValueError(relative + ': expected executable ELF')
     ca_bundle = resolve_guest(root, 'etc/ssl/certs/ca-certificates.crt')
@@ -159,6 +175,12 @@ def validate_tree(root, abi, required_paths=None):
     except (OSError, ssl.SSLError) as error:
         raise ValueError('ca-certificates bundle cannot be parsed: ' + str(error)) from None
     package_manifest = json.loads((root / 'usr/share/coding-sachet/packages.json').read_text())
+    if package_manifest.get('recipeVersion') != RECIPE:
+        raise ValueError('unexpected configured rootfs recipe')
+    validate_node_pin(package_manifest.get('node'), abi)
+    npm = json.loads(resolve_guest(root, 'usr/lib/node_modules/npm/package.json').read_text())
+    if npm.get('name') != 'npm' or npm.get('version') != package_manifest['node']['npmVersion']:
+        raise ValueError('npm version mismatch')
     pins = {entry['name']: (entry['version'], entry['architecture']) for entry in package_manifest['packages']}
     if not pins:
         raise ValueError('empty configured package manifest')
@@ -219,20 +241,22 @@ def validate_tree(root, abi, required_paths=None):
 def validate_v2(root, abi, assets, native, manifest, distribution='standalone'):
     try:
         from tools.prepare_runtime import bundle_id, expanded_size
-        from tools.build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS, ANDROID_SYSTEM_LIBRARIES
+        from tools.build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS, ANDROID_SYSTEM_LIBRARIES, RECIPE
     except ModuleNotFoundError:
         from prepare_runtime import bundle_id, expanded_size
-        from build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS, ANDROID_SYSTEM_LIBRARIES
+        from build_runtime_rootfs import extract_rootfs, REQUIRED_PATHS, ANDROID_SYSTEM_LIBRARIES, RECIPE
     arch, machine = ARCH[abi]
     if manifest.get('schemaVersion') != 2:
         raise ValueError('runtime schemaVersion must be 2')
+    if manifest.get('recipeVersion') != RECIPE:
+        raise ValueError('unsupported runtime recipe')
     if distribution not in ('standalone', 'minimal'):
         raise ValueError('unknown runtime distribution')
     if manifest['abi'] != abi or manifest['codexBinary'] != f'codex-{arch}-unknown-linux-musl':
         raise ValueError('manifest ABI or Codex binary does not match runtimeAbi')
     if manifest['bundleId'] != bundle_id(manifest):
         raise ValueError('bundleId mismatch')
-    if set(manifest['requiredPaths']) != set(REQUIRED_PATHS):
+    if sorted(manifest['requiredPaths']) != sorted(REQUIRED_PATHS):
         raise ValueError('manifest requiredPaths incomplete')
     resources, libraries = manifest['resources'], manifest['nativeLibraries']
     native_names = {entry['name'] for entry in libraries}

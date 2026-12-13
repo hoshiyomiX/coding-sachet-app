@@ -36,6 +36,7 @@ class RuntimeInstallDeviceTest {
                 check(checkedStaging && installer.ready)
                 val health = RuntimeProbe(isolated, installer).inspect()
                 check(health.toolsReady) { health.toolsReason.orEmpty() }
+                check(health.frontendReady) { health.frontendReason.orEmpty() }
                 check(health.sandboxReady || !health.sandboxReason.isNullOrBlank())
                 val stamp = File(installer.home, "READY").readText()
                 installer.install({ check(it.stage == RuntimeSetupStage.Ready) })

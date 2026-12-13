@@ -24,6 +24,10 @@ class RuntimeInstallerTest {
                 SafeRuntimeArchive.extract(File(directory, "standalone/assets/runtime/${resource.name}"), destination, resource.expandedBytes)
                 println("REAL_ARCHIVE_EXTRACTED $abi ${resource.name}")
                 if (resource.name == "rootfs.bin") {
+                    assertTrue(File(destination, "usr/bin/node").canExecute())
+                    assertTrue(validNpmScripts(destination))
+                    File(destination, "usr/bin/npm").writeText("#!/bin/sh\nexit 0")
+                    assertFalse(validNpmScripts(destination))
                     assertTrue(File(destination, "bin/sh").canExecute())
                     assertTrue(File(destination, "var/lock").isDirectory)
                     assertTrue(File(destination, "etc/ssl/certs/ca-certificates.crt").length() > 0)
@@ -109,14 +113,16 @@ class RuntimeInstallerTest {
         val natives = listOf("libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so").associateWith { "1".repeat(64) }
         val identity = buildJsonObject {
             put("abi", "arm64-v8a"); put("nativeLibraries", buildJsonObject { natives.toSortedMap().forEach { put(it.key, it.value) } })
-            put("recipeVersion", "configured-rootfs-v1")
+            put("recipeVersion", "configured-rootfs-v2")
             put("resources", buildJsonObject { payloads.toSortedMap().forEach { put(it.key, digest(it.value)) } })
         }.toString()
         val id = MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()).joinToString("") { "%02x".format(it) }
-        return RuntimeManifest(2, "arm64-v8a", "configured-rootfs-v1", "codex-aarch64-unknown-linux-musl",
+        return RuntimeManifest(2, "arm64-v8a", "configured-rootfs-v2", "codex-aarch64-unknown-linux-musl",
             payloads.map { (name, file) -> RuntimeResource(name, digest(file), file.length(), 100, "https://example.com/$name") },
             natives.map { RuntimeNativeLibrary(it.key, it.value) },
             listOf("usr/bin/git", "usr/bin/curl", "usr/bin/python3", "usr/bin/rg", "usr/bin/patch", "usr/bin/bwrap",
+                "usr/bin/env", "usr/bin/node", "usr/bin/npm", "usr/bin/npx", "usr/lib/node_modules/npm/package.json",
+                "usr/share/doc/node/LICENSE", "usr/lib/coding-sachet/probe.py", "usr/lib/coding-sachet/mcp/research.py", "usr/lib/coding-sachet/mcp/browser.py",
                 "etc/ssl/certs/ca-certificates.crt", "usr/share/coding-sachet/packages.json", "var/lib/dpkg/status"), id) to payloads
     }
     @Test fun installationUsesEitherSourceWithoutProjectAndWritesReadyOnlyAfterProbe() = fixture { root ->
@@ -133,7 +139,7 @@ class RuntimeInstallerTest {
                 assertFalse(File(home, "READY").exists())
                 assertEquals("payload", File(guest, "usr/local/bin/codex").readText())
                 assertFalse(File(home, "staging/codex.bin-unpacked/codex-aarch64-unknown-linux-musl").exists(), "Do not retain a second expanded payload alongside the guest")
-                RuntimeHealth(true, false)
+                RuntimeHealth(true, false, frontendReady = true)
             }
             val stages = mutableListOf<RuntimeSetupProgress>()
             install.install({ stages += it })
@@ -147,7 +153,7 @@ class RuntimeInstallerTest {
     }
     @Test fun failureCancelStorageAndLegacyStampPreserveOldRuntime() = fixture { root ->
         val (manifest, payloads) = bundle(root)
-        for (failure in listOf("download", "probe", "cancel", "storage", "extract")) {
+        for (failure in listOf("download", "probe", "frontend", "cancel", "storage", "extract")) {
             val home = File(root, failure).apply { mkdir() }
             File(home, "rootfs").mkdir(); File(home, "rootfs/old").writeText("old")
             File(home, "READY").writeText("legacy-stamp")
@@ -162,11 +168,13 @@ class RuntimeInstallerTest {
                 }
             }
             val install = RuntimeInstallation(home, manifest, store, { if (failure == "storage") 1 else Long.MAX_VALUE }, { true }) {
-                RuntimeHealth(false, false)
+                if (failure == "frontend") RuntimeHealth(true, true, frontendReady = false, frontendReason = "npm gagal")
+                else RuntimeHealth(false, false)
             }
             assertFalse(install.ready)
             val stages = mutableListOf<RuntimeSetupProgress>()
             assertFails { install.install({ stages += it }) }
+            if (failure == "frontend") assertEquals("npm gagal", stages.last().reason)
             assertEquals("legacy-stamp", File(home, "READY").readText())
             assertEquals("old", File(home, "rootfs/old").readText())
             assertFalse(File(home, "staging").exists())
@@ -184,7 +192,7 @@ class RuntimeInstallerTest {
             val store = if (source == "standalone") AssetResourceStore(files, manifest.abi, manifest.bundleId) {
                 assetReads++; payloads.getValue(it.substringAfterLast('/')).inputStream()
             } else DownloadResourceStore(files, manifest.abi, manifest.bundleId)
-            val installation = RuntimeInstallation(home, manifest, store, { Long.MAX_VALUE }, { true }) { RuntimeHealth(true, false) }
+            val installation = RuntimeInstallation(home, manifest, store, { Long.MAX_VALUE }, { true }) { RuntimeHealth(true, false, frontendReady = true) }
             if (source == "minimal") {
                 assertFails { installation.install({}) }
                 assertFalse(File(home, "READY").exists())

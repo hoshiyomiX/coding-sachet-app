@@ -125,7 +125,8 @@ def verify_distribution(apk, path, abi, build_number, manifest, distribution, aa
                 assert zipped not in apk.namelist(), 'minimal contains runtime payload: ' + name
             else:
                 assert zipped in apk.namelist(), 'Missing runtime resource: ' + name
-                (assets / name).write_bytes(apk.read(zipped))
+                with apk.open(zipped) as source, (assets / name).open('wb') as output:
+                    shutil.copyfileobj(source, output)
         validator.validate_v2(root, abi, assets, native, manifest, distribution)
         if distribution == 'standalone':
             arch, machine = validator.ARCH[abi]

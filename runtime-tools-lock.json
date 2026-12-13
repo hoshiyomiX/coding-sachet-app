@@ -1,6 +1,14 @@
 {
   "abi": "arm64-v8a",
-  "recipeVersion": "configured-rootfs-v1",
+  "recipeVersion": "configured-rootfs-v2",
+  "node": {
+    "version": "24.24.0",
+    "npmVersion": "11.21.3",
+    "architecture": "arm64",
+    "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.xz",
+    "sizeBytes": 31173808,
+    "sha256": "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31"
+  },
   "snapshot": "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/",
   "baseSha256": "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2",
   "toolchain": {

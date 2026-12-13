@@ -4,6 +4,13 @@ import kotlinx.serialization.json.*
 import kotlin.test.*
 
 class RuntimeApprovalTest {
+    @Test fun frontendFailureIsIndependentOfSandbox() {
+        val health = RuntimeHealth.parse("TOOLS_READY\nFRONTEND_CHECK\nnpm gagal\nFRONTEND_MISSING\nSANDBOX_CHECK\nSANDBOX_READY")
+        assertFalse(health.frontendReady)
+        assertEquals("npm gagal", health.frontendReason)
+        assertTrue(health.sandboxReady)
+        assertTrue(RuntimeHealth.parse("FRONTEND_READY\nSANDBOX_UNAVAILABLE").frontendReady)
+    }
     @Test fun runtimeProbeRetainsSandboxFailureReasonAlongsideReadinessMarkers() {
         val setup = """
             git() { echo 'git version 2.0'; }

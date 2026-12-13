@@ -116,13 +116,14 @@ def main():
     # Execute pinned Codex/helper against the configured guest before publishing
     # local APK inputs. No resource is marked ready on smoke failure.
     try:
-        from tools.build_runtime_rootfs import extract_rootfs, smoke_payloads
+        from tools.build_runtime_rootfs import extract_rootfs, smoke_payloads, run_target
     except ModuleNotFoundError:
-        from build_runtime_rootfs import extract_rootfs, smoke_payloads
+        from build_runtime_rootfs import extract_rootfs, smoke_payloads, run_target
     import tempfile
     with tempfile.TemporaryDirectory(prefix='payload-smoke-', dir=output) as temporary:
         guest = pathlib.Path(temporary)
         extract_rootfs(paths['rootfs'], guest)
+        run_target(guest, ['python3', '-I', '-B', '/usr/lib/coding-sachet/probe.py'], lock=tools_lock_data)
         smoke_payloads(guest, abi, paths, '0.174.0', tools_lock_data)
     assets = output / 'inputs/assets/runtime'; assets.mkdir(parents=True, exist_ok=True)
     # AAPT treats .gz assets specially. Opaque names preserve the exact pinned bytes.
