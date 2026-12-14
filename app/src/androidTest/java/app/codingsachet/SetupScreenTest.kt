@@ -1,13 +1,21 @@
 package app.codingsachet
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -40,5 +48,36 @@ class SetupScreenTest {
             actions.single { it.label == "Coba lagi pemasangan" }.action()
             assertEquals(1, retries)
         }
+    }
+
+    @Test fun retryRequiresAnOverThresholdPullAndRelease() {
+        var retries = 0
+        compose.setContent {
+            Column(Modifier.fillMaxWidth().height(220.dp).testTag("setup-scroll")
+                .runtimeRetryPull(true) { retries++ }.verticalScroll(rememberScrollState())) {
+                Spacer(Modifier.height(440.dp))
+            }
+        }
+        val scroll = compose.onNodeWithTag("setup-scroll")
+        scroll.performTouchInput {
+            down(topCenter + Offset(0f, 16.dp.toPx()))
+            moveBy(Offset(0f, 32.dp.toPx()))
+            up()
+        }
+        compose.runOnIdle { assertEquals(0, retries) }
+        scroll.performTouchInput {
+            down(topCenter + Offset(0f, 16.dp.toPx()))
+            moveBy(Offset(0f, 56.dp.toPx()))
+            moveBy(Offset(0f, 56.dp.toPx()))
+            cancel()
+        }
+        compose.runOnIdle { assertEquals(0, retries) }
+        scroll.performTouchInput {
+            down(topCenter + Offset(0f, 16.dp.toPx()))
+            moveBy(Offset(0f, 56.dp.toPx()))
+            moveBy(Offset(0f, 56.dp.toPx()))
+            up()
+        }
+        compose.runOnIdle { assertEquals(1, retries) }
     }
 }

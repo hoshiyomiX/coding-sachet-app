@@ -125,10 +125,15 @@ class TestHost : EngineHost {
     val providerSaves = mutableListOf<Pair<Provider, String>>()
     var providerFailure: IOException? = null
     override suspend fun provider(): Pair<Provider, String> {
+        providerSaves.lastOrNull()?.let { return it }
         providerFailure?.let { throw it }
         return Provider(model = "test") to "test-key"
     }
     override suspend fun saveProvider(provider: Provider, key: String) { providerSaves += provider to key }
+    var savedIntegrations = IntegrationConfig()
+        private set
+    override suspend fun integrations() = savedIntegrations
+    override suspend fun saveIntegrations(config: IntegrationConfig, searchKey: String?) { savedIntegrations = config }
     override suspend fun models(provider: Provider, key: String) = listOf("test")
     override suspend fun save(session: ChatSession) {
         saveEntered?.complete(Unit); saveRelease?.await()
@@ -896,6 +901,43 @@ class EngineTest {
 
         assertNull(engine.state.value.catalogs["plugin/list"], "workspace-scoped plugin entries must not survive a project switch")
     }
+    @Test fun savedMcpSettingsAreTestedWithoutLoadingTheExistingThread() = fixture(prepare = { host ->
+        host.reply = { _, request ->
+            if (request["method"]?.jsonPrimitive?.content == "mcpServerStatus/list") {
+                assertNull(request["params"]!!.jsonObject["threadId"])
+                val endpoint = host.savedIntegrations.servers.single()
+                buildJsonObject { put("result", buildJsonObject {
+                    putJsonArray("data") { add(buildJsonObject { put("name", endpoint.id) }) }
+                }) }
+            } else null
+        }
+    }) { engine, host, _ ->
+        engine.send("hello")
+        assertNotNull(engine.state.value.session?.threadId)
+        host.processes.last().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        val previousProcess = host.processes.last()
+        engine.saveIntegrations(IntegrationConfig(servers = listOf(McpEndpoint("docs", "https://mcp.example.test"))))
+        engine.discoverIntegrations("mcpServerStatus/list")
+        assertNotSame(previousProcess, host.processes.last())
+        val catalog = engine.state.value.catalogs.getValue("mcpServerStatus/list")
+        assertNull(catalog.error)
+        assertEquals("docs", catalog.entries.single().name)
+    }
+
+    @Test fun unreadableProviderKeyAllowsReplacement() = fixture(createProject = false, prepare = {
+        it.providerFailure = ProviderKeyUnreadable(Provider("https://provider.example.test", "test"))
+    }) { engine, host, _ ->
+        waitForCondition { !engine.state.value.loading && !engine.state.value.runtimeSetupActive }
+        assertEquals(StartupIssue.ProviderCredentials, engine.state.value.startupIssue)
+        assertEquals("https://provider.example.test", engine.state.value.provider.baseUrl)
+        assertFalse(engine.state.value.configured)
+        engine.saveProvider(engine.state.value.provider, "replacement")
+        assertEquals("replacement", host.providerSaves.single().second)
+        assertTrue(engine.state.value.configured)
+        assertNull(engine.state.value.startupIssue)
+    }
+
     @Test fun mcpOauthUsesNativeLoginAndOpensOnlyTheReturnedHttpsUrl() = fixture(prepare = { host ->
         host.reply = { _, request ->
             if (request["method"]?.jsonPrimitive?.content == "mcpServer/oauth/login") buildJsonObject {
@@ -903,15 +945,16 @@ class EngineTest {
             } else null
         }
     }) { engine, host, _ ->
+        engine.send("hello")
+        host.processes.last().emit("""{"method":"turn/completed","params":{"turn":{"status":"completed"}}}""")
+        waitForCondition { !engine.state.value.busy }
+        assertNotNull(engine.state.value.session?.threadId)
         engine.authenticateMcp("docs")
 
-        val request = host.processes.single().requests.first { it["method"]?.jsonPrimitive?.content == "mcpServer/oauth/login" }
+        val request = host.processes.flatMap { it.requests }.first { it["method"]?.jsonPrimitive?.content == "mcpServer/oauth/login" }
         val params = request["params"]!!.jsonObject
         assertEquals("docs", params["name"]!!.jsonPrimitive.content)
-        assertTrue(params.keys.all { it == "name" || it == "threadId" })
-        engine.state.value.session?.threadId?.let { threadId ->
-            assertEquals(threadId, params["threadId"]?.jsonPrimitive?.content)
-        }
+        assertEquals(setOf("name"), params.keys)
         assertEquals("https://auth.example.test/authorize", host.openedAuthorizationUrl)
     }
     @Test fun mcpOauthDoesNotOpenAnInsecureAuthorizationUrl() = fixture(prepare = { host ->

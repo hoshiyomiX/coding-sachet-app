@@ -147,12 +147,13 @@ internal fun integrationEdits(
     } else if (!canDiscover) {
         Label("Uji koneksi dan login memerlukan runtime siap dan sesi chat yang sedang idle.", color = Muted)
     }
-    Action("Muat katalog", canDiscover) { engine.run { discoverIntegrations() } }
+    Action("Muat katalog", canDiscover) { engine.run { discoverIntegrations(includeMcp = canUseSavedConnection) } }
     Action("Uji koneksi MCP", canUseSavedConnection) { engine.run { discoverIntegrations("mcpServerStatus/list") } }
     catalogLabels.forEach { (source, title) ->
         Divider()
         SectionTitle(title)
-        QuietControl("Muat ulang", canDiscover) { engine.run { discoverIntegrations(source) } }
+        val canRefresh = if (source == "mcpServerStatus/list") canUseSavedConnection else canDiscover
+        QuietControl("Muat ulang", canRefresh) { engine.run { discoverIntegrations(source) } }
         val catalog = state.catalogs[source]
         if (catalog == null) Label("Belum dimuat", color = Muted)
         else {

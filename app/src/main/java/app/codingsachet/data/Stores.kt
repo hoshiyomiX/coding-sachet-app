@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.KeyStore
+import java.security.GeneralSecurityException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -82,14 +83,22 @@ class Stores(private val context: Context) : RootLatchStore {
     }
     suspend fun provider(): Pair<Provider, String> {
         val p = context.settings.data.first()
+        val provider = Provider(p[base] ?: "https://api.xingchiapi.com", p[model] ?: "")
         val encrypted = p[secret]
         val clear = if (encrypted == null) "" else withContext(Dispatchers.IO) {
-            val bytes = Base64.decode(encrypted, Base64.NO_WRAP)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
-            cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
+            val bytes = try { Base64.decode(encrypted, Base64.NO_WRAP) } catch (_: IllegalArgumentException) {
+                throw ProviderKeyUnreadable(provider)
+            }
+            if (bytes.size < 28) throw ProviderKeyUnreadable(provider)
+            try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+                cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
+            } catch (_: GeneralSecurityException) {
+                throw ProviderKeyUnreadable(provider)
+            }
         }
-        return Provider(p[base] ?: "https://api.xingchiapi.com", p[model] ?: "") to clear
+        return provider to clear
     }
     suspend fun saveProvider(provider: Provider, apiKey: String) {
         val valid = provider.validated(); require(apiKey.isNotBlank()) { "API key wajib diisi" }

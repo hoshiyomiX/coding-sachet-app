@@ -61,7 +61,9 @@ private val settingsNames = mapOf("settings" to "Pengaturan", "provider" to "Pro
                         }
                         state.runtimeAccess.detail?.let { Label(it, color = Muted, size = 13) }
                         Label(state.runtimeHealth?.let { if (it.sandboxReady) "Sandbox mount terverifikasi" else "Sandbox Codex tidak digunakan oleh mode full access pada perangkat ini." } ?: "Sandbox belum diperiksa", color = Muted, size = 13)
-                        state.runtimeHealth?.toolsReason?.let { Label(it, color = Muted, size = 13) }
+                        if (state.runtimeSetup?.stage != RuntimeSetupStage.Failed) {
+                            state.runtimeHealth?.toolsReason?.let { Label(it, color = Muted, size = 13) }
+                        }
                         state.runtimeHealth?.sandboxReason?.let { Label(it, color = Muted, size = 13) }
                         ErrorNotice(state.error, engine::clearError)
                     }

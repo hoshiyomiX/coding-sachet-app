@@ -96,7 +96,7 @@ import kotlinx.coroutines.*
         SinglePageFade(settings ?: destination, Modifier.fillMaxSize()) {
         when {
             state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Label("Memuat Coding Sachet…") }
-            state.startupIssue != null -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+            state.startupIssue != null && state.startupIssue != StartupIssue.ProviderCredentials -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 val retryRoot = state.startupIssue == StartupIssue.RuntimeAccess
                 SectionTitle(if (retryRoot) "Pulihkan akses runtime" else "Muat ulang pengaturan")

@@ -8,7 +8,9 @@ import java.io.File
 import java.net.URI
 import java.util.UUID
 
-enum class StartupIssue { RuntimeAccess, Settings }
+enum class StartupIssue { RuntimeAccess, Settings, ProviderCredentials }
+
+class ProviderKeyUnreadable(val provider: Provider) : java.io.IOException("API key tersimpan tidak dapat dibaca")
 
 data class AppState(
     val loading: Boolean = true, val configured: Boolean = false,
@@ -136,7 +138,12 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
     private val dirtyTools = linkedMapOf<String, NativeTool>()
     private var startupRecoveryPending = true
     private suspend fun loadRecoveredSettings() {
-        val (provider, key) = host.provider(); apiKey = key
+        var credentialIssue: StartupIssue? = null
+        val (provider, key) = try { host.provider() } catch (e: ProviderKeyUnreadable) {
+            credentialIssue = StartupIssue.ProviderCredentials
+            e.provider to ""
+        }
+        apiKey = key
         val integrations = host.integrations()
         val history = host.history().map { session ->
             if (session.messages.any { it.partial } || session.interrupted) session.copy(interrupted = true) else session
@@ -148,7 +155,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         mutable.update { it.copy(loading = false, configured = key.isNotEmpty(), provider = provider,
             projects = projects, history = history, session = current, integrations = integrations,
             selectedProject = current?.project, toolCounts = counts, runtimeReady = host.ready, error = null,
-            startupIssue = null, runtimeSetupActive = true, runtimeSetup = preparing, runtimeProgress = preparing.display()) }
+            startupIssue = credentialIssue, runtimeSetupActive = true, runtimeSetup = preparing, runtimeProgress = preparing.display()) }
         startupRecoveryPending = false
     }
     private suspend fun recoverStartup(prepare: suspend () -> Unit): Boolean {
@@ -164,7 +171,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
             host.diagnosticError(e)
             val label = when (issue) {
                 StartupIssue.RuntimeAccess -> "Akses runtime gagal"
-                StartupIssue.Settings -> "Pemuatan pengaturan/riwayat gagal"
+                else -> "Pemuatan pengaturan/riwayat gagal"
             }
             mutable.update { it.copy(loading = false, startupIssue = issue, error = "$label. ${safeError(e)}") }
             false
@@ -200,14 +207,18 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     suspend fun saveProvider(provider: Provider, key: String) = idleMutation {
-        check(state.value.session?.requiresHistoryRecovery != true) { "Pulihkan riwayat native sebelum mengganti konfigurasi" }
         val previous = state.value.provider.validated()
         val valid = provider.withLegacyModel(previous.model)
+        val replacingKey = state.value.startupIssue == StartupIssue.ProviderCredentials
+        check(state.value.session?.requiresHistoryRecovery != true || (replacingKey && valid == previous)) {
+            "Pulihkan riwayat native sebelum mengganti konfigurasi. Gunakan URL provider sebelumnya untuk mengganti API key."
+        }
         host.saveProvider(valid, key); apiKey = key
         host.diagnostic("provider_save")
         // A thread's endpoint/model is immutable here; changing configuration starts a new thread.
         val current = state.value.session?.let { if (valid != previous) it.copy(threadId = null, contextUsage = null) else it }
-        mutable.update { it.copy(provider = valid, configured = true, providerLink = LinkState.UNKNOWN, serverConnectionFailure = null, session = current, info = "Tersimpan. Provider belum diverifikasi melalui Responses.") }
+        mutable.update { it.copy(provider = valid, configured = true, providerLink = LinkState.UNKNOWN, serverConnectionFailure = null,
+            startupIssue = if (replacingKey) null else it.startupIssue, session = current, info = "Tersimpan. Provider belum diverifikasi melalui Responses.") }
         persist()
     }
     suspend fun models(provider: Provider, key: String): List<String> = host.models(provider, key)
@@ -230,13 +241,15 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         }
     }
     suspend fun discoverNative() = metadata { loadNative(it) }
-    suspend fun discoverIntegrations(source: String? = null) = metadata { client ->
+    suspend fun discoverIntegrations(source: String? = null, includeMcp: Boolean = true) = metadata { client ->
         val session = state.value.session
         val project = state.value.selectedProject
         val sessionId = session?.id
         val threadId = session?.threadId
         val sources = source?.let { require(it in integrationSources); listOf(it) } ?: integrationSources
-        val result = discoverCatalog(threadId, sources) { method, params -> client.request(method, params).jsonObject }
+        val result = discoverCatalog(null, sources.filter { includeMcp || it != "mcpServerStatus/list" }) { method, params ->
+            client.request(method, params).jsonObject
+        }
         val active = state.value
         if (rpc === client && active.selectedProject == project && active.session?.id == sessionId && active.session?.threadId == threadId) {
             mutable.update { it.copy(catalogs = it.catalogs + result) }
@@ -263,7 +276,7 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
                 detailText.takeIf { it.isNotBlank() }
             ).filterNotNull().joinToString(" · ")) }
         }
-        if (action != "read") discoverIntegrations()
+        if (action != "read") discoverIntegrations(includeMcp = false)
     }
     suspend fun addMarketplace(source: String, refName: String? = null) {
         val params = marketplaceAddParams(source, refName)
@@ -281,7 +294,6 @@ open class EngineController(private val host: EngineHost, val workspace: Workspa
         metadata { client ->
             val params = buildJsonObject {
                 put("name", name)
-                state.value.session?.threadId?.let { put("threadId", it) }
             }
             val response = client.request("mcpServer/oauth/login", params).jsonObject
             val rawUrl = response["authorizationUrl"]?.jsonPrimitive?.contentOrNull

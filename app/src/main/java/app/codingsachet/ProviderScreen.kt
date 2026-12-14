@@ -61,6 +61,9 @@ import kotlinx.coroutines.*
             }
         }
         item("provider-heading") { Label("Hubungkan provider", size = 17); Label("Kredensial disimpan terenkripsi di perangkat.", color = Muted, size = 13) }
+        if (state.startupIssue == StartupIssue.ProviderCredentials) item("provider-key-recovery") {
+            Label("API key tersimpan tidak dapat dibaca. Masukkan dan simpan API key pengganti.", color = Muted, size = 13)
+        }
         item("provider-url") { Field("Base URL", url, { url = it }, enabled = !working) }
         item("provider-key") {
             Field("API key", key, { keyEdited = true; key = it }, secret = !reveal, enabled = !working)
@@ -94,7 +97,7 @@ import kotlinx.coroutines.*
         if (note.isNotBlank()) item { Label(note, color = Muted, size = 13) }
         item("provider-error") {
             if (error != null) ErrorNotice(error, { error = null })
-            else ErrorNotice(state.error, engine::clearError)
+            else if (state.startupIssue != StartupIssue.ProviderCredentials) ErrorNotice(state.error, engine::clearError)
         }
         item("provider-catalogue") {
             Divider()

@@ -5,11 +5,11 @@
 | Cakupan | Pemeriksaan |
 | --- | --- |
 | Progres runtime | Fixture installer mencakup dua arsip cache diikuti satu transfer. Progres dihitung dari total byte manifest. Tes engine menahan inspeksi akhir untuk memastikan status siap baru muncul setelah pemeriksaan selesai. |
-| Pemulihan setup | Tes engine mencakup percobaan ganda, pemulihan akses, kegagalan membaca pengaturan, pembatalan, dan redaksi pesan installer. |
-| Setup dan chat | Tes JVM mencakup presentasi setiap tahap pemasangan, anggaran tinggi composer saat ruang berkurang, kontras tautan pada kedua tema, serta pemisahan konfigurasi MCP tersimpan dan perubahan formulir. |
-| Gate lokal | 130 tes Python dengan satu skip, 282 tes core, dan 76 tes JVM per flavor. Kedua APK aplikasi dan kedua APK instrumentation ARM64 dirakit. Kedua APK aplikasi lulus `tools/verify_apk.py` untuk build #1. |
-| APK Minimal ARM64 debug | SHA-256 `bf0b74c0162150936db059c036f518638d4afce817d9aa73d576bcf5c7d56366`. |
-| APK Standalone ARM64 debug | SHA-256 `fc504c2f03c195608695c75815368176865796fc0fcf136559670eccace73f9e`. |
+| Pemulihan setup | Tes engine mencakup percobaan ganda, pemulihan akses, kegagalan membaca pengaturan, penggantian API key yang tidak terbaca, pembatalan, dan redaksi pesan installer. Skenario instrumentation mencakup tarikan pendek, gestur dibatalkan, dan pelepasan setelah melewati ambang coba ulang. |
+| Setup dan chat | Tes JVM mencakup presentasi setiap tahap pemasangan, anggaran tinggi composer saat ruang berkurang, kontras tautan pada kedua tema, serta pemisahan konfigurasi MCP tersimpan dan perubahan formulir. Fixture engine memeriksa uji koneksi dan login MCP pada konfigurasi tersimpan ketika sesi chat sudah memiliki thread. |
+| Gate lokal | 130 tes Python dengan satu skip, 284 tes core, dan 76 tes JVM per flavor. Kedua APK aplikasi dan kedua APK instrumentation ARM64 dirakit. Kedua APK aplikasi lulus `tools/verify_apk.py` untuk build #1. |
+| APK Minimal ARM64 debug | SHA-256 `92870f35c47bfc74e67150fc936bff1c4c8204deae35f23dfb0dc48b7241142f`. |
+| APK Standalone ARM64 debug | SHA-256 `00e66b71b25499913506100e049a2d61b4300f6c5a3ec82c1c20d77cc774d9d9`. |
 | Penerimaan perangkat | Belum diuji. Pemasangan pertama, gesture coba lagi, fokus saat progres berubah, keyboard, rotasi, TalkBack, ukuran target sentuh, dan tampilan WebView perlu diamati pada perangkat. |
 | Eksekusi x86_64 dan layanan nyata | Belum diuji untuk revisi ini. |
 

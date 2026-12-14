@@ -46,8 +46,16 @@ import kotlinx.coroutines.launch
     BoxWithConstraints(modifier.fillMaxWidth()) {
     val viewportHeight = maxHeight
     val budget = composerBudget(viewportHeight.value)
+    val shortViewport = viewportHeight < 144.dp
+    val recoverHistory: () -> Unit = {
+        engine.run {
+            if (this.state.value.session?.pendingCompaction != null) recoverCompaction() else recoverRevert()
+        }
+        editing = null
+    }
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-        if (viewportHeight >= 144.dp) Box(Modifier.weight(1f).widthIn(max = 712.dp).fillMaxWidth()) {
+        val transcriptSize = if (shortViewport) Modifier.height(viewportHeight / 4) else Modifier.weight(1f)
+        Box(transcriptSize.widthIn(max = 712.dp).fillMaxWidth()) {
                 if (messages.isEmpty() && !state.busy && viewportHeight >= 272.dp) Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Label("Apa yang ingin kamu buat?", size = 28)
                 Spacer(Modifier.height(12.dp))
@@ -108,9 +116,8 @@ import kotlinx.coroutines.launch
                     Label(if (state.session?.pendingResend != null) "Resend mungkin sudah diterima. Periksa riwayat sebelum mengirim lagi; draft edit tetap tersimpan."
                         else if (state.session?.pendingCompaction != null) "Compact mungkin masih aktif atau sudah selesai. Periksa status native sebelum melanjutkan."
                         else "Revert mungkin sudah selesai. Pulihkan riwayat sebelum mengirim; draft edit tetap tersimpan.", color = Muted, size = 12)
-                    QuietControl("Pulihkan status native", !state.busy && state.runtimeReady) { engine.run {
-                        if (this.state.value.session?.pendingCompaction != null) recoverCompaction() else recoverRevert()
-                    }; editing = null }
+                    if (!shortViewport) QuietControl("Pulihkan status native", !state.busy && state.runtimeReady,
+                        onClick = recoverHistory)
                 } }
                 val hint = when {
                     prompt.trimStart().startsWith("/") -> "Perintah slash tidak tersedia di composer ini."
@@ -127,7 +134,10 @@ import kotlinx.coroutines.launch
                 IconControl("down", "Ke pesan terbaru") { scope.launch { follow = true; list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }
             }
         }
-        if (viewportHeight > 0.dp) Box(if (viewportHeight < 144.dp) Modifier.weight(1f).verticalScroll(rememberScrollState()) else Modifier) {
+        if (viewportHeight > 0.dp) Column(if (shortViewport) Modifier.weight(1f).verticalScroll(rememberScrollState()) else Modifier) {
+        if (shortViewport && state.session?.requiresHistoryRecovery == true) {
+            QuietControl("Pulihkan status native", !state.busy && state.runtimeReady, onClick = recoverHistory)
+        }
         ChatComposer(engine, state, prompt, {
             prompt = it.take(32_000)
             if (editing == null) state.session?.let { session -> engine.updateDraft(session.id, prompt) }

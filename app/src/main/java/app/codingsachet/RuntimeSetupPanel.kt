@@ -7,6 +7,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.runtime.*
@@ -16,9 +18,10 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.nestedscroll.*
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 
 @Composable internal fun RuntimeSetupPanel(ui: SetupPresentation, compact: Boolean = false) {
@@ -53,26 +56,46 @@ import androidx.compose.ui.unit.dp
 internal fun Modifier.runtimeRetryPull(enabled: Boolean, onRetry: () -> Unit): Modifier = composed {
     val retry by rememberUpdatedState(onRetry)
     val threshold = with(LocalDensity.current) { 72.dp.toPx() }
-    val connection = remember(enabled, threshold) {
+    val pull = remember(enabled, threshold) { RuntimeRetryPull(threshold) }
+    val connection = remember(pull) {
         object : NestedScrollConnection {
-            private var distance = 0f
-
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (!enabled || source != NestedScrollSource.UserInput) return Offset.Zero
-                if (consumed.y < 0f || available.y < 0f) distance = 0f
-                distance += available.y.coerceAtLeast(0f)
+                if (source == NestedScrollSource.UserInput) pull.scroll(consumed.y, available.y)
                 return Offset.Zero
-            }
-
-            override suspend fun onPreFling(available: Velocity): Velocity {
-                val reached = distance >= threshold
-                distance = 0f
-                if (enabled && reached) retry()
-                return Velocity.Zero
             }
         }
     }
-    if (enabled) nestedScroll(connection).semantics {
+    if (enabled) nestedScroll(connection).pointerInput(pull) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            pull.start()
+            try {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.singleOrNull()?.takeIf { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        if (change.previousPressed && !change.isConsumed && pull.release()) retry()
+                        break
+                    }
+                }
+            } finally { pull.cancel() }
+        }
+    }.semantics {
         customActions = listOf(CustomAccessibilityAction("Coba lagi pemasangan") { retry(); true })
     } else this
+}
+
+internal class RuntimeRetryPull(private val threshold: Float) {
+    private var distance: Float? = null
+
+    fun start() { distance = 0f }
+
+    fun scroll(consumed: Float, available: Float) {
+        val previous = distance ?: return
+        distance = if (consumed < 0f || available < 0f) 0f else previous + available
+    }
+
+    fun release(): Boolean = (distance?.let { it >= threshold } == true).also { cancel() }
+
+    fun cancel() { distance = null }
 }
